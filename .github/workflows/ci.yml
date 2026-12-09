@@ -28,6 +28,10 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Exercise version planning and promotion in isolated Git repositories
+        if: runner.os == 'Linux'
+        run: python -B -m unittest discover -s tests -p "test_*.py" -v
+
       - name: Prepare the pinned compiler
         run: rustup component add rustc-dev llvm-tools-preview clippy rustfmt
 
