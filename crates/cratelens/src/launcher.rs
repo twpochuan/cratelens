@@ -143,11 +143,53 @@ fn same_executable(left: &Path, right: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+// Homebrew wraps each rustup entry point separately. Match its complete two-line
+// launcher and literal paths before treating the inner executable as a proxy.
+fn homebrew_launcher(script: &Path, name: &str) -> Option<(String, PathBuf)> {
+    let script = script.canonicalize().ok()?;
+    if script.metadata().ok()?.len() > 4096 {
+        return None;
+    }
+    let target = script
+        .parent()?
+        .parent()?
+        .join("libexec")
+        .join("bin")
+        .join(name);
+    let literal_path = |s: &str| {
+        Path::new(s).is_absolute()
+            && !s
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '"' | '$' | '\\' | '`'))
+    };
+    let contents = fs::read_to_string(script).ok()?;
+    let (settings, destination) = contents
+        .strip_prefix("#!/bin/bash\nRUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS=\"")?
+        .strip_suffix("\"  \"$@\"\n")?
+        .split_once("\" exec \"")?;
+    if !literal_path(settings)
+        || !literal_path(destination)
+        || Path::new(destination).file_name()? != name
+        || !same_file::is_same_file(destination, &target).ok()?
+    {
+        return None;
+    }
+    Some((settings.to_owned(), target))
+}
+
 // Only admit a rustc proxy if it is rustup itself and selects this same compiler.
 pub(crate) fn rustup_proxy(sysroot: &Path) -> Result<PathBuf, String> {
     let rustup = executable(Path::new("rustup")).ok_or("rustup absent from PATH")?;
     let proxy = executable(Path::new("rustc")).ok_or("rustc absent from PATH")?;
-    if !same_executable(&proxy, &rustup).map_err(|e| e.to_string())? {
+    let matched = match homebrew_launcher(&rustup, "rustup") {
+        Some((settings, inner)) => {
+            homebrew_launcher(&proxy, "rustc").is_some_and(|(other, compiler)| {
+                settings == other && same_file::is_same_file(compiler, &inner).unwrap_or(false)
+            })
+        }
+        None => same_executable(&proxy, &rustup).unwrap_or(false),
+    };
+    if !matched {
         return Err(format!(
             "{} differs from {}",
             proxy.display(),

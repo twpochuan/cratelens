@@ -49,13 +49,37 @@ reason = "Use the approved entry point."
     # Hosted images may install the proxy as a copy and keep rustup elsewhere on PATH.
     proxy_dir = root / "copied compiler"
     proxy_dir.mkdir()
-    proxy = proxy_dir / ("rustc.exe" if os.name == "nt" else "rustc")
-    rustup = Path(shutil.which("rustup"))
+    suffix = ".exe" if os.name == "nt" else ""
+    proxy = proxy_dir / ("rustc" + suffix)
+    rustup = Path(shutil.which("rustup")).resolve()
+    with rustup.open("rb") as f:
+        if f.read(2) == b"#!":
+            rustup = rustup.parent.parent / "libexec/bin/rustup"
+    shutil.copy2(rustup, proxy_dir / ("rustup" + suffix))
     shutil.copy2(rustup, proxy)
     assert not proxy.samefile(rustup)
-    check(ws, status=0, verdict="PASS", env={
-        **os.environ, "PATH": str(proxy_dir) + os.pathsep + os.environ["PATH"], "RUSTC": "rustc",
-    })
+    def proxy_env(directory):
+        return {**os.environ, "PATH": str(directory) + os.pathsep + os.environ["PATH"], "RUSTC": "rustc"}
+    check(ws, status=0, verdict="PASS", env=proxy_env(proxy_dir))
+    if os.name != "nt":
+        keg = root / "packaged rustup"
+        bins, inner = keg / "bin", keg / "libexec/bin"
+        bins.mkdir(parents=True)
+        inner.mkdir(parents=True)
+        shutil.copy2(rustup, inner / "rustup")
+        (inner / "rustc").symlink_to("rustup")
+        def wrapper(name, extra=""):
+            path = bins / name
+            path.write_text(
+                f'#!/bin/bash\nRUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS="{root}/settings.toml" '
+                f'exec "{inner / name}" {extra} "$@"\n', encoding="utf-8")
+            path.chmod(0o755)
+        wrapper("rustup")
+        wrapper("rustc")
+        check(ws, status=0, verdict="PASS", env=proxy_env(bins))
+        wrapper("rustc", "--cfg altered")
+        output = check(ws, status=2, verdict="INCOMPLETE", env=proxy_env(bins))
+        assert "toolchain_mismatch" in "\n".join(output), output
     policy.write_text(template.replace("SCOPE", "restricted"), encoding="utf-8")
     result = check(ws, status=1, verdict="VIOLATION")
     rows = [m.groups() for line in result if (m := LOCATION.match(line))]
