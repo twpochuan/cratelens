@@ -1,0 +1,312 @@
+use crate::report::{Finding, Severity};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EvidenceKey {
+    pub source: String,
+    pub target: String,
+    pub kind: String,
+    pub origin: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Waiver {
+    pub rule: String,
+    pub scenario: String,
+    pub key: EvidenceKey,
+    pub count: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct WaiverCount {
+    pub rule: String,
+    pub scenario: String,
+    pub key: EvidenceKey,
+    pub observed: usize,
+    pub allowed: usize,
+    pub open: usize,
+    pub status: &'static str,
+}
+
+pub(crate) struct WaiverResult {
+    pub findings: Vec<Finding>,
+    pub counts: Vec<WaiverCount>,
+}
+
+pub(crate) fn validate(waivers: &[Waiver]) -> Result<(), String> {
+    let mut keys = BTreeSet::new();
+    for w in waivers {
+        if w.count == 0
+            || [
+                &w.rule,
+                &w.scenario,
+                &w.key.source,
+                &w.key.target,
+                &w.key.kind,
+                &w.key.origin,
+            ]
+            .iter()
+            .any(|v| v.trim().is_empty())
+        {
+            return Err(
+                "waivers require a rule, scenario, complete evidence key and positive count".into(),
+            );
+        }
+        if !keys.insert((&w.rule, &w.scenario, &w.key)) {
+            return Err(format!("duplicate waiver for {} in {}", w.rule, w.scenario));
+        }
+    }
+    Ok(())
+}
+
+fn key(f: &Finding, source: &str, target: &str) -> EvidenceKey {
+    EvidenceKey {
+        source: source.into(),
+        target: target.into(),
+        kind: f.kind.clone(),
+        origin: f.origin.clone(),
+    }
+}
+type Counts = BTreeMap<(String, EvidenceKey), usize>;
+
+fn occurrences(f: &Finding) -> Vec<(EvidenceKey, usize)> {
+    if f.edges.is_empty() {
+        vec![(key(f, &f.source, &f.target), 1)]
+    } else {
+        f.edges
+            .iter()
+            .map(|e| (key(f, &e.source, &e.target), e.count))
+            .collect()
+    }
+}
+fn waivable(finding: &Finding) -> bool {
+    matches!(finding.severity, Severity::Error | Severity::Warning)
+        && !matches!(
+            finding.kind.as_str(),
+            "unused_allow" | "rule_target_absent" | "vacuous_rule"
+        )
+}
+
+fn observed(findings: &[Finding]) -> Counts {
+    let mut counts = Counts::new();
+    for f in findings.iter().filter(|f| waivable(f)) {
+        for (k, n) in occurrences(f) {
+            *counts.entry((f.rule.clone(), k)).or_default() += n;
+        }
+    }
+    counts
+}
+pub(crate) fn draft(findings: &[Finding], scenario: &str) -> Vec<Waiver> {
+    observed(findings)
+        .into_iter()
+        .map(|((rule, key), count)| Waiver {
+            rule,
+            scenario: scenario.into(),
+            key,
+            count,
+        })
+        .collect()
+}
+
+pub(crate) fn apply(
+    waivers: &[Waiver],
+    scenario: &str,
+    complete: bool,
+    strict: bool,
+    inapplicable_rules: &BTreeSet<String>,
+    mut findings: Vec<Finding>,
+) -> WaiverResult {
+    let seen = observed(&findings);
+    let mut counts = Vec::new();
+    let mut remaining = Counts::new();
+    let mut health = Vec::new();
+    for w in waivers {
+        let id = (w.rule.clone(), w.key.clone());
+        let applicable = w.scenario == scenario && !inapplicable_rules.contains(&w.rule);
+        let n = if applicable {
+            seen.get(&id).copied().unwrap_or_default()
+        } else {
+            0
+        };
+        let status = if w.scenario != scenario {
+            "outside-scenario"
+        } else if !applicable {
+            "not-applicable-on-host"
+        } else if !complete && n < w.count {
+            "incomplete"
+        } else if n < w.count {
+            "unused_allow"
+        } else {
+            "active"
+        };
+        if applicable {
+            remaining.insert(id, w.count);
+        }
+        counts.push(WaiverCount {
+            rule: w.rule.clone(),
+            scenario: w.scenario.clone(),
+            key: w.key.clone(),
+            observed: n,
+            allowed: w.count,
+            open: n.saturating_sub(w.count),
+            status,
+        });
+        if status == "unused_allow" {
+            health.push(Finding {
+                rule: w.rule.clone(),
+                source: w.key.source.clone(),
+                target: w.key.target.clone(),
+                kind: "unused_allow".into(),
+                origin: w.key.origin.clone(),
+                reason: format!(
+                    "allowance {} can be reduced to {n} for {} in {scenario}",
+                    w.count, w.key.kind
+                ),
+                severity: if strict {
+                    Severity::Error
+                } else {
+                    Severity::Warning
+                },
+                ..Default::default()
+            });
+        }
+    }
+    for ((rule, key), &n) in &seen {
+        if !remaining.contains_key(&(rule.clone(), key.clone())) {
+            counts.push(WaiverCount {
+                rule: rule.clone(),
+                scenario: scenario.into(),
+                key: key.clone(),
+                observed: n,
+                allowed: 0,
+                open: n,
+                status: "open",
+            });
+        }
+    }
+    // In stable display order a moved site retains the same key and each additional
+    // occurrence consumes one more allowance. A cycle remains visible if any edge is open.
+    findings.sort();
+    findings.retain(|f| {
+        if !waivable(f) {
+            return true;
+        }
+        let mut open = false;
+        for (k, n) in occurrences(f) {
+            let balance = remaining.entry((f.rule.clone(), k)).or_default();
+            open |= n > *balance;
+            *balance = balance.saturating_sub(n);
+        }
+        open
+    });
+    findings.extend(health);
+    findings.sort();
+    counts.sort_by(|a, b| (&a.rule, &a.scenario, &a.key).cmp(&(&b.rule, &b.scenario, &b.key)));
+    WaiverResult { findings, counts }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::{Hop, Location};
+
+    fn line(n: usize) -> Location {
+        Location {
+            file: "src/lib.rs".into(),
+            line: n,
+            column: 1,
+            message: String::new(),
+        }
+    }
+    fn hit(target: &str, n: usize) -> Finding {
+        Finding {
+            rule: "boundary".into(),
+            source: "app::read".into(),
+            target: target.into(),
+            kind: "call".into(),
+            origin: "source".into(),
+            location: Some(line(n)),
+            severity: Severity::Error,
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn moved_lines_clone_and_new_identity_have_independent_counts() {
+        let w = draft(&[hit("store::open", 2)], "dev");
+        let incoming = vec![
+            hit("store::open", 40),
+            hit("store::open", 42),
+            hit("store::close", 44),
+        ];
+        let r = apply(&w, "dev", true, false, &BTreeSet::new(), incoming);
+        assert_eq!(r.findings.len(), 2);
+        assert!(
+            r.counts
+                .iter()
+                .any(|k| k.key.target == "store::open"
+                    && (k.observed, k.allowed, k.open) == (2, 1, 1))
+        );
+        assert!(
+            r.counts
+                .iter()
+                .any(|k| k.key.target == "store::close" && k.open == 1)
+        );
+    }
+    #[test]
+    fn unknowns_and_platform_exclusions_never_retire_debt() {
+        let w = draft(&[hit("store::open", 2)], "dev");
+        for (complete, scenario, absent, status) in [
+            (false, "dev", false, "incomplete"),
+            (true, "release", false, "outside-scenario"),
+            (true, "dev", true, "not-applicable-on-host"),
+        ] {
+            let ignored = if absent {
+                BTreeSet::from(["boundary".to_owned()])
+            } else {
+                BTreeSet::new()
+            };
+            let r = apply(&w, scenario, complete, true, &ignored, vec![]);
+            assert!(r.findings.is_empty());
+            assert_eq!(r.counts[0].status, status);
+        }
+        for (strict, severity) in [(false, Severity::Warning), (true, Severity::Error)] {
+            let r = apply(&w, "dev", true, strict, &BTreeSet::new(), vec![]);
+            assert_eq!(
+                (&r.findings[0].kind[..], &r.findings[0].severity),
+                ("unused_allow", &severity)
+            );
+        }
+    }
+    #[test]
+    fn cycle_waivers_follow_edges_and_multiplicity_independently_of_witness() {
+        let edge = |s: &str, t: &str, n: usize| Hop {
+            source: s.into(),
+            target: t.into(),
+            location: line(2),
+            count: n,
+        };
+        let mut f = hit("shown cycle", 2);
+        f.kind = "cycle".into();
+        f.edges = vec![
+            edge("a", "b", 1),
+            edge("b", "a", 1),
+            edge("a", "c", 1),
+            edge("c", "a", 1),
+        ];
+        f.hops = f.edges[..2].to_vec();
+        let w = draft(&[f.clone()], "dev");
+        f.hops = f.edges[2..].to_vec();
+        assert!(
+            apply(&w, "dev", true, false, &BTreeSet::new(), vec![f.clone()])
+                .findings
+                .is_empty()
+        );
+        f.edges[0].count = 2;
+        let r = apply(&w, "dev", true, false, &BTreeSet::new(), vec![f]);
+        assert_eq!(r.findings.len(), 1);
+        assert_eq!(r.counts.iter().map(|k| k.open).sum::<usize>(), 1);
+    }
+}

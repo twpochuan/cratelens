@@ -1,0 +1,180 @@
+"""Exercise policy inventory, measured file limits and count-bound waivers via the CLI."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import tomllib
+
+
+ROOT = Path(__file__).resolve().parent.parent
+TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+CLI = (ROOT / TARGET / "debug" / ("cratelens.exe" if os.name == "nt" else "cratelens")).resolve()
+
+
+def run(command, cwd, status=0):
+    result = subprocess.run(command, cwd=cwd, capture_output=True, text=True,
+                            env={**os.environ, "CARGO_NET_OFFLINE": "true"})
+    assert result.returncode == status, (command, status, result.returncode, result.stdout, result.stderr)
+    return result.stdout
+
+
+def write(root, name, text):
+    path = root / name
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def package(root, name, extra=""):
+    write(root, "Cargo.toml", f'[package]\nname="{name}"\nversion="0.1.0"\nedition="2024"\n' + extra)
+    write(root, "src/lib.rs", "pub fn run() {}\n")
+
+
+def check(ws, code):
+    output = run([CLI, "check"], ws, code)
+    assert output.splitlines()[0] == ["PASS", "VIOLATION", "INCOMPLETE", "CONFIG_ERROR"][code], output
+    return output
+
+
+def init_inventory(top):
+    ws = top / "inventory"
+    dep = top / "outside"
+    package(dep, "extra-deps", '[features]\nfine=[]\n')
+    package(ws, "gated")
+    base = run([CLI, "init"], ws)
+    assert not (ws / "cratelens.toml").exists() and not (ws / "Cargo.lock").exists()
+    inventory = tomllib.loads(base)
+    assert [m["name"] for m in inventory["manifest"]["packages"]] == ["gated"]
+    write(ws, "cratelens.toml", base)
+    check(ws, 0)
+    assert (ws / "cratelens.toml").read_text() == base
+    manifest = (ws / "Cargo.toml").read_text()
+    for section, optional, kind in [
+        ("dev-dependencies", "", "dev"),
+        ("target.'cfg(target_os = \"none\")'.build-dependencies", ",optional=true", "build"),
+    ]:
+        extra = (f'\n[{section}]\nrenamed={{package="extra-deps",path="../outside",'
+                 f'default-features=false,features=["fine"]{optional}}}\n')
+        write(ws, "Cargo.toml", manifest + extra)
+        output = check(ws, 1)
+        assert all(word in output for word in ("manifest.strict_direct_deps", "extra-deps", "renamed", kind, "fine")), output
+        if kind == "build":
+            assert "target_os" in output and "true" in output, output
+        original = (ws / "cratelens.toml").read_bytes()
+        draft = tomllib.loads(run([CLI, "init"], ws))
+        assert draft["waivers"] and (ws / "cratelens.toml").read_bytes() == original
+    # Keep the declaration present and vary one feature field to exercise symmetric inventory comparison.
+    expected = manifest + '\n[dependencies]\nrenamed={package="extra-deps",path="../outside",default-features=false,features=["fine"]}\n'
+    write(ws, "Cargo.toml", expected)
+    (ws / "cratelens.toml").unlink()
+    feature_policy = run([CLI, "init"], ws)
+    write(ws, "cratelens.toml", feature_policy)
+    check(ws, 0)
+    write(ws, "Cargo.toml", expected.replace('features=["fine"]', 'features=[]'))
+    changed = check(ws, 1)
+    assert "missing dependency" in changed and "unexpected dependency" in changed and "fine" in changed, changed
+    write(ws, "cratelens.toml", base)
+    write(ws, "Cargo.toml", manifest.replace("0.1.0", "0.2.0"))
+    assert "expected package version" in check(ws, 1)
+    write(ws, "src/new.rs", "pub fn run() {}\n")
+    write(ws, "Cargo.toml", manifest + '\n[lib]\npath="src/new.rs"\n')
+    assert "src/new.rs" in check(ws, 1)
+    write(ws, "Cargo.toml", manifest)
+    write(ws, "cratelens.toml", 'version=1\n[manifest]\nforbid_build_scripts=["gated"]\n')
+    check(ws, 0)
+    write(ws, "build.rs", "fn main() {}\n")
+    assert "build.rs" in check(ws, 1)
+
+
+def resolved_and_patched(top):
+    ws = top / "source"
+    package(ws, "consumer", '[dependencies]\nsource-fixture="0.1"\n')
+    vendor = ws / "vendor/source-fixture"
+    package(vendor, "source-fixture")
+    files = {p.relative_to(vendor).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+             for p in vendor.rglob("*") if p.is_file()}
+    write(vendor, ".cargo-checksum.json", json.dumps({"files": files, "package": None}))
+    # A vendored registry keeps the fixture offline while Cargo still reports registry provenance.
+    cfg = '[source.crates-io]\nreplace-with="fixture"\n[source.fixture]\ndirectory="vendor"\n'
+    write(ws, ".cargo/config.toml", cfg)
+    write(ws, "cratelens.toml", 'version=1\n[manifest]\nforbid_patches=true\n'
+          'resolved_sources={"source-fixture"="registry+https://github.com/rust-lang/crates.io-index"}\n')
+    check(ws, 0)
+    local = top / "replacement"
+    package(local, "source-fixture")
+    manifest = (ws / "Cargo.toml").read_text()
+    patch = '\n[patch.crates-io]\nsource-fixture={path="../replacement"}\n'
+    write(ws, "Cargo.toml", manifest + patch)
+    output = check(ws, 1)
+    assert all(key in output for key in ("manifest.forbid_patches", "manifest.resolved_sources", "path:../replacement")), output
+    write(ws, "Cargo.toml", manifest)
+    write(ws, ".cargo/config.toml", cfg + patch)
+    output = check(ws, 1)
+    assert ".cargo/config.toml" in output and "manifest.resolved_sources" in output, output
+
+
+def file_limits(top):
+    ws = top / "limits"
+    package(ws, "sized")
+    run(["git", "init", "-q"], ws)
+    write(ws, "cratelens.toml", 'version=1\n[limits]\ninclude=["**/*.rs"]\nwarn_file_lines=450\n'
+          '[[limits.files]]\npath="src/lib.rs"\nmax_lines=200\nseverity="error"\n')
+    main = ws / "src/lib.rs"
+    other = ws / "spare.rs"
+    other.touch()
+    run(["git", "add", "--", "src/lib.rs", "spare.rs"], ws)
+    for newline in (b"\n", b"\r\n"):
+        for data in [b"", newline * 200, newline * 199 + b"// end"]:
+            main.write_bytes(data)
+            check(ws, 0)
+        main.write_bytes(newline * 200 + b"// end")
+        result = check(ws, 1)
+        assert "src/lib.rs" in result and "201" in result, result
+    main.write_bytes(b"")
+    other.write_bytes(b"\n" * 450)
+    assert "spare.rs" not in check(ws, 0)
+    other.write_bytes(b"\n" * 451)
+    assert "451" in check(ws, 0)
+    write(ws, "untracked.rs", "\n" * 600)
+    assert "untracked.rs" not in check(ws, 0)
+    (ws / "cratelens.toml").write_text((ws / "cratelens.toml").read_text() +
+            '\n[[limits.files]]\npath="absent.rs"\nmax_lines=1\nseverity="error"\n')
+    assert "absent.rs" in check(ws, 2)
+
+
+def waiver_counts(top):
+    ws = top / "waivers"
+    package(ws, "debt")
+    source = "pub fn first() {}\npub fn other() {}\npub fn invoke() { first(); }\n"
+    write(ws, "src/lib.rs", source)
+    policy = 'version=1\n[[rules.forbid]]\nid="no-call"\nfrom="debt::invoke"\nto=["debt::first","debt::other"]\n'
+    write(ws, "cratelens.toml", policy)
+    check(ws, 1)
+    draft = run([CLI, "init"], ws)
+    assert all(w["count"] > 0 for w in tomllib.loads(draft)["waivers"])
+    write(ws, "cratelens.toml", draft)
+    write(ws, "src/lib.rs", "\n" * 8 + source)
+    check(ws, 0)
+    write(ws, "src/lib.rs", source.replace("first();", "first(); first();"))
+    assert "debt::first" in check(ws, 1)
+    write(ws, "src/lib.rs", source.replace("first();", "other();"))
+    result = check(ws, 1)
+    assert "debt::other" in result and "unused_allow" in result, result
+    write(ws, "src/lib.rs", source.replace("first();", ""))
+    assert "unused_allow" in check(ws, 0)
+    assert "unused_allow" in run([CLI, "check", "--strict-waivers"], ws, 1)
+
+
+def main():
+    if "RUSTUP_TOOLCHAIN" not in os.environ:
+        os.environ["RUSTUP_TOOLCHAIN"] = run(["rustup", "show", "active-toolchain"], ROOT).split()[0]
+    with tempfile.TemporaryDirectory(prefix="cratelens policy ") as tmp:
+        for suite in (init_inventory, resolved_and_patched, file_limits, waiver_counts):
+            suite(Path(tmp))
+    print("Verified manifest inventory, selected sources, measured file limits, waiver counts and clean init stdout.")
+
+
+if __name__ == "__main__":
+    main()
