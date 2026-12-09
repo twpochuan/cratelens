@@ -5,7 +5,6 @@ use crate::{
     policy::{self, Policy},
     policy_checks, waivers,
 };
-use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -190,7 +189,7 @@ fn analyze(root: &Path, options: &Options, mut policy: Option<&mut Policy>) -> A
             .gaps
             .extend(observed.gaps.iter().map(|g| Diagnostic::parse(g)));
     }
-    let mut inactive = BTreeSet::new();
+    let mut inactive = waivers::ExcludedTargets::new();
     let scan = tc
         .check_driver()
         .map_err(|e| cargo_scan::Error::Incomplete(format!("toolchain_mismatch: {e}")))

@@ -171,6 +171,19 @@ def waiver_counts(top):
     write(ws, "cratelens.toml", absent)
     assert "debt::missing" in check(ws, 0)
     write(ws, "cratelens.toml", draft)
+    write(ws, "cratelens.toml", "version=1\n[manifest]\n")
+    assert "vacuous_rule" in check(ws, 0)
+    unavailable = "windows" if os.name != "nt" else "unix"
+    target = f"std::os::{unavailable}::ffi::OsStrExt"
+    platform = f'[[rules.forbid]]\nid="platform"\nfrom="debt::invoke"\nto=["{target}", "debt::other"]\n'
+    scope = tomllib.loads(draft)["waivers"][0]["scenario"]
+    allowance = (f'[[waivers]]\nrule="platform"\nscenario="{scope}"\ncount=1\n'
+                 f'key={{source="debt::invoke",target="{target}",kind="call",origin="source"}}\n')
+    write(ws, "cratelens.toml", "version=1\n" + platform + allowance)
+    assert "not-applicable-on-host" in run([CLI, "check", "--strict-waivers"], ws)
+    write(ws, "cratelens.toml", "version=1\n" + platform + allowance.replace(target, "debt::other"))
+    assert "unused_allow" in run([CLI, "check", "--strict-waivers"], ws, 1)
+    write(ws, "cratelens.toml", draft)
     write(ws, "src/lib.rs", "compile_error!(\"incomplete fixture\");\n")
     before = (ws / "cratelens.toml").read_bytes()
     partial = subprocess.run([CLI, "init"], cwd=ws, capture_output=True, text=True)

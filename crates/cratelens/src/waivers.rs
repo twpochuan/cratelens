@@ -111,12 +111,14 @@ pub(crate) fn draft(findings: &[Finding], scenario: &str) -> Vec<Waiver> {
         .collect()
 }
 
+pub(crate) type ExcludedTargets = BTreeMap<String, BTreeSet<String>>;
+
 pub(crate) fn apply(
     waivers: &[Waiver],
     scenario: &str,
     complete: bool,
     strict: bool,
-    inapplicable_rules: &BTreeSet<String>,
+    excluded: &ExcludedTargets,
     mut findings: Vec<Finding>,
 ) -> WaiverResult {
     let seen = observed(&findings);
@@ -125,7 +127,12 @@ pub(crate) fn apply(
     let mut health = Vec::new();
     for w in waivers {
         let id = (w.rule.clone(), w.key.clone());
-        let applicable = w.scenario == scenario && !inapplicable_rules.contains(&w.rule);
+        let unavailable = excluded.get(&w.rule).is_some_and(|targets| {
+            targets
+                .iter()
+                .any(|p| crate::judge::matches(p, &w.key.target))
+        });
+        let applicable = w.scenario == scenario && !unavailable;
         let n = if applicable {
             seen.get(&id).copied().unwrap_or_default()
         } else {
@@ -241,7 +248,7 @@ mod tests {
             hit("store::open", 42),
             hit("store::close", 44),
         ];
-        let r = apply(&w, "dev", true, false, &BTreeSet::new(), incoming);
+        let r = apply(&w, "dev", true, false, &ExcludedTargets::new(), incoming);
         assert_eq!(r.findings.len(), 2);
         assert!(
             r.counts
@@ -264,16 +271,16 @@ mod tests {
             (true, "dev", true, "not-applicable-on-host"),
         ] {
             let ignored = if absent {
-                BTreeSet::from(["boundary".to_owned()])
+                ExcludedTargets::from([("boundary".into(), BTreeSet::from(["**".into()]))])
             } else {
-                BTreeSet::new()
+                ExcludedTargets::new()
             };
             let r = apply(&w, scenario, complete, true, &ignored, vec![]);
             assert!(r.findings.is_empty());
             assert_eq!(r.counts[0].status, status);
         }
         for (strict, severity) in [(false, Severity::Warning), (true, Severity::Error)] {
-            let r = apply(&w, "dev", true, strict, &BTreeSet::new(), vec![]);
+            let r = apply(&w, "dev", true, strict, &ExcludedTargets::new(), vec![]);
             assert_eq!(
                 (&r.findings[0].kind[..], &r.findings[0].severity),
                 ("unused_allow", &severity)
@@ -300,12 +307,19 @@ mod tests {
         let w = draft(&[f.clone()], "dev");
         f.hops = f.edges[2..].to_vec();
         assert!(
-            apply(&w, "dev", true, false, &BTreeSet::new(), vec![f.clone()])
-                .findings
-                .is_empty()
+            apply(
+                &w,
+                "dev",
+                true,
+                false,
+                &ExcludedTargets::new(),
+                vec![f.clone()]
+            )
+            .findings
+            .is_empty()
         );
         f.edges[0].count = 2;
-        let r = apply(&w, "dev", true, false, &BTreeSet::new(), vec![f]);
+        let r = apply(&w, "dev", true, false, &ExcludedTargets::new(), vec![f]);
         assert_eq!(r.findings.len(), 1);
         assert_eq!(r.counts.iter().map(|k| k.open).sum::<usize>(), 1);
     }

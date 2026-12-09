@@ -24,6 +24,23 @@ pub(crate) struct ManifestPolicy {
 }
 
 impl ManifestPolicy {
+    pub fn rule_ids(&self) -> impl Iterator<Item = &'static str> {
+        [
+            (self.forbid_patches, "manifest.forbid_patches"),
+            (
+                !self.forbid_build_scripts.is_empty(),
+                "manifest.forbid_build_scripts",
+            ),
+            (self.strict_direct_deps, "manifest.strict_direct_deps"),
+            (
+                !self.resolved_sources.is_empty(),
+                "manifest.resolved_sources",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(enabled, id)| enabled.then_some(id))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !self.strict_direct_deps && !self.packages.is_empty() {
             return Err("manifest.packages requires strict_direct_deps".into());

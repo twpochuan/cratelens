@@ -71,6 +71,15 @@ pub(crate) fn load(path: &Path, required: bool) -> Result<Option<Policy>, String
     }
     waivers::validate(&file.waivers)?;
     let mut ids = BTreeSet::new();
+    if let Some(m) = &file.manifest {
+        ids.extend(m.rule_ids().map(str::to_owned));
+        if m.rule_ids().next().is_none() {
+            ids.insert("manifest".into());
+        }
+    }
+    if file.limits.is_some() {
+        ids.insert("limits.file_lines".into());
+    }
     let mut forbid = Vec::new();
     for rule in file.rules.forbid {
         if rule.to.is_empty()
@@ -106,7 +115,10 @@ pub(crate) fn load(path: &Path, required: bool) -> Result<Option<Policy>, String
 }
 
 impl Policy {
-    pub fn apply_target(&mut self, cfg: &BTreeSet<String>) -> (BTreeSet<String>, Vec<Diagnostic>) {
+    pub fn apply_target(
+        &mut self,
+        cfg: &BTreeSet<String>,
+    ) -> (waivers::ExcludedTargets, Vec<Diagnostic>) {
         // An explicit std OS namespace has a known target-family restriction.
         let excluded = |p: &str| {
             let parts: Vec<_> = p.split("::").take(3).collect();
@@ -116,11 +128,12 @@ impl Policy {
                 _ => false,
             }
         };
-        let mut ids = BTreeSet::new();
+        let mut skipped = waivers::ExcludedTargets::new();
         let mut exclusions = Vec::new();
         let mut keep = |id: &str, patterns: &mut Vec<String>| {
             patterns.retain(|p| {
                 if excluded(p) {
+                    skipped.entry(id.to_owned()).or_default().insert(p.clone());
                     exclusions.push(Diagnostic {
                         code: "not-applicable-on-host".into(),
                         detail: format!("{id}: {p} is outside the selected target family"),
@@ -131,14 +144,17 @@ impl Policy {
                 }
             });
             if patterns.is_empty() {
-                ids.insert(id.to_owned());
+                skipped
+                    .entry(id.to_owned())
+                    .or_default()
+                    .insert("**".into());
                 false
             } else {
                 true
             }
         };
         self.forbid.retain_mut(|r| keep(&r.id, &mut r.to));
-        (ids, exclusions)
+        (skipped, exclusions)
     }
 
     pub fn health(&self, refs: &[Reference]) -> Vec<Finding> {
@@ -158,7 +174,7 @@ impl Policy {
                     rule: id.into(),
                     kind: "vacuous_rule".into(),
                     origin: "policy".into(),
-                    reason: "The policy permits every source.".into(),
+                    reason: "The rule permits every candidate.".into(),
                     severity: Severity::Warning,
                     ..Default::default()
                 });
@@ -180,6 +196,9 @@ impl Policy {
                 }
             }
         };
+        if let Some(m) = &self.manifest {
+            check("manifest", &[], m.rule_ids().next().is_none());
+        }
         for r in &self.forbid {
             check(&r.id, &r.to, false);
         }
