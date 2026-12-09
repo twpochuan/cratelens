@@ -23,6 +23,7 @@ pub(super) struct Target {
 
 #[derive(Deserialize)]
 pub(super) struct Package {
+    pub(super) publish: Option<Vec<String>>,
     pub(super) id: String,
     pub(super) name: String,
     pub(super) manifest_path: PathBuf,

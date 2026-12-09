@@ -7,8 +7,9 @@ use crate::report::Finding;
 pub(crate) use bindings::link_bindings;
 pub(crate) use rules::{
     BoundaryPolicy, ConstructRule, CycleRule, GatewayRule, LayerRule, Modules, PublicApiRule,
+    Scope, valid_pattern,
 };
-use rules::{Scope, crate_name, reaches};
+use rules::{crate_name, reaches};
 use std::collections::BTreeSet;
 
 #[derive(Default)]
@@ -52,7 +53,7 @@ impl BoundaryPolicy {
         let has_owner_rule = self.layers.iter().any(|r| r.scope == Scope::Owner)
             || self.acyclic.iter().any(|r| r.scope == Scope::Owner);
         for r in refs {
-            if r.kind == "definition" {
+            if matches!(r.kind.as_str(), "definition" | "usage_export") {
                 continue;
             }
             if r.kind == "module" {

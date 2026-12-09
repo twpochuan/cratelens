@@ -1,0 +1,35 @@
+name: CrateLens PR
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: Architecture review
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - name: Compare the two checked revisions
+        env:
+          CRATELENS_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CRATELENS_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python head/tools/pr-check.py base head feedback
+      - name: Retain reports for read-only and writable pull requests
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cratelens-pr-review
+          path: feedback/
+          if-no-files-found: error
+          retention-days: 7

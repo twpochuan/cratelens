@@ -34,7 +34,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         let len = self.references.len();
         self.record(id, def, span, kind, Vec::new());
         if let Some(hit) = self.references.get_mut(len) {
-            hit.source = source.to_owned();
+            hit.api_owner = Some(std::mem::replace(&mut hit.source, source.to_owned()));
         }
     }
 
@@ -161,6 +161,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         span: Span,
         kind: &'static str,
     ) {
+        self.api_record(id, &source, target, span, "usage_export");
         match self.tcx.def_kind(target) {
             DefKind::Struct
             | DefKind::Union

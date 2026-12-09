@@ -108,6 +108,14 @@ jobs:
         run: python -m pip install --disable-pip-version-check jsonschema==4.25.1
       - name: Qualify all verdicts, the portable golden and schema-valid SARIF
         run: python tests/stage1_reports.py
+      - name: Qualify report comparisons, reachability and scenario coverage
+        shell: bash
+        run: |
+          python tests/stage2_diff.py
+          python tests/stage2_cfg.py
+          python tests/stage2_scenarios.py
+          python tests/stage2_usage.py
+          python -B -m unittest discover -s tests -p test_pr_feedback.py -v
       - name: Run self-checks and collect reports
         if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
         env:

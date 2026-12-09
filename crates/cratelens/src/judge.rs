@@ -3,7 +3,21 @@ use serde::Deserialize;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Default, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Declaration {
+    pub candidate: bool,
+    pub exposed_by: Option<String>,
+    pub owner_type: Option<(String, String)>,
+    pub roots: Vec<String>,
+    pub trait_member: Option<(String, String)>,
+}
+
+#[derive(Clone, Default, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Reference {
+    #[serde(default)]
+    pub usage: Option<Declaration>,
+    pub api_owner: Option<String>,
+    #[serde(skip)]
+    pub publishable_api: bool,
     pub source: String,
     pub source_module: String,
     pub target: String,
@@ -40,12 +54,19 @@ impl Reference {
     pub(crate) fn is_dependency(&self) -> bool {
         !matches!(
             self.kind.as_str(),
-            "construct" | "module" | "definition" | "api" | "api_hidden" | "unsafe" | "ffi"
+            "construct"
+                | "usage_export"
+                | "module"
+                | "definition"
+                | "api"
+                | "api_hidden"
+                | "unsafe"
+                | "ffi"
         )
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Rule {
     pub id: String,
     pub from: String,
@@ -72,7 +93,14 @@ pub(crate) fn direct(rules: &[Rule], refs: &[Reference]) -> Vec<Finding> {
         for r in refs {
             if matches!(
                 r.kind.as_str(),
-                "definition" | "module" | "api" | "api_hidden" | "construct" | "unsafe" | "ffi"
+                "usage_export"
+                    | "definition"
+                    | "module"
+                    | "api"
+                    | "api_hidden"
+                    | "construct"
+                    | "unsafe"
+                    | "ffi"
             ) {
                 continue;
             }

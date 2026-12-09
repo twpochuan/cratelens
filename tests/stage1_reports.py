@@ -56,7 +56,7 @@ def portable(workspace, newline, validator):
     git(ws, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
         "-c", "commit.gpgsign=false", "commit", "-qm", "Fix the report input")
     report = check(ws, "json", 1)
-    assert report["verdict"] == "VIOLATION" and report["gating"] and report["schema_version"] == 1
+    assert report["verdict"] == "VIOLATION" and report["gating"] and report["schema_version"] == 2
     execution = report["execution"]
     rustc = subprocess.check_output(["rustc", "-vV"], cwd=ws, text=True)
     identity = dict(line.split(": ", 1) for line in rustc.splitlines() if ": " in line)

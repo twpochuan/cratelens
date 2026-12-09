@@ -12,7 +12,7 @@ pub(crate) enum Scope {
 
 impl Copy for Scope {}
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ModulePolicy {
     pub allow_internal: BTreeMap<String, Vec<String>>,
@@ -23,7 +23,7 @@ pub(crate) struct ModulePolicy {
 }
 pub(crate) type Modules = BTreeMap<String, ModulePolicy>;
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LayerRule {
     #[serde(default, deserialize_with = "explicit_id")]
@@ -33,7 +33,7 @@ pub(crate) struct LayerRule {
     #[serde(default)]
     pub reason: String,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CycleRule {
     #[serde(default, deserialize_with = "explicit_id")]
@@ -42,7 +42,7 @@ pub(crate) struct CycleRule {
     #[serde(default)]
     pub reason: String,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GatewayRule {
     #[serde(default, deserialize_with = "explicit_id")]
@@ -52,7 +52,7 @@ pub(crate) struct GatewayRule {
     #[serde(default)]
     pub reason: String,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ConstructRule {
     #[serde(default, deserialize_with = "explicit_id")]
@@ -65,7 +65,7 @@ pub(crate) struct ConstructRule {
     #[serde(default)]
     pub reason: String,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PublicApiRule {
     #[serde(default, deserialize_with = "explicit_id")]
@@ -78,7 +78,7 @@ pub(crate) struct PublicApiRule {
     pub reason: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct BoundaryPolicy {
     pub modules: Modules,
     pub layers: Vec<LayerRule>,
@@ -106,7 +106,7 @@ fn identifier(s: &str) -> bool {
 fn named_path(s: &str) -> bool {
     s.split("::").all(identifier)
 }
-fn valid_pattern(s: &str) -> bool {
+pub(crate) fn valid_pattern(s: &str) -> bool {
     s == "**" || named_path(s.strip_suffix("::**").unwrap_or(s))
 }
 // A local module's exact rustc path can include synthetic segments such as
@@ -302,7 +302,7 @@ impl BoundaryPolicy {
         Ok(())
     }
 
-    pub(super) fn owner(&self, module: &str) -> Option<String> {
+    pub(crate) fn owner(&self, module: &str) -> Option<String> {
         let krate = crate_name(module);
         let policy = self.modules.get(krate)?;
         let relative = module.strip_prefix(krate)?.trim_start_matches("::");

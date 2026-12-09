@@ -15,6 +15,7 @@ mod facts;
 mod inputs;
 mod macro_sites;
 mod symbols;
+mod usage;
 mod workspace;
 mod workspace_paths;
 

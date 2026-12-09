@@ -15,7 +15,7 @@ CLI = (ROOT / TARGET / "debug" / ("cratelens.exe" if os.name == "nt" else "crate
 
 
 def run(command, cwd, status=0):
-    result = subprocess.run(command, cwd=cwd, capture_output=True, text=True,
+    result = subprocess.run(command, cwd=cwd, capture_output=True, encoding="utf-8",
                             env={**os.environ, "CARGO_NET_OFFLINE": "true"})
     assert result.returncode == status, (command, status, result.returncode, result.stdout, result.stderr)
     return result.stdout

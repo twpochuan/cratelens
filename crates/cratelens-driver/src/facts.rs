@@ -41,6 +41,10 @@ pub(crate) struct Reference {
     binding: Option<String>,
     upstream: Vec<(String, String)>,
     kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<crate::usage::Declaration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    api_owner: Option<String>,
 }
 
 pub(crate) struct Collector<'a, 'tcx> {
@@ -138,9 +142,17 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
     }
 
     fn types(&self, id: HirId) -> Option<&'tcx TypeckResults<'tcx>> {
+        // Anonymous constants have their own type-checking query even when their
+        // nodes share the surrounding function's HIR owner.
+        let body_owner = self
+            .tcx
+            .hir_parent_iter(id)
+            .take_while(|(parent, _)| parent.owner == id.owner)
+            .find_map(|(_, node)| node.associated_body().map(|(owner, _)| owner))
+            .unwrap_or(id.owner.def_id);
         self.tcx
-            .has_typeck_results(id.owner.def_id)
-            .then(|| self.tcx.typeck(id.owner.def_id))
+            .has_typeck_results(body_owner)
+            .then(|| self.tcx.typeck(body_owner))
             .filter(|types| types.hir_owner == id.owner)
     }
 
@@ -266,6 +278,11 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         }
         let target_module = self.module_of(target);
         let target_unit = format!("{:?}", self.tcx.stable_crate_id(target.krate));
+        let usage = if kind == "definition" || kind == "module" {
+            crate::usage::declaration(self.tcx, target)
+        } else {
+            None
+        };
         let target = definition_path(self.tcx, target);
         via.retain(|path| path != &target);
         via.sort();
@@ -285,6 +302,8 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             } else {
                 None
             },
+            usage,
+            api_owner: None,
             origin,
             binding: None,
             upstream: Vec::new(),

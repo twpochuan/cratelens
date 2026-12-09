@@ -9,7 +9,7 @@ fn default_patterns() -> Vec<String> {
     vec!["**/*.rs".into()]
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LimitsPolicy {
     #[serde(default = "default_patterns")]
@@ -19,7 +19,7 @@ pub(crate) struct LimitsPolicy {
     files: Vec<FileLimit>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileLimit {
     path: String,
@@ -27,7 +27,7 @@ struct FileLimit {
     severity: Level,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Level {
     Warn,
@@ -43,6 +43,10 @@ fn pattern(value: &str) -> Result<Pattern, String> {
     Pattern::new(value).map_err(|e| format!("invalid limits pattern {value}: {e}"))
 }
 impl LimitsPolicy {
+    pub(crate) fn has_thresholds(&self) -> bool {
+        !self.files.is_empty() || (self.warn_file_lines.is_some() && !self.include.is_empty())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let mut paths = BTreeSet::new();
         for f in &self.files {

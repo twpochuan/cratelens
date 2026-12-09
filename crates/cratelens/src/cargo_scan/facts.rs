@@ -7,7 +7,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+#[derive(Default)]
 pub(crate) struct Scan {
+    pub unit_cfg: BTreeMap<String, BTreeSet<String>>,
     pub inputs: Vec<crate::report::Input>,
     pub refs: Vec<Reference>,
     pub gaps: Vec<String>,
@@ -17,6 +19,7 @@ pub(crate) struct Scan {
 #[derive(Deserialize)]
 struct Unit {
     reads: BTreeMap<PathBuf, String>,
+    cfg_digest: String,
     package_dir: PathBuf,
     src: PathBuf,
     crate_name: String,
@@ -161,7 +164,10 @@ fn take_unit(
 }
 
 fn valid_reference(r: &Reference) -> bool {
-    r.line > 0
+    (!matches!(r.kind.as_str(), "definition" | "module") || r.usage.is_some())
+        && !r.unit.is_empty()
+        && !r.target_unit.is_empty()
+        && r.line > 0
         && r.column > 0
         && !r.source.is_empty()
         && !r.target.is_empty()
@@ -174,21 +180,25 @@ fn valid_reference(r: &Reference) -> bool {
         && r.file.as_bytes().get(1..3) != Some(b":/")
 }
 
+fn valid_digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn trusted_inputs(
     unit: &Unit,
     root: &Path,
     build: &Path,
 ) -> Result<Vec<crate::report::Input>, String> {
     use sha2::{Digest, Sha256};
+    if !valid_digest(&unit.cfg_digest) {
+        return Err("invalid compiler configuration digest".into());
+    }
     let mut includes_crate_root = false;
     let mut inputs = Vec::new();
     for (original, expected) in &unit.reads {
-        if !original.is_absolute()
-            || expected.len() != 64
-            || !expected
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if !original.is_absolute() || !valid_digest(expected) {
             return Err("invalid compiler input identity".into());
         }
         let canonical = crate::workspace_paths::canonical(original)
@@ -249,10 +259,8 @@ pub(super) fn reconcile(
     root: &Path,
 ) -> Scan {
     let mut scan = Scan {
-        inputs: Vec::new(),
-        refs: Vec::new(),
         gaps: build.gaps,
-        units: Vec::new(),
+        ..Default::default()
     };
     let mut pool = load(directory, tc, &mut scan.gaps);
     let build_dir =
@@ -284,7 +292,19 @@ pub(super) fn reconcile(
             .extend(artifact.features.iter().map(String::as_str));
         match take_unit(&mut pool, artifact, package, &build_dir, triple) {
             Ok(mut unit) => {
+                let public_library = !artifact.profile.test
+                    && package
+                        .publish
+                        .as_ref()
+                        .is_none_or(|registries| !registries.is_empty())
+                    && target.kind.iter().any(|kind| {
+                        matches!(
+                            kind.as_str(),
+                            "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
+                        )
+                    });
                 let normalized = unit.refs.iter_mut().all(|r| {
+                    r.publishable_api = public_library;
                     if let Some(path) = crate::workspace_paths::reported(&r.file) {
                         r.file = path;
                         true
@@ -301,6 +321,10 @@ pub(super) fn reconcile(
                         continue;
                     }
                 }
+                scan.unit_cfg
+                    .entry(label.clone())
+                    .or_default()
+                    .insert(unit.cfg_digest);
                 if unit.unattributed_references != 0 {
                     scan.gaps.push(format!(
                         "driver_io_error: {label}: {} direct references could not be resolved or attributed to a workspace location",
@@ -381,6 +405,7 @@ mod tests {
         fs::write(&generated, [0, 255, 13, 10]).unwrap();
         let mut unit = Unit {
             reads: BTreeMap::new(),
+            cfg_digest: "0".repeat(64),
             package_dir: root.clone(),
             src: crate::workspace_paths::canonical(&src).unwrap(),
             crate_name: "fixture".into(),
