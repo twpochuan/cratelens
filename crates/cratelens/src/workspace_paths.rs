@@ -1,5 +1,9 @@
 use std::path::{Component, Path, PathBuf};
 
+pub(crate) fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path)
+}
+
 pub(crate) fn portable(path: &Path) -> Option<String> {
     let mut parts = Vec::new();
     for part in path.components() {
@@ -62,21 +66,4 @@ pub(crate) fn reported(s: &str) -> Option<String> {
         s.to_owned()
     };
     policy_path(&posix).then_some(posix)
-}
-
-// Git's prefix is relative to the repository root, even for nested Cargo workspaces.
-pub(crate) fn repository_prefix(workspace: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .current_dir(workspace)
-        .args(["rev-parse", "--show-prefix"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let raw = std::str::from_utf8(&output.stdout)
-        .ok()?
-        .strip_suffix('\n')?;
-    let prefix = raw.strip_suffix('\r').unwrap_or(raw).trim_end_matches('/');
-    (prefix.is_empty() || policy_path(prefix)).then(|| prefix.to_owned())
 }

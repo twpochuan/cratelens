@@ -1,4 +1,4 @@
-use super::Observations;
+use super::observations::Observations;
 use crate::{report::Severity, workspace_paths};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -51,8 +51,7 @@ fn load_config(
     stack: &mut BTreeSet<PathBuf>,
     found: &mut BTreeMap<(String, String), PathBuf>,
 ) -> Result<(), String> {
-    let location = path
-        .canonicalize()
+    let location = workspace_paths::canonical(path)
         .map_err(|e| format!("read Cargo config {}: {e}", path.display()))?;
     if !stack.insert(location.clone()) {
         return Err(format!("cyclic Cargo config include at {}", path.display()));

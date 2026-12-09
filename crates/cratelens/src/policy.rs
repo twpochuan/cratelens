@@ -1,12 +1,15 @@
+mod health;
+
 use crate::boundaries::{
     BoundaryPolicy, ConstructRule, CycleRule, GatewayRule, LayerRule, Modules, PublicApiRule,
 };
-use crate::judge::{self, Reference, Rule};
+use crate::judge::Rule;
 use crate::policy_checks::{LimitsPolicy, ManifestPolicy};
-use crate::report::{Diagnostic, Finding, Severity};
+use crate::report::Diagnostic;
+use crate::selection::Selection;
 use crate::waivers::{self, Waiver};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -15,6 +18,8 @@ use std::path::Path;
 #[serde(deny_unknown_fields)]
 struct PolicyFile {
     version: u32,
+    #[serde(default)]
+    scenarios: BTreeMap<String, Selection>,
     #[serde(default)]
     rules: Rules,
     #[serde(default)]
@@ -27,7 +32,7 @@ struct PolicyFile {
     waivers: Vec<Waiver>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Coverage {
     #[serde(default)]
@@ -37,6 +42,7 @@ pub(crate) struct Coverage {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Rules {
+    unreferenced: Vec<crate::unreferenced::Rule>,
     forbid: Vec<Forbid>,
     layers: Vec<LayerRule>,
     acyclic: Vec<CycleRule>,
@@ -55,7 +61,10 @@ struct Forbid {
     reason: String,
 }
 
+#[derive(Clone)]
 pub(crate) struct Policy {
+    pub unreferenced: Vec<crate::unreferenced::Rule>,
+    pub scenarios: BTreeMap<String, Selection>,
     pub ids: BTreeSet<String>,
     pub forbid: Vec<Rule>,
     pub boundaries: BoundaryPolicy,
@@ -85,9 +94,19 @@ pub(crate) fn load(path: &Path, required: bool) -> Result<Option<Policy>, String
         }
         other => other.map_err(|e| format!("read policy {display}: {e}"))?,
     };
-    let file: PolicyFile = toml::from_str(&text).map_err(|e| format!("policy {display}: {e}"))?;
+    let mut file: PolicyFile =
+        toml::from_str(&text).map_err(|e| format!("policy {display}: {e}"))?;
     if file.version != 1 {
         return Err(format!("unsupported policy version {}", file.version));
+    }
+    for (name, selection) in &mut file.scenarios {
+        if name.trim().is_empty() || name.chars().any(char::is_control) || name.contains(";target=")
+        {
+            return Err(format!("invalid scenario name {name:?}"));
+        }
+        selection
+            .normalize()
+            .map_err(|error| format!("scenario {name}: {error}"))?;
     }
     for p in &file.coverage.required_files {
         if !crate::workspace_paths::policy_path(p) {
@@ -135,6 +154,9 @@ pub(crate) fn load(path: &Path, required: bool) -> Result<Option<Policy>, String
             reason: rule.reason,
         });
     }
+    for rule in &mut file.rules.unreferenced {
+        rule.validate(&mut ids)?;
+    }
     let mut boundaries = BoundaryPolicy {
         modules: file.modules,
         layers: file.rules.layers,
@@ -145,7 +167,9 @@ pub(crate) fn load(path: &Path, required: bool) -> Result<Option<Policy>, String
     };
     boundaries.validate(&mut ids)?;
     Ok(Some(Policy {
+        unreferenced: file.rules.unreferenced,
         ids,
+        scenarios: file.scenarios,
         forbid,
         boundaries,
         manifest: file.manifest,
@@ -199,64 +223,17 @@ impl Policy {
         self.boundaries
             .gateway
             .retain_mut(|r| keep(&r.id, &mut r.targets));
+        self.boundaries
+            .public_api_forbid
+            .retain_mut(|r| keep(&r.id, &mut r.forbid_types));
+        self.boundaries.construct.retain(|r| {
+            if excluded(&r.ty) {
+                let mut targets = vec![r.ty.clone()];
+                keep(&r.id, &mut targets)
+            } else {
+                true
+            }
+        });
         (skipped, exclusions)
-    }
-
-    pub fn health(&self, refs: &[Reference]) -> Vec<Finding> {
-        let names: BTreeSet<_> = refs
-            .iter()
-            .filter(|r| matches!(r.kind.as_str(), "definition" | "module"))
-            .map(|r| r.target.as_str())
-            .collect();
-        let crates: BTreeSet<_> = names
-            .iter()
-            .filter_map(|name| name.split("::").next())
-            .collect();
-        let mut out = Vec::new();
-        let mut check = |id: &str, targets: &[String], universal: bool| {
-            if universal {
-                out.push(Finding {
-                    rule: id.into(),
-                    kind: "vacuous_rule".into(),
-                    origin: "policy".into(),
-                    reason: "The rule permits every candidate.".into(),
-                    severity: Severity::Warning,
-                    ..Default::default()
-                });
-            }
-            for p in targets {
-                if crates.contains(p.split("::").next().unwrap_or(""))
-                    && !names.iter().any(|n| judge::matches(p, n))
-                {
-                    out.push(Finding {
-                        rule: id.into(),
-                        target: p.clone(),
-                        kind: "rule_target_absent".into(),
-                        origin: "policy".into(),
-                        reason: "No matching definition in the selected workspace configuration."
-                            .into(),
-                        severity: Severity::Warning,
-                        ..Default::default()
-                    });
-                }
-            }
-        };
-        if let Some(m) = &self.manifest {
-            check("manifest", &[], m.rule_ids().next().is_none());
-        }
-        for r in &self.forbid {
-            check(&r.id, &r.to, false);
-        }
-        for r in &self.boundaries.gateway {
-            check(&r.id, &r.targets, r.only_from.iter().any(|s| s == "**"));
-        }
-        for r in &self.boundaries.construct {
-            check(
-                &r.id,
-                std::slice::from_ref(&r.ty),
-                r.only_from.iter().any(|s| s == "**") && r.allowed_traits.is_none(),
-            );
-        }
-        out
     }
 }

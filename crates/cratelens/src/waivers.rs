@@ -1,15 +1,6 @@
-use crate::report::{Finding, Severity};
+use crate::report::{EvidenceKey, Finding, Severity, WaiverCount};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct EvidenceKey {
-    pub source: String,
-    pub target: String,
-    pub kind: String,
-    pub origin: String,
-}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -18,17 +9,6 @@ pub(crate) struct Waiver {
     pub scenario: String,
     pub key: EvidenceKey,
     pub count: usize,
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct WaiverCount {
-    pub rule: String,
-    pub scenario: String,
-    pub key: EvidenceKey,
-    pub observed: usize,
-    pub allowed: usize,
-    pub open: usize,
-    pub status: &'static str,
 }
 
 pub(crate) struct WaiverResult {
@@ -60,6 +40,22 @@ pub(crate) fn validate(waivers: &[Waiver]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Give a Stage 1 allowance for this concrete Cargo configuration its selected name.
+pub(crate) fn in_scenario(
+    waivers: &[Waiver],
+    name: &str,
+    signature: &str,
+) -> Result<Vec<Waiver>, String> {
+    let mut applicable = waivers.to_vec();
+    for w in &mut applicable {
+        if w.scenario == signature {
+            w.scenario = name.to_owned();
+        }
+    }
+    validate(&applicable)?;
+    Ok(applicable)
 }
 
 fn key(f: &Finding, source: &str, target: &str) -> EvidenceKey {
@@ -116,7 +112,7 @@ pub(crate) type ExcludedTargets = BTreeMap<String, BTreeSet<String>>;
 pub(crate) fn apply(
     waivers: &[Waiver],
     scenario: &str,
-    complete: bool,
+    complete: impl Fn(&str) -> bool,
     strict: bool,
     excluded: &ExcludedTargets,
     mut findings: Vec<Finding>,
@@ -142,7 +138,7 @@ pub(crate) fn apply(
             "outside-scenario"
         } else if !applicable {
             "not-applicable-on-host"
-        } else if !complete && n < w.count {
+        } else if !complete(&w.rule) && n < w.count {
             "incomplete"
         } else if n < w.count {
             "unused_allow"
@@ -248,7 +244,14 @@ mod tests {
             hit("store::open", 42),
             hit("store::close", 44),
         ];
-        let r = apply(&w, "dev", true, false, &ExcludedTargets::new(), incoming);
+        let r = apply(
+            &w,
+            "dev",
+            |_| true,
+            false,
+            &ExcludedTargets::new(),
+            incoming,
+        );
         assert_eq!(r.findings.len(), 2);
         assert!(
             r.counts
@@ -275,12 +278,12 @@ mod tests {
             } else {
                 ExcludedTargets::new()
             };
-            let r = apply(&w, scenario, complete, true, &ignored, vec![]);
+            let r = apply(&w, scenario, |_| complete, true, &ignored, vec![]);
             assert!(r.findings.is_empty());
             assert_eq!(r.counts[0].status, status);
         }
         for (strict, severity) in [(false, Severity::Warning), (true, Severity::Error)] {
-            let r = apply(&w, "dev", true, strict, &ExcludedTargets::new(), vec![]);
+            let r = apply(&w, "dev", |_| true, strict, &ExcludedTargets::new(), vec![]);
             assert_eq!(
                 (&r.findings[0].kind[..], &r.findings[0].severity),
                 ("unused_allow", &severity)
@@ -310,7 +313,7 @@ mod tests {
             apply(
                 &w,
                 "dev",
-                true,
+                |_| true,
                 false,
                 &ExcludedTargets::new(),
                 vec![f.clone()]
@@ -319,7 +322,7 @@ mod tests {
             .is_empty()
         );
         f.edges[0].count = 2;
-        let r = apply(&w, "dev", true, false, &ExcludedTargets::new(), vec![f]);
+        let r = apply(&w, "dev", |_| true, false, &ExcludedTargets::new(), vec![f]);
         assert_eq!(r.findings.len(), 1);
         assert_eq!(r.counts.iter().map(|k| k.open).sum::<usize>(), 1);
     }

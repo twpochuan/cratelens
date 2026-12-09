@@ -1,4 +1,4 @@
-use crate::{cargo_scan::selected_metadata, check::Selection};
+use crate::{cargo_scan::selected_metadata, selection::Selection};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

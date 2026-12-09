@@ -1,4 +1,4 @@
-use super::{BoundaryPolicy, CycleRule, Scope, dependency_reference, location};
+use super::rules::{BoundaryPolicy, CycleRule, Scope};
 use crate::judge::Reference;
 use crate::report::{Finding, Hop, Location};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -117,7 +117,7 @@ pub(super) fn cycles(
     let mut edges = Edges::new();
     let mut forward = Links::new();
     let mut reverse = Links::new();
-    for r in refs.iter().filter(|r| dependency_reference(r)) {
+    for r in refs.iter().filter(|r| r.is_dependency()) {
         if !units.contains(r.target_unit.as_str())
             || (rule.scope == Scope::Module && r.unit != r.target_unit)
         {
@@ -146,7 +146,7 @@ pub(super) fn cycles(
             .entry(to.clone())
             .or_default()
             .insert((
-                location(r),
+                r.location(),
                 r.kind.clone(),
                 r.source.clone(),
                 r.target.clone(),

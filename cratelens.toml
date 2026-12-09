@@ -8,14 +8,14 @@ reason = "Pass observed facts into the policy judge."
 
 [[rules.gateway]]
 id = "no-unsafe"
-targets = ["@unsafe"]
+targets = ["@unsafe", "@ffi"]
 only_from = []
-reason = "Keep product sources free of unsafe declarations and blocks."
+reason = "Keep product sources free of unsafe code and foreign interfaces."
 
 [[rules.gateway]]
 id = "portable-paths"
-targets = ["std::path::Path::components"]
-only_from = ["cratelens::workspace_paths::**"]
+targets = ["std::path::Path::components", "std::path::Path::canonicalize", "std::fs::canonicalize"]
+only_from = ["cratelens::workspace_paths", "cratelens_driver::workspace_paths"]
 reason = "Normalize workspace paths in the shared reporting path module."
 
 [[rules.forbid]]
@@ -29,3 +29,159 @@ id = "pure-waivers"
 from = "cratelens::waivers::**"
 to = ["std::fs::**", "std::process::**", "std::env::**", "std::time::**"]
 reason = "Evaluate policy using only the supplied facts."
+
+[[rules.forbid]]
+id = "pure-render"
+from = "cratelens::report::render::**"
+to = ["std::fs::**", "std::process::**", "std::env::**", "std::time::**"]
+reason = "Render reports from the supplied decision and evidence."
+
+[[rules.acyclic]]
+id = "module-cycles"
+scope = "module"
+reason = "Keep each executable's module graph acyclic."
+
+[[rules.layers]]
+id = "crate-direction"
+scope = "crate"
+layers = [["cratelens_driver"], ["cratelens"]]
+reason = "The CLI launches the driver. The driver operates independently of the CLI."
+
+[[rules.gateway]]
+id = "process-commands"
+targets = ["std::process::Command::**"]
+only_from = [
+    "build_script_build", "cratelens_driver::workspace", "cratelens::launcher",
+    "cratelens::repository", "cratelens::cargo_scan::invocation",
+    "cratelens::cargo_scan::build", "cratelens::cargo_scan::metadata",
+]
+reason = "Start child processes only in compiler, Cargo and Git adapters."
+
+[manifest]
+forbid_patches = true
+forbid_build_scripts = ["cratelens"]
+
+[limits]
+include = ["crates/**/*.rs"]
+warn_file_lines = 450
+
+[[limits.files]]
+path = "crates/cratelens/src/main.rs"
+max_lines = 150
+severity = "error"
+
+[modules.cratelens.allow_internal]
+"" = ["check"]
+"boundaries" = ["boundaries::bindings", "boundaries::graph"]
+"boundaries::bindings" = ["judge"]
+"boundaries::graph" = ["boundaries::rules"]
+"boundaries::rules" = ["judge"]
+"cargo_scan" = ["cargo_scan::cache", "cargo_scan::facts", "cargo_scan::metadata"]
+"cargo_scan::build" = ["cargo_scan::invocation", "launcher"]
+"cargo_scan::cache" = ["launcher", "selection"]
+"cargo_scan::cache::tests" = ["cargo_scan::cache", "cargo_scan::invocation"]
+"cargo_scan::facts" = ["cargo_scan::build", "judge"]
+"cargo_scan::facts::tests" = ["cargo_scan::facts"]
+"cargo_scan::invocation" = ["selection"]
+"cargo_scan::metadata" = ["cargo_scan::invocation"]
+"check" = ["check::analysis", "check::options", "diff", "init", "report::render", "snapshot"]
+"check::analysis" = ["boundaries", "cargo_scan", "policy::health", "policy_checks"]
+"check::options" = ["report", "selection"]
+"check::options::tests" = ["check::options"]
+"compare" = ["compare::input", "compare::render"]
+"compare::input" = []
+"compare::render" = []
+"diff" = ["compare"]
+"init" = ["boundaries", "policy_checks::inventory", "waivers"]
+"judge" = ["report"]
+"judge::tests" = ["judge"]
+"launcher" = ["workspace_paths"]
+"policy" = ["policy_checks::limits", "policy_checks::manifest", "unreferenced", "waivers"]
+"policy::health" = ["policy"]
+"policy_checks" = ["policy_checks::limits", "policy_checks::manifest"]
+"policy_checks::inventory" = ["cargo_scan::metadata", "workspace_paths"]
+"policy_checks::limits" = ["policy_checks::observations", "repository"]
+"policy_checks::manifest" = ["policy_checks::inventory", "policy_checks::patches"]
+"policy_checks::observations" = ["report"]
+"policy_checks::patches" = ["policy_checks::observations", "workspace_paths"]
+"report" = []
+"report::render" = ["compare::render", "report"]
+"repository" = ["workspace_paths"]
+"selection" = []
+"snapshot" = ["policy"]
+"unreferenced" = ["boundaries::rules"]
+"unreferenced::tests" = ["unreferenced"]
+"waivers" = ["judge"]
+"waivers::tests" = ["waivers"]
+"workspace_paths" = []
+
+[modules.cratelens.allow_external]
+"" = []
+"boundaries" = []
+"boundaries::bindings" = []
+"boundaries::graph" = []
+"boundaries::rules" = []
+"cargo_scan" = []
+"cargo_scan::build" = []
+"cargo_scan::cache" = []
+"cargo_scan::cache::tests" = []
+"cargo_scan::facts" = []
+"cargo_scan::facts::tests" = []
+"cargo_scan::invocation" = []
+"cargo_scan::metadata" = []
+"check" = []
+"check::analysis" = []
+"check::options" = []
+"check::options::tests" = []
+"compare" = []
+"compare::input" = []
+"compare::render" = []
+"diff" = []
+"init" = []
+"judge" = []
+"judge::tests" = []
+"launcher" = ["cratelens_driver"]
+"policy" = []
+"policy::health" = []
+"policy_checks" = []
+"policy_checks::inventory" = []
+"policy_checks::limits" = []
+"policy_checks::manifest" = []
+"policy_checks::observations" = []
+"policy_checks::patches" = []
+"report" = []
+"report::render" = []
+"repository" = []
+"selection" = []
+"snapshot" = []
+"unreferenced" = []
+"unreferenced::tests" = []
+"waivers" = []
+"waivers::tests" = []
+"workspace_paths" = []
+
+[modules.cratelens_driver.allow_internal]
+"" = ["workspace"]
+"facts" = ["usage", "workspace_paths"]
+"facts::api" = ["facts"]
+"facts::bindings" = ["facts"]
+"facts::visit" = ["facts::api", "facts::bindings"]
+"inputs" = []
+"macro_sites" = []
+"symbols" = []
+"usage" = ["symbols"]
+"workspace" = ["facts", "inputs", "macro_sites"]
+"workspace_paths" = []
+
+[modules.cratelens_driver.allow_external]
+"" = []
+"facts" = []
+"facts::api" = []
+"facts::bindings" = []
+"facts::visit" = []
+"inputs" = []
+"macro_sites" = []
+"symbols" = []
+"usage" = []
+"workspace" = []
+"workspace_paths" = []

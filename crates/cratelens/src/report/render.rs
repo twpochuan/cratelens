@@ -1,10 +1,24 @@
-use super::{Location, Report, Severity};
+use super::{Format, Location, Report, Severity};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
 pub(super) fn text(r: &Report, mut out: impl Write) -> io::Result<()> {
     writeln!(out, "{}", r.verdict)?;
+    if let Some(changes) = &r.comparison {
+        writeln!(out, "{}", crate::compare::markdown(changes))?;
+    }
+    for (name, run) in &r.scenarios {
+        writeln!(
+            out,
+            "scenario {name}: {} ({})",
+            run.verdict,
+            run.execution
+                .scenario
+                .as_deref()
+                .unwrap_or("configuration unavailable")
+        )?;
+    }
     if let Some(c) = &r.execution.configuration {
         writeln!(
             out,
@@ -16,6 +30,19 @@ pub(super) fn text(r: &Report, mut out: impl Write) -> io::Result<()> {
             c.no_default_features
         )?;
     }
+    for (scenario, execution) in std::iter::once(("selected", &r.execution)).chain(
+        r.scenarios
+            .iter()
+            .map(|(name, run)| (name.as_str(), &run.execution)),
+    ) {
+        for (rule, roots) in &execution.usage_roots {
+            writeln!(
+                out,
+                "usage roots [{rule}] ({scenario}): {}",
+                serde_json::to_string(roots)?
+            )?;
+        }
+    }
     for u in &r.execution.units {
         writeln!(out, "unit {u}")?;
     }
@@ -26,6 +53,9 @@ pub(super) fn text(r: &Report, mut out: impl Write) -> io::Result<()> {
         writeln!(out, "{}: {}", d.code, d.detail)?;
     }
     for f in &r.findings {
+        if let Some(name) = &f.scenario {
+            write!(out, "[{name}] ")?;
+        }
         if let Some(l) = &f.location {
             write!(out, "{}:{}:{} ", l.file, l.line, l.column)?;
         }
@@ -63,8 +93,15 @@ pub(super) fn text(r: &Report, mut out: impl Write) -> io::Result<()> {
         if w.allowed > 0 || w.open > 1 {
             writeln!(
                 out,
-                "allowance [{}] {} -> {}: observed={} allowed={} open={} ({})",
-                w.rule, w.key.source, w.key.target, w.observed, w.allowed, w.open, w.status
+                "allowance [{}] {} -> {}: observed={} allowed={} open={} ({}) in {}",
+                w.rule,
+                w.key.source,
+                w.key.target,
+                w.observed,
+                w.allowed,
+                w.open,
+                w.status,
+                w.scenario
             )?;
         }
     }
@@ -84,7 +121,27 @@ fn escape(s: &str) -> String {
 }
 
 pub(super) fn markdown(r: &Report, mut out: impl Write) -> io::Result<()> {
+    if let Some(changes) = &r.comparison {
+        writeln!(out, "{}", crate::compare::markdown(changes))?;
+    }
     writeln!(out, "## CrateLens {}\n", r.verdict)?;
+    for (name, run) in &r.scenarios {
+        writeln!(
+            out,
+            "- Scenario `{}`: {} (`{}`)",
+            escape(name),
+            run.verdict,
+            escape(
+                run.execution
+                    .scenario
+                    .as_deref()
+                    .unwrap_or("configuration unavailable")
+            )
+        )?;
+    }
+    if !r.scenarios.is_empty() {
+        writeln!(out)?;
+    }
     if let Some(c) = &r.execution.configuration {
         writeln!(
             out,
@@ -93,6 +150,21 @@ pub(super) fn markdown(r: &Report, mut out: impl Write) -> io::Result<()> {
             escape(&c.target),
             r.execution.units.len()
         )?;
+    }
+    for (scenario, execution) in std::iter::once(("selected", &r.execution)).chain(
+        r.scenarios
+            .iter()
+            .map(|(name, run)| (name.as_str(), &run.execution)),
+    ) {
+        for (rule, roots) in &execution.usage_roots {
+            writeln!(
+                out,
+                "- Usage roots for `{}` in `{}`: `{}`",
+                escape(rule),
+                escape(scenario),
+                escape(&serde_json::to_string(roots)?)
+            )?;
+        }
     }
     if !r.findings.is_empty() {
         writeln!(
@@ -106,6 +178,9 @@ pub(super) fn markdown(r: &Report, mut out: impl Write) -> io::Result<()> {
                 .map(|l| format!("{}:{}:{}", l.file, l.line, l.column))
                 .unwrap_or_default();
             let mut details = vec![format!("{:?} ({}) {}", f.severity, f.kind, f.reason)];
+            if let Some(name) = &f.scenario {
+                details.push(format!("Scenario {name}"));
+            }
             if !f.allowed_from.is_empty() {
                 details.push(format!("Allowed from {}", f.allowed_from.join(", ")));
             }
@@ -150,14 +225,15 @@ pub(super) fn markdown(r: &Report, mut out: impl Write) -> io::Result<()> {
         if w.allowed > 0 || w.open > 1 {
             writeln!(
                 out,
-                "- {} ({} to {}): {} observed, {} allowed, {} open ({})",
+                "- {} ({} to {}): {} observed, {} allowed, {} open ({}) in {}",
                 escape(&w.rule),
                 escape(&w.key.source),
                 escape(&w.key.target),
                 w.observed,
                 w.allowed,
                 w.open,
-                w.status
+                w.status,
+                escape(&w.scenario)
             )?;
         }
     }
@@ -206,6 +282,9 @@ pub(super) fn sarif(r: &Report) -> Value {
         let mut result = json!({"ruleId":f.rule,"level":level,"message":{"text":format!("{} -> {} ({}). {}",f.source,f.target,f.kind,f.reason)}});
         result["properties"] = json!({"source":f.source,"target":f.target,"kind":f.kind,
             "origin":f.origin,"bindings":f.via,"allowedFrom":f.allowed_from,"cycleHops":f.hops});
+        if let Some(name) = &f.scenario {
+            result["properties"]["scenario"] = json!(name);
+        }
         // File limits enumerate Git paths. Compiler and manifest locations start at the Cargo root.
         let prefix = if f.kind == "limits.file_lines" {
             ""
@@ -250,5 +329,22 @@ pub(super) fn sarif(r: &Report) -> Value {
         "columnKind":"unicodeCodePoints",
         "tool":{"driver":{"name":"CrateLens", "version":env!("CARGO_PKG_VERSION")}},
         "invocations":[{"executionSuccessful":r.exit_code<2,"exitCode":r.exit_code,"toolExecutionNotifications":notices}],
-        "properties":{"verdict":r.verdict,"gating":r.gating,"waiverCounts":r.waiver_counts,"checkedSha":r.execution.checked_sha},"results":results}]})
+        "properties":{"verdict":r.verdict,"gating":r.gating,"waiverCounts":r.waiver_counts,"checkedSha":r.execution.checked_sha,"usageRoots":r.execution.usage_roots,"scenarios":r.scenarios,"comparison":r.comparison},"results":results}]})
+}
+
+impl Report {
+    pub fn write(&self, format: Format, mut writer: impl Write) -> io::Result<()> {
+        match format {
+            Format::Text => text(self, writer),
+            Format::Markdown => markdown(self, writer),
+            Format::Json | Format::Sarif => {
+                if format == Format::Json {
+                    serde_json::to_writer_pretty(&mut writer, self)?;
+                } else {
+                    serde_json::to_writer_pretty(&mut writer, &sarif(self))?;
+                }
+                writeln!(writer)
+            }
+        }
+    }
 }

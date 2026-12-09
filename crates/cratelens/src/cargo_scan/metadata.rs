@@ -1,5 +1,5 @@
-use super::{RunDir, cargo, feature_args, missing_lock_message};
-use crate::check::Selection;
+use super::invocation::{RunDir, cargo, feature_args, missing_lock_message};
+use crate::selection::Selection;
 use serde::de::DeserializeOwned;
 use std::path::Path;
 

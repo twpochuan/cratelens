@@ -1,14 +1,15 @@
-use super::Observations;
+use super::observations::Observations;
 use crate::report::Severity;
+use crate::repository::git;
 use glob::{MatchOptions, Pattern};
 use serde::Deserialize;
-use std::{collections::BTreeSet, fs, path::Path, process::Command};
+use std::{collections::BTreeSet, fs, path::Path};
 
 fn default_patterns() -> Vec<String> {
     vec!["**/*.rs".into()]
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LimitsPolicy {
     #[serde(default = "default_patterns")]
@@ -18,7 +19,7 @@ pub(crate) struct LimitsPolicy {
     files: Vec<FileLimit>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileLimit {
     path: String,
@@ -26,7 +27,7 @@ struct FileLimit {
     severity: Level,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Level {
     Warn,
@@ -42,6 +43,10 @@ fn pattern(value: &str) -> Result<Pattern, String> {
     Pattern::new(value).map_err(|e| format!("invalid limits pattern {value}: {e}"))
 }
 impl LimitsPolicy {
+    pub(crate) fn has_thresholds(&self) -> bool {
+        !self.files.is_empty() || (self.warn_file_lines.is_some() && !self.include.is_empty())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let mut paths = BTreeSet::new();
         for f in &self.files {
@@ -57,21 +62,6 @@ impl LimitsPolicy {
     }
 }
 
-fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let res = Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !res.status.success() {
-        return Err(format!(
-            "enumerate tracked files: {}",
-            String::from_utf8_lossy(&res.stderr).trim()
-        ));
-    }
-    Ok(res.stdout)
-}
-
 pub(super) fn check(root: &Path, policy: &LimitsPolicy, out: &mut Observations) {
     if let Err(e) = inventory(root, policy, out) {
         out.missing(e);
@@ -80,12 +70,11 @@ pub(super) fn check(root: &Path, policy: &LimitsPolicy, out: &mut Observations) 
 
 fn inventory(root: &Path, policy: &LimitsPolicy, out: &mut Observations) -> Result<(), String> {
     let bytes = git(root, &["rev-parse", "--show-toplevel"])?;
-    let repo = Path::new(
+    let repo = crate::workspace_paths::canonical(Path::new(
         std::str::from_utf8(&bytes)
             .map_err(|e| e.to_string())?
             .trim_end_matches(['\r', '\n']),
-    )
-    .canonicalize()
+    ))
     .map_err(|e| e.to_string())?;
     let output = git(&repo, &["ls-files", "--cached", "--deduplicate", "-z"])?;
     let mut tracked = BTreeSet::new();
@@ -138,7 +127,7 @@ fn inventory(root: &Path, policy: &LimitsPolicy, out: &mut Observations) -> Resu
             None => continue,
         };
         let path = repo.join(file);
-        match path.canonicalize().and_then(|p| {
+        match crate::workspace_paths::canonical(&path).and_then(|p| {
             if !p.starts_with(&repo) {
                 return Err(std::io::Error::other(
                     "file resolves outside the repository",

@@ -1,14 +1,14 @@
 use super::{
-    Observations,
     inventory::{Member, relative_path, workspace_inventory},
+    observations::Observations,
     patches,
 };
-use crate::{cargo_scan::selected_metadata, check::Selection, report::Severity};
+use crate::{cargo_scan::selected_metadata, report::Severity, selection::Selection};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ManifestPolicy {
     #[serde(default)]

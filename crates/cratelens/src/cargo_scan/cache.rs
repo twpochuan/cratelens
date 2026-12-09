@@ -1,12 +1,11 @@
-// Only third-party Cargo build products persist. Every invocation owns its fact
-// directory and recompiles all workspace packages under the selected configuration.
-use crate::check::Selection;
+// Cargo keeps dependency artifacts across checks. Each check clears workspace products
+// before compilation and writes its observed facts to a separate temporary directory.
 use crate::launcher::Toolchain;
+use crate::selection::Selection;
 use sha2::{Digest, Sha256};
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 const RETAINED_BYTES: u64 = 1024 * 1024 * 1024;
@@ -14,6 +13,7 @@ const OWNER: &str = "CrateLens dependency cache 1\n";
 
 pub(super) struct Cache {
     pub(super) build: PathBuf,
+    directory: PathBuf,
     // Held through compilation, input verification, and eviction.
     _lock: fs::File,
 }
@@ -59,35 +59,19 @@ fn owned_directory(base: &Path) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-fn git_head(root: &Path) -> Option<Vec<u8>> {
-    let result = Command::new("git")
-        .current_dir(root)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()
-        .ok()?;
-    (result.status.success() && !result.stdout.is_empty()).then_some(result.stdout)
-}
-
-fn use_key(root: &Path, head: &[u8], selection: &Selection, tc: &Toolchain) -> String {
+fn use_key(root: &Path, selection: &Selection, tc: &Toolchain) -> String {
     let mut hash = Sha256::new();
     let mut field = |bytes: &[u8]| {
         hash.update((bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     };
     field(root.as_os_str().as_encoded_bytes());
-    field(head);
     field(tc.sysroot.as_os_str().as_encoded_bytes());
     field(tc.commit.as_bytes());
     field(tc.host.as_bytes());
     field(selection.target.as_deref().unwrap_or(&tc.host).as_bytes());
     field(selection.profile.as_bytes());
-    for f in &selection.features {
-        field(f.as_bytes());
-    }
-    field(&[
-        selection.all_features as u8,
-        selection.no_default_features as u8,
-    ]);
+    // Cargo fingerprints the actual dependency graph, including features and lockfile inputs.
     let flags: std::collections::BTreeMap<_, _> = env::vars_os()
         .filter(|(k, _)| {
             let name = k.to_string_lossy();
@@ -128,15 +112,43 @@ fn evict(path: &Path) -> io::Result<()> {
     }
 }
 
-fn over_limit(path: &Path) -> bool {
-    let mut remaining = RETAINED_BYTES;
-    size_over(path, &mut remaining).unwrap_or(true)
+// Preserve the active slot first, then the most recently modified other slots that fit.
+// Only directories with the private slot naming convention are eligible for eviction.
+fn retain_slots(directory: &Path, active: &Path, mut remaining: u64) -> io::Result<()> {
+    let mut slots = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(digest) = name.to_str().and_then(|name| name.strip_prefix("slot-")) else {
+            continue;
+        };
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        if !entry.file_type()?.is_dir() {
+            return Err(io::Error::other("invalid Cargo cache slot"));
+        }
+        let path = entry.path();
+        slots.push((
+            path != active,
+            std::cmp::Reverse(entry.metadata()?.modified()?),
+            path,
+        ));
+    }
+    slots.sort();
+    for (_, _, path) in slots {
+        let mut available = remaining;
+        if size_over(&path, &mut available)? {
+            evict(&path)?;
+        } else {
+            remaining = available;
+        }
+    }
+    Ok(())
 }
 
 impl Cache {
     pub(super) fn open(root: &Path, selection: &Selection, tc: &Toolchain) -> Option<Self> {
-        // A source snapshot without a Git candidate uses a disposable target.
-        let head = git_head(root)?;
         let base = cache_base()?;
         if !base.is_absolute() {
             return None;
@@ -156,26 +168,21 @@ impl Cache {
             .ok()?;
         // A concurrent invocation uses an independent temporary build.
         lock.try_lock().ok()?;
-        let key = use_key(root, &head, selection, tc);
-        let build = dir.join("build");
-        if fs::symlink_metadata(&build).is_ok_and(|m| !m.is_dir()) {
-            return None;
-        }
-        if fs::read_to_string(dir.join("identity")).as_deref().ok() != Some(key.as_str())
-            || over_limit(&build)
-        {
-            evict(&build).ok()?;
-            fs::write(dir.join("identity"), key).ok()?;
-        }
+        let build = dir.join(format!("slot-{}", use_key(root, selection, tc)));
+        // Retire the previous single-slot layout under the same ownership and lock.
+        evict(&dir.join("build")).ok()?;
+        retain_slots(&dir, &build, RETAINED_BYTES).ok()?;
         // Cargo creates the target directory and its CACHEDIR.TAG together.
-        Some(Self { build, _lock: lock })
+        Some(Self {
+            build,
+            directory: dir,
+            _lock: lock,
+        })
     }
 }
 impl Drop for Cache {
     fn drop(&mut self) {
-        if over_limit(&self.build) {
-            let _ = evict(&self.build);
-        }
+        let _ = retain_slots(&self.directory, &self.build, RETAINED_BYTES);
     }
 }
 
@@ -183,8 +190,27 @@ impl Drop for Cache {
 mod tests {
     use super::*;
     #[test]
+    fn retains_a_global_budget_across_slots_and_leaves_unrelated_files_alone() {
+        let run = crate::cargo_scan::invocation::RunDir::create().unwrap();
+        let slots: Vec<_> = (1..=3)
+            .map(|n| run.0.join(format!("slot-{n:064x}")))
+            .collect();
+        for p in &slots {
+            fs::create_dir(p).unwrap();
+            fs::write(p.join("dep"), [0; 7]).unwrap();
+        }
+        fs::write(run.0.join("user-file"), "keep").unwrap();
+        retain_slots(&run.0, &slots[0], 14).unwrap();
+        assert!(slots[0].is_dir());
+        assert_eq!(slots.iter().filter(|p| p.is_dir()).count(), 2);
+        retain_slots(&run.0, &slots[0], 6).unwrap();
+        assert!(!slots.iter().any(|p| p.exists()));
+        assert_eq!(fs::read(run.0.join("user-file")).unwrap(), b"keep");
+    }
+
+    #[test]
     fn counts_nested_retained_bytes_and_detects_overflow_even_on_sparse_files() {
-        let run = super::super::RunDir::create().unwrap();
+        let run = crate::cargo_scan::invocation::RunDir::create().unwrap();
         fs::create_dir(run.0.join("nested")).unwrap();
         fs::write(run.0.join("unit"), [0; 7]).unwrap();
         fs::File::create(run.0.join("nested/artifact"))

@@ -14,12 +14,14 @@ extern crate rustc_span;
 mod facts;
 mod inputs;
 mod macro_sites;
-mod paths;
+mod symbols;
+mod usage;
 mod workspace;
+mod workspace_paths;
 
+use crate::symbols::definition_path;
 use rustc_driver::{Callbacks, Compilation};
 use rustc_hir::def::DefKind;
-use rustc_hir::def_id::DefId;
 use rustc_hir::intravisit::{self, Visitor};
 use rustc_hir::{Expr, ExprKind};
 use rustc_interface::interface::Compiler;
@@ -32,14 +34,6 @@ use std::process::ExitCode;
 struct Probe {
     // Keep repeated calls on one line as separate occurrences.
     references: Vec<(String, String, usize)>,
-}
-
-fn definition_path(tcx: TyCtxt<'_>, id: DefId) -> String {
-    format!(
-        "{}{}",
-        tcx.crate_name(id.krate),
-        tcx.def_path(id).to_string_no_crate_verbose()
-    )
 }
 
 struct Calls<'a, 'tcx> {

@@ -1,10 +1,11 @@
 use crate::facts::{Collector, Reference};
 use crate::macro_sites::MacroSites;
-use crate::paths::WorkspacePaths;
+use crate::workspace_paths::{WorkspacePaths, canonical};
 use rustc_driver::{Callbacks, Compilation};
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_interface::interface::Compiler;
 use rustc_middle::ty::TyCtxt;
+use rustc_span::{SourceFileHash, SourceFileHashAlgorithm};
 use serde::Serialize;
 use std::env;
 use std::fs::{self, File};
@@ -19,12 +20,29 @@ struct Unit {
     src: PathBuf,
     crate_name: String,
     test: bool,
+    cfg_digest: String,
     extra_filename: String,
     target_triple: Option<String>,
     compiler_id: &'static str,
     host: &'static str,
     refs: Vec<Reference>,
     unattributed_references: usize,
+}
+
+fn effective_cfg(tcx: TyCtxt<'_>) -> String {
+    let mut entries: Vec<_> = tcx
+        .sess
+        .config
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_ref().map(|v| v.as_str())))
+        .collect();
+    entries.sort_unstable();
+    // Distinguish a bare predicate from an empty value, and keep user cfg values out of reports.
+    let bytes = serde_json::to_vec(&entries).expect("compiler cfg strings serialize");
+    let hash = SourceFileHash::new_in_memory(SourceFileHashAlgorithm::Sha256, bytes).to_string();
+    hash.strip_prefix("sha256=")
+        .expect("SHA-256 compiler hash")
+        .to_owned()
 }
 
 struct Capture {
@@ -42,13 +60,7 @@ impl Callbacks for Capture {
         self.reads.install(config);
     }
     fn after_analysis<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
-        let Some(src) = tcx
-            .sess
-            .io
-            .input
-            .opt_path()
-            .and_then(|p| p.canonicalize().ok())
-        else {
+        let Some(src) = tcx.sess.io.input.opt_path().and_then(|p| canonical(p).ok()) else {
             return Compilation::Continue;
         };
         let mut collector = Collector::new(tcx, &mut self.paths);
@@ -62,6 +74,7 @@ impl Callbacks for Capture {
             src,
             crate_name: tcx.crate_name(LOCAL_CRATE).to_string(),
             test: tcx.sess.opts.test,
+            cfg_digest: effective_cfg(tcx),
             extra_filename: tcx.sess.opts.cg.extra_filename.clone(),
             target_triple: self
                 .explicit_target
@@ -100,7 +113,7 @@ fn publish(dir: &Path, unit: Unit) -> io::Result<()> {
 fn directory(variable: &'static str) -> io::Result<PathBuf> {
     let path =
         env::var_os(variable).ok_or_else(|| io::Error::other(format!("missing {variable}")))?;
-    Path::new(&path).canonicalize()
+    canonical(Path::new(&path))
 }
 
 pub(crate) fn compile(rustc: &str, arguments: &[String]) -> ExitCode {

@@ -3,7 +3,21 @@ use serde::Deserialize;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Default, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Declaration {
+    pub candidate: bool,
+    pub exposed_by: Option<String>,
+    pub owner_type: Option<(String, String)>,
+    pub roots: Vec<String>,
+    pub trait_member: Option<(String, String)>,
+}
+
+#[derive(Clone, Default, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Reference {
+    #[serde(default)]
+    pub usage: Option<Declaration>,
+    pub api_owner: Option<String>,
+    #[serde(skip)]
+    pub publishable_api: bool,
     pub source: String,
     pub source_module: String,
     pub target: String,
@@ -28,7 +42,31 @@ pub(crate) struct Reference {
     pub upstream: Vec<(String, String)>,
 }
 
-#[derive(Debug)]
+impl Reference {
+    pub(crate) fn location(&self) -> Location {
+        Location {
+            file: self.file.clone(),
+            line: self.line,
+            column: self.column,
+            message: String::new(),
+        }
+    }
+    pub(crate) fn is_dependency(&self) -> bool {
+        !matches!(
+            self.kind.as_str(),
+            "construct"
+                | "usage_export"
+                | "module"
+                | "definition"
+                | "api"
+                | "api_hidden"
+                | "unsafe"
+                | "ffi"
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct Rule {
     pub id: String,
     pub from: String,
@@ -55,7 +93,14 @@ pub(crate) fn direct(rules: &[Rule], refs: &[Reference]) -> Vec<Finding> {
         for r in refs {
             if matches!(
                 r.kind.as_str(),
-                "definition" | "module" | "api" | "api_hidden" | "construct" | "unsafe" | "ffi"
+                "usage_export"
+                    | "definition"
+                    | "module"
+                    | "api"
+                    | "api_hidden"
+                    | "construct"
+                    | "unsafe"
+                    | "ffi"
             ) {
                 continue;
             }
@@ -78,12 +123,7 @@ pub(crate) fn direct(rules: &[Rule], refs: &[Reference]) -> Vec<Finding> {
                     reason: rule.reason.clone(),
                     via: r.via.clone(),
                     severity: Severity::Error,
-                    location: Some(Location {
-                        file: r.file.clone(),
-                        line: r.line,
-                        column: r.column,
-                        message: String::new(),
-                    }),
+                    location: Some(r.location()),
                     ..Default::default()
                 });
             }

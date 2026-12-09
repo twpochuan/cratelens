@@ -30,7 +30,7 @@ Application tests, Clippy, mutation testing, duplicate detection and runtime cou
 cratelens check [--config cratelens.toml] [--base <base.json>] [--format text|json|markdown|sarif] [--strict-waivers]
                 [--profile <name>] [--target <triple>] [--features <list>] [--no-default-features] [--all-features]
 cratelens diff <base.json> <head.json> [--format markdown|json]
-cratelens init
+cratelens init [--strict-direct-deps]
 cratelens doctor
 ```
 
@@ -38,7 +38,7 @@ cratelens doctor
 |---|---|
 | `check` | Analyze the current checkout. Discover its policy by default. An explicit `--config` makes that file mandatory. Include a PR comparison when given a base report. Text is the default format. |
 | `diff` | Compare two stored JSON reports without a checkout, compiler or cache. Use the same change classification as `check --base`. |
-| `init` | Observe the workspace and print draft TOML on stdout. Send diagnostics to stderr. The maintainer chooses what to save. Existing files remain under their control. |
+| `init` | Observe the workspace and print draft TOML with cycle checks and explicit module owners on stdout. Use `--strict-direct-deps` to snapshot dependency declarations. Send diagnostics to stderr. The maintainer chooses what to save. Existing files remain under their control. |
 | `doctor` | Report the selected rustc release and commit, host, target, sysroot, `rustc-dev`, driver compatibility and any missing prerequisite. |
 
 `check` can be useful before adoption. With complete evidence and no discovered policy, it reports observations. A required merge check explicitly names the policy and requires `gating: true`. Deleting the policy in a pull request must fail that check.
@@ -249,7 +249,7 @@ Centralize path handling. Render stable workspace-relative paths with POSIX sepa
 
 For the dual build, run `cargo check -p cratelens --locked` with bootstrap unset. Build `cratelens-driver` with its matched toolchain and a narrowly scoped bootstrap environment. Run the workspace formatting, lint and test jobs with the correct environment per package.
 
-Self-checks exercise CrateLens on its own source. Rules keep filesystem, process, environment and time reads out of the judge, forbid unsafe code in product sources and route path normalization through one module. Treat SARIF schema validation and exact fixture outcomes as independent checks.
+Self-checks run the repository policy with strict waivers in both dev and release. Both executables have exact module ownership and acyclic dependencies. Their policy restricts pure modules, unsafe code, FFI, child processes, path normalization, manifest patches, launcher build scripts and source file sizes. Treat SARIF schema validation and exact fixture outcomes as independent checks.
 
 ### Product version promotion
 

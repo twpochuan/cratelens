@@ -1,0 +1,60 @@
+name: CrateLens
+description: Install a verified native CrateLens release and check a Cargo workspace or compare two reports.
+
+inputs:
+  release:
+    description: Release tag, such as v0.1.0. Defaults to the version of this action checkout.
+    required: false
+  toolchain:
+    description: Rustup toolchain override for analysis. Defaults to RUSTUP_TOOLCHAIN or the archive's pinned compiler.
+    required: false
+  command:
+    description: Run check or diff.
+    default: check
+  working-directory:
+    description: Consumer Cargo workspace or directory containing the reports.
+    default: .
+  base:
+    description: Base JSON for diff or check --base.
+    required: false
+  head:
+    description: Head JSON for offline diff.
+    required: false
+  format:
+    description: Output format. Defaults to markdown for CI.
+    default: markdown
+  config:
+    description: Optional policy file for check.
+    required: false
+  distribution-url:
+    description: Optional directory URL serving the release files and SHA256SUMS.
+    required: false
+
+outputs:
+  bin:
+    description: Directory containing the installed executables.
+    value: ${{ steps.run.outputs.bin }}
+  report-dir:
+    description: Directory containing JSON, Markdown and SARIF from check.
+    value: ${{ steps.run.outputs.report-dir }}
+  exit-code:
+    description: CrateLens exit code.
+    value: ${{ steps.run.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      env:
+        CL_TAG: ${{ inputs.release }}
+        CL_ACTION_REF: ${{ github.action_ref }}
+        CL_WORKDIR: ${{ inputs.working-directory }}
+        CL_COMMAND: ${{ inputs.command }}
+        CL_BASE: ${{ inputs.base }}
+        CL_HEAD: ${{ inputs.head }}
+        CL_CONFIG: ${{ inputs.config }}
+        CL_FORMAT: ${{ inputs.format }}
+        CL_TOOLCHAIN: ${{ inputs.toolchain }}
+        CL_DIST: ${{ inputs.distribution-url }}
+      run: python "$GITHUB_ACTION_PATH/tools/install.py"

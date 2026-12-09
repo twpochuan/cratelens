@@ -51,6 +51,23 @@ def main():
             assert ("external", fresh) in artifacts, (fresh, artifacts)
             assert ("app", False) in artifacts and ("withheld", False) in artifacts, artifacts
             assert {e["crate"] for e in trace if e["role"] == "driver"} >= {"app", "withheld"}, trace
+        # Commit identity and Cargo profiles affect observed units independently of dependency reuse.
+        command(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "--allow-empty", "-qm", "Advance the candidate"], ws, env)
+        for profile, warm, code in [("release", True, 1), ("dev", False, 0), ("release", True, 1)]:
+            check(instrumented, ws, env, code, "--profile", profile)
+            trace = records(log)
+            artifacts = [(name, fresh) for row in trace if row["role"] == "cargo"
+                         for name, fresh in row["artifacts"]]
+            assert ("external", warm) in artifacts and ("app", False) in artifacts, artifacts
+            assert {e["crate"] for e in trace if e["role"] == "driver"} >= {"app", "withheld"}, trace
+
+        # Cargo must invalidate a dependency when its actual input graph changes.
+        dep_source = temp / "external/src/lib.rs"
+        dep_source.write_text(dep_source.read_text() + "pub fn added() {}\n")
+        check(instrumented, ws, env, 1, *flags)
+        trace = records(log)
+        assert any(["external", False] in e["artifacts"] for e in trace if e["role"] == "cargo"), trace
         with ThreadPoolExecutor(max_workers=2) as parallel:
             runs = [parallel.submit(check, instrumented, ws, env, 1, *flags) for _ in range(2)]
             for result in runs:
@@ -72,6 +89,23 @@ def main():
         failed = check(instrumented, ws, env, 2, *flags)
         assert "compile_failed" in failed and "external::blocked" not in failed, failed
         assert not (ws / "Cargo.lock").exists()
+
+        # An updated lock must select the new package even when the cache slot survives.
+        source.write_text("pub fn chosen() { external::blocked(); }\n")
+        command([native / ("cargo" + EXE), "generate-lockfile", "--offline"], ws, env)
+        check(instrumented, ws, env, 1, *flags)
+        records(log)
+        lockfile = ws / "Cargo.lock"
+        before = lockfile.read_bytes()
+        dep_manifest = temp / "external/Cargo.toml"
+        dep_manifest.write_text(dep_manifest.read_text().replace('version = "0.1.0"', 'version = "0.2.0"'))
+        command([native / ("cargo" + EXE), "generate-lockfile", "--offline"], ws, env)
+        after = lockfile.read_bytes()
+        assert after != before
+        check(instrumented, ws, env, 1, *flags)
+        trace = records(log)
+        assert any(["external", False] in e["artifacts"] for e in trace if e["role"] == "cargo"), trace
+        assert lockfile.read_bytes() == after
     print("Verified dependency cache reuse, current workspace recompilation, missing facts, source and flag changes.")
 
 

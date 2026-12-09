@@ -1,9 +1,8 @@
 mod render;
 
-use serde::Serialize;
-use std::collections::BTreeSet;
-use std::io::{self, Write};
-use std::path::Path;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -34,6 +33,8 @@ pub(crate) struct Hop {
 
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) struct Finding {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scenario: Option<String>,
     pub location: Option<Location>,
     pub rule: String,
     pub source: String,
@@ -79,12 +80,15 @@ impl Format {
 
 #[derive(Default, Serialize)]
 pub(crate) struct Execution {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub usage_roots: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     pub checked_sha: Option<String>,
     pub workspace_prefix: Option<String>,
     pub scenario: Option<String>,
     pub compiler: Option<Compiler>,
     pub configuration: Option<Configuration>,
     pub units: Vec<String>,
+    pub unit_cfg: BTreeMap<String, String>,
     pub inputs: Vec<Input>,
 }
 
@@ -110,7 +114,7 @@ pub(crate) struct Input {
     pub sha256: String,
 }
 
-#[derive(Debug, Serialize, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Debug, Serialize, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) struct Diagnostic {
     pub code: String,
     pub detail: String,
@@ -132,14 +136,46 @@ pub(crate) struct Coverage {
     pub exclusions: Vec<Diagnostic>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EvidenceKey {
+    pub source: String,
+    pub target: String,
+    pub kind: String,
+    pub origin: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct WaiverCount {
+    pub rule: String,
+    pub scenario: String,
+    pub key: EvidenceKey,
+    pub observed: usize,
+    pub allowed: usize,
+    pub open: usize,
+    pub status: &'static str,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ScenarioReport {
+    pub execution: Execution,
+    pub coverage: Coverage,
+    pub configuration_errors: Vec<String>,
+    pub verdict: &'static str,
+    pub exit_code: u8,
+}
+
 #[derive(Serialize)]
 pub(crate) struct Report {
     pub schema_version: u32,
+    pub scenarios: BTreeMap<String, ScenarioReport>,
+    pub policy_snapshot: Option<Value>,
+    pub comparison: Option<Value>,
     pub gating: bool,
     pub verdict: &'static str,
     pub exit_code: u8,
     pub rule_ids: BTreeSet<String>,
-    pub waiver_counts: Vec<crate::waivers::WaiverCount>,
+    pub waiver_counts: Vec<WaiverCount>,
     pub coverage: Coverage,
     pub configuration_errors: Vec<String>,
     pub findings: Vec<Finding>,
@@ -149,7 +185,10 @@ pub(crate) struct Report {
 impl Default for Report {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: 2,
+            scenarios: BTreeMap::new(),
+            policy_snapshot: None,
+            comparison: None,
             gating: false,
             verdict: "OBSERVED",
             exit_code: 0,
@@ -164,6 +203,60 @@ impl Default for Report {
 }
 
 impl Report {
+    pub(crate) fn add_scenario(&mut self, name: String, mut run: Report) {
+        run.finish();
+        let tagged = |entry: &Diagnostic| Diagnostic {
+            code: entry.code.clone(),
+            detail: format!("[{name}] {}", entry.detail),
+        };
+        self.coverage
+            .gaps
+            .extend(run.coverage.gaps.iter().map(tagged));
+        self.coverage
+            .exclusions
+            .extend(run.coverage.exclusions.iter().map(tagged));
+        self.configuration_errors.extend(
+            run.configuration_errors
+                .iter()
+                .map(|e| format!("[{name}] {e}")),
+        );
+        for f in &mut run.findings {
+            f.scenario = Some(name.clone());
+        }
+        self.findings.extend(run.findings);
+        self.waiver_counts.extend(run.waiver_counts);
+        self.rule_ids.extend(run.rule_ids);
+        self.execution.checked_sha = run.execution.checked_sha.clone();
+        self.execution.workspace_prefix = run.execution.workspace_prefix.clone();
+        self.gating |= run.gating;
+        self.scenarios.insert(
+            name,
+            ScenarioReport {
+                execution: run.execution,
+                coverage: run.coverage,
+                configuration_errors: run.configuration_errors,
+                verdict: run.verdict,
+                exit_code: run.exit_code,
+            },
+        );
+    }
+
+    pub(crate) fn finish_named_counts(&mut self) {
+        let mut selected: BTreeSet<&str> = self.scenarios.keys().map(String::as_str).collect();
+        selected.extend(
+            self.scenarios
+                .values()
+                .filter_map(|s| s.execution.scenario.as_deref()),
+        );
+        let mut outside = BTreeSet::new();
+        self.waiver_counts.retain(|w| {
+            w.status != "outside-scenario"
+                || (!selected.contains(w.scenario.as_str())
+                    && outside.insert((w.rule.clone(), w.scenario.clone(), w.key.clone())))
+        });
+        self.waiver_counts
+            .sort_by(|a, b| (&a.rule, &a.scenario, &a.key).cmp(&(&b.rule, &b.scenario, &b.key)));
+    }
     pub fn finish(&mut self) {
         self.findings.sort();
         self.coverage.gaps.sort();
@@ -182,32 +275,4 @@ impl Report {
             ("OBSERVED", 0)
         };
     }
-
-    pub fn write(&self, format: Format, mut writer: impl Write) -> io::Result<()> {
-        match format {
-            Format::Text => render::text(self, writer),
-            Format::Markdown => render::markdown(self, writer),
-            Format::Json | Format::Sarif => {
-                if format == Format::Json {
-                    serde_json::to_writer_pretty(&mut writer, self)?;
-                } else {
-                    serde_json::to_writer_pretty(&mut writer, &render::sarif(self))?;
-                }
-                writeln!(writer)
-            }
-        }
-    }
-}
-
-pub(crate) fn checked_sha(root: &Path) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .current_dir(root)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()
-        .ok()?;
-    let sha = std::str::from_utf8(&out.stdout).ok()?.trim();
-    (out.status.success()
-        && matches!(sha.len(), 40 | 64)
-        && sha.bytes().all(|b| b.is_ascii_hexdigit()))
-    .then(|| sha.to_owned())
 }

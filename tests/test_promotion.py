@@ -62,7 +62,7 @@ class PromotionTests(unittest.TestCase):
         self.enterContext(patch.object(self.promotion, "ROOT", self.repo))
         self.prs = []
         self.jobs = [
-            {"name": f"Stage 0 / {host}", "conclusion": "success"}
+            {"name": f"Native / {host}", "conclusion": "success"}
             for host in sorted(self.promotion.NATIVE_HOSTS)
         ]
         self.gh_calls = []

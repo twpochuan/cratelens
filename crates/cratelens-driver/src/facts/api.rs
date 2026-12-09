@@ -1,4 +1,5 @@
-use super::{Collector, definition_path};
+use super::Collector;
+use crate::symbols::{api_kind, definition_path};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::{self as hir, HirId, ItemKind, UseKind};
@@ -7,53 +8,6 @@ use rustc_span::Span;
 use std::collections::HashSet;
 
 impl<'tcx> Collector<'_, 'tcx> {
-    pub(super) fn api_kind(&self, definition: LocalDefId) -> Option<&'static str> {
-        let tcx = self.tcx;
-        let vis = tcx.effective_visibilities(());
-        // Trait impl members are exposed through the trait and its public self type.
-        let exposed = if let Some(implementation) = tcx.impl_of_assoc(definition.to_def_id()) {
-            let self_ty = tcx
-                .type_of(implementation)
-                .instantiate_identity()
-                .skip_norm_wip();
-            let self_public = self_ty
-                .ty_adt_def()
-                .is_some_and(|adt| adt.did().as_local().is_none_or(|id| vis.is_exported(id)))
-                || vis.is_reachable(definition);
-            if tcx.impl_is_of_trait(implementation) {
-                self_public
-                    && tcx
-                        .impl_trait_id(implementation)
-                        .as_local()
-                        .is_none_or(|id| vis.is_exported(id))
-            } else {
-                self_public && tcx.visibility(definition).is_public()
-            }
-        } else {
-            vis.is_exported(definition)
-        };
-        if !exposed {
-            return None;
-        }
-        let hidden_path = |def| {
-            std::iter::successors(Some(def), |id| tcx.opt_parent(*id))
-                .any(|id| tcx.is_doc_hidden(id))
-        };
-        let hidden = hidden_path(definition.to_def_id())
-            || tcx
-                .impl_of_assoc(definition.to_def_id())
-                .is_some_and(|implementation| {
-                    tcx.type_of(implementation)
-                        .instantiate_identity()
-                        .skip_norm_wip()
-                        .ty_adt_def()
-                        .is_some_and(|adt| hidden_path(adt.did()))
-                        || (tcx.impl_is_of_trait(implementation)
-                            && hidden_path(tcx.impl_trait_id(implementation)))
-                });
-        Some(if hidden { "api_hidden" } else { "api" })
-    }
-
     fn public_name(&self, definition: LocalDefId) -> String {
         let tcx = self.tcx;
         if let Some(implementation) = tcx.impl_of_assoc(definition.to_def_id())
@@ -80,7 +34,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         let len = self.references.len();
         self.record(id, def, span, kind, Vec::new());
         if let Some(hit) = self.references.get_mut(len) {
-            hit.source = source.to_owned();
+            hit.api_owner = Some(std::mem::replace(&mut hit.source, source.to_owned()));
         }
     }
 
@@ -147,7 +101,7 @@ impl<'tcx> Collector<'_, 'tcx> {
 
     pub(super) fn api_item(&mut self, item: &'tcx hir::Item<'tcx>) {
         let def = item.owner_id.def_id;
-        let Some(kind) = self.api_kind(def) else {
+        let Some(kind) = api_kind(self.tcx, def) else {
             return;
         };
         match item.kind {
@@ -207,6 +161,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         span: Span,
         kind: &'static str,
     ) {
+        self.api_record(id, &source, target, span, "usage_export");
         match self.tcx.def_kind(target) {
             DefKind::Struct
             | DefKind::Union
@@ -228,7 +183,7 @@ impl<'tcx> Collector<'_, 'tcx> {
     }
 
     pub(super) fn api_field(&mut self, field: &'tcx hir::FieldDef<'tcx>) {
-        if let Some(kind) = self.api_kind(field.def_id) {
+        if let Some(kind) = api_kind(self.tcx, field.def_id) {
             self.api_value(field.def_id, field.hir_id, field.ty.span, kind);
         }
         if field.safety.is_unsafe() {
@@ -243,7 +198,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         {
             self.marker(item.hir_id(), sig.span, "unsafe");
         }
-        let Some(kind) = self.api_kind(def) else {
+        let Some(kind) = api_kind(self.tcx, def) else {
             return;
         };
         match item.kind {
@@ -261,7 +216,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         {
             self.marker(item.hir_id(), sig.span, "unsafe");
         }
-        let Some(kind) = self.api_kind(def) else {
+        let Some(kind) = api_kind(self.tcx, def) else {
             return;
         };
         if let hir::TraitItemKind::Type(bounds, _) = item.kind {
