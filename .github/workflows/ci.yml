@@ -60,6 +60,11 @@ jobs:
       - name: Build the stable launcher
         run: cargo build --locked -p cratelens
 
+      - name: Lint the matched compiler driver
+        env:
+          RUSTC_BOOTSTRAP: '1'
+        run: cargo clippy --locked -p cratelens-driver --all-targets -- -D warnings
+
       - name: Build the matched compiler driver
         env:
           RUSTC_BOOTSTRAP: '1'
@@ -67,3 +72,6 @@ jobs:
 
       - name: Run the native compiler corpus
         run: python tests/stage0_smoke.py
+
+      - name: Check single-configuration workspace policy and coverage
+        run: python tests/stage1_check.py

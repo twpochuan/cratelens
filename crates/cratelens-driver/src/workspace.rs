@@ -1,0 +1,145 @@
+use crate::facts::{Collector, Reference};
+use crate::paths::WorkspacePaths;
+use rustc_driver::{Callbacks, Compilation};
+use rustc_hir::def_id::LOCAL_CRATE;
+use rustc_interface::interface::Compiler;
+use rustc_middle::ty::TyCtxt;
+use serde::Serialize;
+use std::env;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+#[derive(Serialize)]
+struct Unit {
+    package_dir: PathBuf,
+    src: PathBuf,
+    crate_name: String,
+    test: bool,
+    extra_filename: String,
+    target_triple: Option<String>,
+    compiler_id: &'static str,
+    host: &'static str,
+    refs: Vec<Reference>,
+    unattributed_references: usize,
+}
+
+struct Capture {
+    paths: WorkspacePaths,
+    package_dir: PathBuf,
+    explicit_target: bool,
+    unit: Option<Unit>,
+}
+
+impl Callbacks for Capture {
+    fn after_analysis<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
+        let Some(src) = tcx
+            .sess
+            .io
+            .input
+            .opt_path()
+            .and_then(|p| p.canonicalize().ok())
+        else {
+            return Compilation::Continue;
+        };
+        let mut collector = Collector::new(tcx, &mut self.paths);
+        tcx.hir_walk_toplevel_module(&mut collector);
+        collector.references.sort();
+        self.unit = Some(Unit {
+            package_dir: self.package_dir.clone(),
+            src,
+            crate_name: tcx.crate_name(LOCAL_CRATE).to_string(),
+            test: tcx.sess.opts.test,
+            extra_filename: tcx.sess.opts.cg.extra_filename.clone(),
+            target_triple: self
+                .explicit_target
+                .then(|| tcx.sess.opts.target_triple.tuple().to_owned()),
+            compiler_id: env!("CRATELENS_RUSTC_COMMIT"),
+            host: env!("CRATELENS_RUSTC_HOST"),
+            refs: collector.references,
+            unattributed_references: collector.unattributed,
+        });
+        Compilation::Continue
+    }
+}
+
+fn publish(dir: &Path, unit: Unit) -> io::Result<()> {
+    for index in 0.. {
+        let stem = format!("unit-{}-{index}", std::process::id());
+        let ready = dir.join(format!("{stem}.json"));
+        if ready.exists() {
+            continue;
+        }
+        let pending = dir.join(format!("{stem}.pending"));
+        let file = match File::create_new(&pending) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer(&mut writer, &unit)?;
+        writer.flush()?;
+        drop(writer);
+        return fs::rename(pending, ready);
+    }
+    unreachable!()
+}
+
+fn directory(variable: &'static str) -> io::Result<PathBuf> {
+    let path =
+        env::var_os(variable).ok_or_else(|| io::Error::other(format!("missing {variable}")))?;
+    Path::new(&path).canonicalize()
+}
+
+pub(crate) fn compile(rustc: &str, arguments: &[String]) -> ExitCode {
+    let query = arguments.iter().any(|arg| {
+        matches!(arg.as_str(), "-V" | "-vV" | "--version" | "--print")
+            || arg.starts_with("--print=")
+    });
+    if query {
+        return match Command::new(rustc).args(arguments).status() {
+            Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
+            Err(error) => {
+                eprintln!("could not run compiler query: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let inputs = (|| -> io::Result<_> {
+        Ok((
+            WorkspacePaths::new(&directory("CRATELENS_WORKSPACE_ROOT")?)?,
+            directory("CARGO_MANIFEST_DIR")?,
+            directory("CRATELENS_FACTS_DIR")?,
+        ))
+    })();
+    let (paths, package_dir, facts_dir) = match inputs {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            eprintln!("could not open workspace fact inputs: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut capture = Capture {
+        paths,
+        package_dir,
+        explicit_target: arguments
+            .iter()
+            .any(|arg| arg == "--target" || arg.starts_with("--target=")),
+        unit: None,
+    };
+    // The compiler consumes argv[0] and preserves Cargo's diagnostics, metadata and linker outputs.
+    let args: Vec<_> = std::iter::once(rustc.to_owned())
+        .chain(arguments.iter().cloned())
+        .collect();
+    let status =
+        rustc_driver::catch_with_exit_code(|| rustc_driver::run_compiler(&args, &mut capture));
+    if status == ExitCode::SUCCESS
+        && let Some(unit) = capture.unit
+        && let Err(error) = publish(&facts_dir, unit)
+    {
+        // Cargo still reports its successful artifact. The launcher detects the missing fact.
+        eprintln!("could not publish workspace fact: {error}");
+    }
+    status
+}

@@ -1,8 +1,9 @@
 use std::env;
+use std::ffi::OsString;
 use std::fs::{self, DirBuilder};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitCode};
 
 #[cfg(target_os = "windows")]
 const LOADER_PATH: (&str, &str) = ("PATH", "bin");
@@ -33,15 +34,15 @@ fn version_field<'a>(output: &'a str, label: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("rustc -vV did not report {label}"))
 }
 
-struct Toolchain {
-    release: String,
-    commit: String,
-    host: String,
-    sysroot: PathBuf,
+pub(crate) struct Toolchain {
+    pub(crate) release: String,
+    pub(crate) commit: String,
+    pub(crate) host: String,
+    pub(crate) sysroot: PathBuf,
 }
 
 impl Toolchain {
-    fn discover() -> Result<Self, String> {
+    pub(crate) fn discover() -> Result<Self, String> {
         let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
         let version = output_text(Command::new(&rustc).arg("-vV"), "inspect rustc version")?;
         let root = output_text(
@@ -53,16 +54,6 @@ impl Toolchain {
             return Err(format!("invalid rustc sysroot: {}", sysroot.display()));
         }
         let host = version_field(&version, "host: ")?;
-        let manifest = sysroot
-            .join("lib")
-            .join("rustlib")
-            .join(format!("manifest-rustc-dev-{host}"));
-        if !manifest.is_file() {
-            return Err(format!(
-                "missing rustc-dev for {host} in {}",
-                sysroot.display()
-            ));
-        }
         Ok(Self {
             release: version_field(&version, "release: ")?.to_owned(),
             commit: version_field(&version, "commit-hash: ")?.to_owned(),
@@ -71,23 +62,11 @@ impl Toolchain {
         })
     }
 
-    fn driver(&self) -> Result<Command, String> {
-        let driver_name = format!("cratelens-driver{}", env::consts::EXE_SUFFIX);
-        let driver = env::current_exe()
-            .map_err(|e| format!("locate launcher executable: {e}"))?
-            .with_file_name(driver_name);
-        let (key, subdir) = LOADER_PATH;
-        let mut paths = vec![self.sysroot.join(subdir)];
-        if let Some(original) = env::var_os(key) {
-            paths.extend(env::split_paths(&original));
-        }
-        let path = env::join_paths(paths).map_err(|e| format!("prepare {key}: {e}"))?;
-        let mut command = Command::new(driver);
-        command.env(key, path).env_remove("RUSTC_BOOTSTRAP");
-        Ok(command)
+    pub(crate) fn driver(&self) -> Result<Command, String> {
+        driver_command(&self.sysroot)
     }
 
-    fn check_driver(&self) -> Result<(), String> {
+    pub(crate) fn check_driver(&self) -> Result<(), String> {
         let identity = output_text(
             self.driver()?.arg("--identity"),
             "load matching cratelens-driver",
@@ -99,6 +78,65 @@ impl Toolchain {
             ));
         }
         Ok(())
+    }
+}
+
+fn driver_command(sysroot: &Path) -> Result<Command, String> {
+    let driver_name = format!("cratelens-driver{}", env::consts::EXE_SUFFIX);
+    let driver = env::current_exe()
+        .map_err(|e| format!("locate launcher executable: {e}"))?
+        .with_file_name(driver_name);
+    let (key, subdir) = LOADER_PATH;
+    let mut paths = vec![sysroot.join(subdir)];
+    if let Some(original) = env::var_os(key) {
+        paths.extend(env::split_paths(&original));
+    }
+    let path = env::join_paths(paths).map_err(|e| format!("prepare {key}: {e}"))?;
+    let mut command = Command::new(driver);
+    command.env(key, path).env_remove("RUSTC_BOOTSTRAP");
+    Ok(command)
+}
+
+pub(crate) fn wrap(args: &[OsString]) -> ExitCode {
+    let Some((compiler, flags)) = args.split_first() else {
+        eprintln!("missing Cargo compiler argument");
+        return ExitCode::from(2);
+    };
+    let compiler_query = flags.iter().any(|flag| {
+        let flag = flag.to_string_lossy();
+        matches!(
+            flag.as_ref(),
+            "-vV" | "-V" | "--version" | "--print" | "--help"
+        ) || flag.starts_with("--print=")
+    });
+    let mut command = if compiler_query {
+        Command::new(compiler)
+    } else {
+        let Some(sysroot) = env::var_os("CRATELENS_SYSROOT") else {
+            eprintln!("missing analysis sysroot");
+            return ExitCode::from(2);
+        };
+        let mut command = match driver_command(Path::new(&sysroot)) {
+            Ok(command) => command,
+            Err(error) => {
+                eprintln!("{error}");
+                return ExitCode::from(2);
+            }
+        };
+        command.arg("--workspace-rustc").arg(compiler);
+        command
+    };
+    match command.args(flags).status() {
+        Ok(status) => ExitCode::from(
+            status
+                .code()
+                .and_then(|code| u8::try_from(code).ok())
+                .unwrap_or(2),
+        ),
+        Err(error) => {
+            eprintln!("could not start Cargo compiler: {error}");
+            ExitCode::from(2)
+        }
     }
 }
 

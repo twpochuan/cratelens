@@ -4,6 +4,11 @@ extern crate rustc_driver;
 extern crate rustc_hir;
 extern crate rustc_interface;
 extern crate rustc_middle;
+extern crate rustc_span;
+
+mod facts;
+mod paths;
+mod workspace;
 
 use rustc_driver::{Callbacks, Compilation};
 use rustc_hir::def::DefKind;
@@ -149,6 +154,9 @@ fn main() -> ExitCode {
     };
 
     match args.as_slice() {
+        [flag, rustc, arguments @ ..] if flag == "--workspace-rustc" => {
+            workspace::compile(rustc, arguments)
+        }
         [flag] if flag == "--identity" => {
             println!(
                 "{} {}",

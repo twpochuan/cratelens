@@ -66,6 +66,8 @@ class PromotionTests(unittest.TestCase):
             for host in sorted(self.promotion.NATIVE_HOSTS)
         ]
         self.gh_calls = []
+        self.open_prs = []
+        self.pr_edits = []
         self.enterContext(patch.dict(os.environ, {
             "GITHUB_REPOSITORY": REPOSITORY, "CI_RUN": "42", "CI_ATTEMPT": "2",
             "DEFAULT_BRANCH": "main", "CI_SHA": self.base,
@@ -87,7 +89,10 @@ class PromotionTests(unittest.TestCase):
         if endpoint == f"commits/{os.environ['CI_SHA']}/pulls?per_page=100":
             return [self.prs]
         if endpoint.startswith("pulls?state=open&base=main&"):
-            return []
+            return self.open_prs
+        if endpoint == "pulls/17" and args[:2] == ("--method", "PATCH"):
+            self.pr_edits.append(args[2:])
+            return {}
         self.fail(f"Unexpected GitHub endpoint: {endpoint}")
 
     def commit_all(self, title):
@@ -172,7 +177,27 @@ class PromotionTests(unittest.TestCase):
         self.promotion.main()
         self.assertFalse(self.tag_target())
         self.assertTrue(self.promotion.tip(self.promotion.RELEASE_BRANCH))
-        self.assertTrue(any(args[:2] == ("pr", "create") for args in self.gh_calls))
+        creates = [args for args in self.gh_calls if args[:2] == ("pr", "create")]
+        self.assertEqual(len(creates), 1)
+        self.assertIn("--draft", creates[0])
+
+    def test_syncing_existing_draft_keeps_same_pr_without_tagging(self):
+        git(self.repo, "switch", "--detach", self.base)
+        self.promotion.main()
+        git(self.repo, "switch", "main")
+        original_head = self.promotion.tip(self.promotion.RELEASE_BRANCH)
+        self.gh_calls.clear()
+        self.open_prs = [{"number": 17, "draft": True, "head": {"repo": {"full_name": REPOSITORY}}}]
+        (self.repo / "README.md").write_text("Another ordinary change.\n")
+        sha = self.commit_all("fix: improve diagnostics")
+        git(self.repo, "push", "origin", "main")
+        os.environ["CI_SHA"] = sha
+        self.promotion.main()
+        self.assertNotEqual(self.promotion.tip(self.promotion.RELEASE_BRANCH), original_head)
+        self.assertEqual(len(self.pr_edits), 1)
+        self.assertEqual([arg.split("=", 1)[0] for arg in self.pr_edits[0][1::2]], ["title", "body"])
+        self.assertFalse(any(args[0] == "pr" for args in self.gh_calls))
+        self.assertFalse(self.tag_target())
 
 
 if __name__ == "__main__":

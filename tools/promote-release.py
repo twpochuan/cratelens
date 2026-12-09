@@ -156,7 +156,7 @@ def propose(sha, branch):
     if existing:
         api(f"pulls/{existing['number']}", "--method", "PATCH", "-f", f"title={title}", "-f", f"body={body}")
     else:
-        run("gh", "pr", "create", "--base", branch, "--head", RELEASE_BRANCH, "--title", title, "--body", body)
+        run("gh", "pr", "create", "--draft", "--base", branch, "--head", RELEASE_BRANCH, "--title", title, "--body", body)
     dispatch(RELEASE_BRANCH)
 
 
