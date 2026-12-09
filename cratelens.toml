@@ -63,7 +63,7 @@ forbid_build_scripts = ["cratelens"]
 
 [limits]
 include = ["crates/**/*.rs"]
-warn_file_lines = 450
+warn_file_lines = 449
 
 [[limits.files]]
 path = "crates/cratelens/src/main.rs"
