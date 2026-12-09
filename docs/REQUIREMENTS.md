@@ -1,8 +1,8 @@
-# CrateLens v2.0 requirements
+# CrateLens 0.1.0 requirements
 
 CrateLens is a standalone Rust architecture checker for pull requests. It tells a reviewer which definition a module actually used, where the reference occurred, which rule applies, and how much of the requested build it examined. The same check applies to every contributor.
 
-This document specifies the product. Commands, release artifacts, workflows and acceptance criteria describe planned capabilities. Qualification results and timings require measurements from an implementation. The v2.0 specification targets a v1.0 public release.
+This document specifies the product. Commands, release artifacts, workflows and acceptance criteria describe planned capabilities. Qualification results and timings require measurements from an implementation. The initial development version is 0.1.0. Public distribution is a later delivery stage.
 
 ## 1. Product boundary
 
@@ -28,6 +28,7 @@ Application tests, Clippy, mutation testing, duplicate detection and runtime cou
 
 ```text
 cratelens check [--config cratelens.toml] [--base <base.json>] [--format text|json|markdown|sarif] [--strict-waivers]
+                [--profile <name>] [--target <triple>] [--features <list>] [--no-default-features] [--all-features]
 cratelens diff <base.json> <head.json> [--format markdown|json]
 cratelens init
 cratelens doctor
@@ -42,6 +43,8 @@ cratelens doctor
 
 `check` can be useful before adoption. With complete evidence and no discovered policy, it reports observations. A required merge check explicitly names the policy and requires `gating: true`. Deleting the policy in a pull request must fail that check.
 
+Stage 1 selects one Cargo configuration per invocation. The default is the `dev` profile (a debug build), the host target and Cargo's default features. Use `--profile release` for an optimized build or name a custom Cargo profile. `--target` selects the compilation target while the driver still runs on the host. `--features` accepts Cargo's comma- or space-separated feature names, including package-qualified names. It can be combined with `--no-default-features`. Use `--all-features` on its own for feature selection. Combining it with either other feature switch is a contradictory request (exit 3). Include the effective profile, target and features in the report and fact reuse identity.
+
 | Verdict | Exit | Meaning |
 |---|---:|---|
 | `PASS` | 0 | All required coverage is complete and the policy has no open blocking findings. Warnings may remain. |
@@ -50,7 +53,7 @@ cratelens doctor
 | `INCOMPLETE` | 2 | A valid request could not obtain the required build or analysis evidence. The report retains confirmed findings from trustworthy units. |
 | `CONFIG_ERROR` | 3 | A required configuration file is missing, an input has the wrong syntax or schema, an argument is invalid, or the policy imposes contradictory constraints. Reject unknown fields. |
 
-Evaluate the overall verdict in this order: `CONFIG_ERROR` (3), `INCOMPLETE` (2), `VIOLATION` (1), then `PASS` or `OBSERVED` (0). Validate the request and policy first. A syntactically valid but impossible selection is a configuration error, even on a machine with a missing driver. For a valid policy, a missing required unit takes precedence over a confirmed violation in another unit. Keep that finding in the report.
+Evaluate the overall verdict in this order: `CONFIG_ERROR` (3), `INCOMPLETE` (2), `VIOLATION` (1), then `PASS` or `OBSERVED` (0). Validate the request and policy first. A syntactically valid but impossible selection is a configuration error, even on a machine with a missing driver. For a valid policy, a missing required unit takes precedence over a confirmed violation in another unit. Keep all confirmed findings from trustworthy units in the report.
 
 `diff` returns zero when the comparison completes, independent of the two recorded verdicts. Invalid inputs return a nonzero status. `init` and `doctor` also return nonzero when their requested operation fails.
 
@@ -221,7 +224,7 @@ The release matrix contains four native targets across three operating systems. 
 
 | Target | Planned build runner | Archive | Driver library search path for the child process |
 |---|---|---|---|
-| `aarch64-apple-darwin` | `macos-14` on Apple Silicon | `.tar.gz` | Prepend the selected sysroot's `lib` directory to `DYLD_LIBRARY_PATH`. |
+| `aarch64-apple-darwin` | `macos-15` on Apple Silicon | `.tar.gz` | Prepend the selected sysroot's `lib` directory to `DYLD_LIBRARY_PATH`. |
 | `x86_64-unknown-linux-gnu` | `ubuntu-22.04` | `.tar.gz` | Prepend the sysroot's `lib` directory to `LD_LIBRARY_PATH`. |
 | `aarch64-unknown-linux-gnu` | `ubuntu-22.04-arm` | `.tar.gz` | Use the same Linux layout and LTS glibc build baseline. |
 | `x86_64-pc-windows-msvc` | `windows-2022` | `.zip` | Prepend the sysroot's `bin` directory containing the driver DLL to `PATH`. |
@@ -239,16 +242,32 @@ Centralize path handling. Render stable workspace-relative paths with POSIX sepa
 | Workflow | Trigger | Required work |
 |---|---|---|
 | `ci.yml` | Every push and PR | Native Linux, Apple Silicon macOS and Windows. Separate stable CLI and driver builds, formatting, Clippy, unit tests, positive and negative compiler corpus, deterministic reports, SARIF validation and self-checks. |
-| `release.yml` | A `v*` tag | Build each supported tuple, assemble downloads, publish checksums and attestations, run clean-room tests, and use the qualified versions for GitHub Releases, the Action and containers. |
+| Version promotion | Successful native CI on the default branch | Calculate the next version, open or update a release PR, and tag its tested merge under the policy below. |
+| `release.yml` | A canonical product version tag | Build each supported tuple, assemble downloads, publish checksums and attestations, run clean-room tests, and use the qualified versions for GitHub Releases, the Action and containers. |
 | `nightly-and-canary.yml` | Weekly | Build the driver against Rust beta, run the corpus, and repeat measurements on three open-source workspaces at fixed commits. Repeat the public-workspace suite before release. |
 
 For the dual build, run `cargo check -p cratelens --locked` with bootstrap unset. Build `cratelens-driver` with its matched toolchain and a narrowly scoped bootstrap environment. Run the workspace formatting, lint and test jobs with the correct environment per package.
 
 Self-checks exercise CrateLens on its own source. Rules keep filesystem, process, environment and time reads out of the judge, forbid unsafe code in product sources and route path normalization through one module. Treat SARIF schema validation and exact fixture outcomes as independent checks.
 
+### Product version promotion
+
+Use `major.minor.patch` throughout, with three nonnegative decimal integers and no leading zeros. The workspace and lockfile store `0.1.0`; its Git release tag is `v0.1.0`. The release process owns these product versions. The policy format, report schema, Rust toolchain and SARIF version have independent lifecycles.
+
+The first release PR proposes `0.1.0`. After a release, calculate the highest applicable change since the last product tag on the default branch's release lineage. Use Conventional Commit subjects and breaking-change footers, including on squash merges.
+
+| Change | Next version |
+|---|---|
+| `fix`, `perf`, or `revert` | Increment patch, for example `0.1.0` to `0.1.1`. |
+| `feat` | Increment minor and reset patch, for example `0.1.1` to `0.2.0`. |
+| Breaking change (`!` or `BREAKING CHANGE:`) | Increment minor before `1.0.0`; increment major and reset minor and patch after stabilization. |
+| Documentation, CI or maintenance alone | Keep the released version. |
+
+A maintainer explicitly requests `1.0.0` using the repository variable `CRATELENS_STABLE_RELEASE=true`. CI opens or updates one release PR with the computed workspace version, lockfile and changelog. Maintainers decide whether to merge. After that merge, require successful native CI for the exact default-branch revision, verify the release diff and create the version tag once. An ordinary green commit cannot directly create a release. A conflicting existing tag must stay at its original commit. Keep the default workflow token read-only and grant write permissions only to promotion jobs. Private repositories must permit Actions to create pull requests.
+
 Tag builds qualify the most recent three to four supported Rust stable releases for each advertised native target. Record the target, crate and driver versions, rustc release and commit, archive name and checksum in `release-manifest.json` and the checksum inventory.
 
-Publish `SHA256SUMS` and GitHub Artifact Attestations with SLSA build provenance. The Action verifies downloaded binary checksums against the published release. Publish the multi-architecture image to GHCR and point the versioned Action at the corresponding release. Include the [dual license](../LICENSE) and run `cargo-deny` on dependencies before publication. Start public Git history at a reviewed, parentless product commit. Before the first public push, inspect the reachable commits and their trees for private records and local paths. Publish only the intended branch and release tags. Build release archives from the selected product revision.
+Publish `SHA256SUMS` and GitHub Artifact Attestations with SLSA build provenance. The Action verifies downloaded binary checksums against the published release. Publish the multi-architecture image to GHCR and point the versioned Action at the corresponding release. Include the [dual license](../LICENSE) and run `cargo-deny` on dependencies before publication. Start public Git history at a reviewed, parentless product commit. Before the first public push, inspect the reachable commits and their trees for private records and local paths. Publish only the intended branch and release tags. Review local historical branches and stashes separately. Discard obsolete private entries only after the owner confirms they can be deleted. Build release archives from the selected product revision.
 
 A clean-room job starts on each supported OS without a source checkout or preinstalled development environment for this project. Fetch the newly built candidate archive, provision documented toolchain prerequisites, unpack it in a fresh directory, and run `doctor`, `init`, `check` and `diff` on a standalone sample. A build tree or undeclared loader path must never supply a missing component.
 
@@ -261,7 +280,7 @@ Give users a one-command way to reproduce a finding on an existing checkout with
 | 0. Scope and foundation | Freeze this specification, prepare the Cargo workspace and three-OS CI skeleton, and provide `MIT OR Apache-2.0` license texts. | The independent checkout and initial CI run work on all three operating systems. Public files and release inputs are in English and free of private project paths and records. |
 | 1. Native HIR core | Workspace driver, launcher, judge, direct and public API rules, manifest and size policies, waivers, five incomplete reasons, `check`, `init`, `doctor` and four report formats. | Positive and negative Rust fixtures pass on macOS, Linux and native Windows. Deterministic corpus results match, SARIF validates and the checker runs against itself. |
 | 2. Adoption and distribution | Offline `diff`, PR integration, recent stable matrix, native archives, Linux images, Action, multi-scenario coverage, rule health and `unreferenced`. | Clean-room installs pass. Three unfamiliar public Rust workspaces each complete CI adoption in 30 minutes, with cold/hot measurements and no unexplained false positives. |
-| 3. Public v1.0 and maintenance | GitHub Releases with checksums and provenance, GHCR, Action `v1`, crates.io publication, quickstart, common policy examples, stable updates and weekly beta canary. | Complete one real stable upgrade and clean-room cycle on all three operating systems. Maintainer effort per upgrade is at most half a workday. |
+| 3. Public distribution and maintenance | GitHub Releases with checksums and provenance, GHCR, versioned Action, crates.io publication, quickstart, common policy examples, stable updates and weekly beta canary. | Complete one real stable upgrade and clean-room cycle on all three operating systems. Maintainer effort per upgrade is at most half a workday. |
 | 4. Optional work | MIR-based transitive checks, repeated or blocking work detection, or a local query over existing facts. | Schedule against concrete demand. Consider MIR when `rustc_public` matures or at least two users document real incidents missed by HIR-only analysis. |
 
 Stages 0 through 3 are the planned release path. Stage 4 is an unscheduled pool of proposals. Product qualification uses standalone Rust fixtures, clean installations and public projects. A legacy migration is not a release gate.
