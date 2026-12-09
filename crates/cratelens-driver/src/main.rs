@@ -39,10 +39,39 @@ struct Calls<'a, 'tcx> {
 
 impl<'tcx> Visitor<'tcx> for Calls<'_, 'tcx> {
     fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
-        if let ExprKind::Call(callee, _) = expr.kind
-            && let ty::FnDef(target, _) = *self.types.expr_ty(callee).kind()
-        {
-            let span = callee.span.source_callsite();
+        let call = match expr.kind {
+            ExprKind::Call(callee, _) => match *self.types.expr_ty(callee).kind() {
+                ty::FnDef(target, args) => Some((target, args, callee.span)),
+                _ => None,
+            },
+            ExprKind::MethodCall(segment, ..) => {
+                self.types.type_dependent_def_id(expr.hir_id).map(|target| {
+                    (
+                        target,
+                        self.types.node_args(expr.hir_id),
+                        segment.ident.span,
+                    )
+                })
+            }
+            _ => None,
+        };
+        if let Some((declared, args, span)) = call {
+            // A concrete receiver may select an override. A virtual or unresolved
+            // generic call keeps its statically referenced trait declaration.
+            let target = if self.tcx.trait_of_assoc(declared).is_some()
+                && let Ok(Some(instance)) = ty::Instance::try_resolve(
+                    self.tcx,
+                    ty::TypingEnv::post_analysis(self.tcx, expr.hir_id.owner.def_id),
+                    declared,
+                    args,
+                )
+                && let ty::InstanceKind::Item(def_id) = instance.def
+            {
+                def_id
+            } else {
+                declared
+            };
+            let span = span.source_callsite();
             let line = self.tcx.sess.source_map().lookup_char_pos(span.lo()).line;
             self.probe.references.push((
                 self.caller.clone(),
