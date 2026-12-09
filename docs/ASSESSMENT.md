@@ -1,27 +1,26 @@
 # Adoption and operating costs
 
-CrateLens is designed for teams that want to enforce architecture rules on pull requests. A team that only needs to prohibit a direct package declaration can inspect Cargo metadata. A crate-wide method ban may fit an existing Clippy rule. A compiler-backed check becomes useful when a policy distinguishes two modules in the same crate, follows a re-export to its original definition, or permits a library inside a crate while excluding its types from the public API.
+The primary user is the maintainer running CrateLens on their own Rust workspaces. A Cargo metadata check can enforce a ban on a direct package declaration. A compiler-backed check is useful when two modules in the same crate have different permissions or when a re-export hides the defining crate. Open-source users can use the same published tools and setup instructions. [Product requirements](REQUIREMENTS.md)
 
-The targets below belong to the release plan. The repository does not yet report product benchmarks, adoption times, or reviewer workload. [Product requirements](REQUIREMENTS.md)
+## Costs in a personal workspace
 
-## What adoption costs
+The maintainer chooses build configurations, reviews the policy proposed by `init`, and decides which existing violations warrant waivers. CI needs the matching Rust toolchain and compiler libraries, disk space for an isolated Cargo target directory, and time to analyze the workspace. A prebuilt Action can reduce setup work.
 
-A team chooses its build configurations, reviews the policy proposed by `init`, and decides which existing violations deserve waivers. A prebuilt Action reduces individual setup work. CI still needs the matching Rust toolchain and compiler libraries, disk space for an isolated Cargo target directory, and time to analyze the selected workspace units.
+The following measurements are optional. They help the maintainer decide whether to keep a rule or change how often it runs.
 
-| Cost | Measurement |
+| Question | What to observe |
 |---|---|
-| Initial adoption | On three external open-source Rust workspaces at recorded commits, measure wall time to the first configured CI result and hands-on setup time. Record coverage gaps, failed attempts, and how each finding was explained. The Stage 2 target is adoption within 30 minutes per workspace with no unexplained false positives. |
-| Pull request latency | Compare the original workflow with the same candidate and runner after enabling CrateLens. Record cold and warm runs, artifact downloads, base and head analysis, the judge, and report upload. For parallel jobs, also record how much later the last required check finishes. |
-| CI resources | Record compute time and peak disk usage for the toolchain, build output, and caches. A Cargo cache hit saves compiler work only when corresponding analysis facts are available and usable. |
-| Review and governance | Separate time spent interpreting findings and maintaining policy from elapsed time waiting for an authorized reviewer. Record each policy or waiver change once, even when several findings share the same decision. |
-| Detection quality | Compare each corpus finding with an expected kind, location, target, and exit code. For live PRs, report false findings as a share of findings with a completed review. State the denominator and unresolved count. Use cases containing a known violation to measure misses. |
+| How much setup does a new workspace need? | Note hands-on time to the first configured CI result, including policy edits, coverage gaps and waivers. |
+| How much time and disk does a check add? | Compare the same revision and runner with and without CrateLens. Note cold and warm elapsed time, peak disk use, and when the last required PR check finishes. A Cargo cache hit saves analysis work only when usable facts are available. |
+| How much attention does a rule need? | Note the time spent explaining findings, editing policy and renewing waivers. Record a decision once even when it covers several findings. |
+| Is the finding accurate? | Check a disputed finding against its reported source location, resolved target and selected build configuration. A reproducible mistake or missed violation can become a paired corpus case. |
 
-A team that wants to require review for a policy change can protect `cratelens.toml` with CODEOWNERS and a branch rule requiring code-owner approval. The PR summary identifies the rules and waivers that changed. A waiver whose debt has been repaid produces a warning by default. These decisions affect how often a reviewer must intervene and how long a PR waits.
+A maintainer can review policy and waiver changes in the PR summary. Projects that share maintenance can also use CODEOWNERS and a branch rule to require code-owner approval. Waiting for that approval adds elapsed time to a PR.
 
-## What release maintenance costs
+## Distribution and Rust updates
 
-The planned native matrix covers Apple Silicon macOS (`aarch64-apple-darwin`), Linux x86_64 and ARM64, and Windows x86_64 MSVC. Each additional supported Rust version requires a compatible driver and compiler libraries for every advertised target. The Stage 2 goal of three to four recent stable versions implies 12 to 16 target/version combinations when the full matrix qualifies.
+The planned native release matrix has four combinations per release. One pinned stable Rust version serves Apple Silicon macOS (`aarch64-apple-darwin`), Linux x86_64 (`x86_64-unknown-linux-gnu`), Linux ARM64 (`aarch64-unknown-linux-gnu`), and Windows x86_64 MSVC (`x86_64-pc-windows-msvc`).
 
-For each Rust upgrade, record time spent adapting the driver, rebuilding assets, reviewing corpus changes, and resolving installation failures. The Stage 3 target is at most half a day of hands-on work for a stable upgrade. A weekly Rust beta build provides early evidence of compiler API changes.
+A clean runner for each advertised target installs the candidate archive and its documented compiler components, then exercises `doctor`, `init`, `check`, and `diff` using the installed tools. The paired corpus supplies known passing and failing cases. Together these checks cover installation, driver loading, and the reported verdicts on the distributions users receive. [How CrateLens interprets evidence](THEORY.md)
 
-A clean-room run on each operating system uses the release candidate archives and their documented toolchain setup to exercise `doctor`, `init`, `check`, and `diff`. This measures the installation path that users receive. The three pinned external workspaces provide a separate regression series for crashes, internal compiler errors, and analysis time. Together with matched passing and failing corpus cases, these are the evidence sources for product and release decisions. [How CrateLens interprets evidence](THEORY.md)
+The maintainer chooses when to update the Rust pin. An update qualifies the replacement driver and release assets across the four targets and repeats the corpus and clean-room checks before advertising the new pin. The maintainer may record adaptation effort and CI time to inform the next update.

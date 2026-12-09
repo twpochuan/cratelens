@@ -220,7 +220,7 @@ Projects may protect their policy through `CODEOWNERS` and a branch rule requiri
 
 ## 6. Native platforms and releases
 
-The release matrix contains four native targets across three operating systems. Apple Silicon is the only supported macOS architecture. Native Windows support starts with the Stage 1 compiler implementation.
+CrateLens serves the maintainer's own projects first and is shared as open source. Each product release supports the four native targets below on the single stable Rust version pinned in `rust-toolchain.toml`. Apple Silicon is the only supported macOS architecture. Native Windows support starts with the Stage 1 compiler implementation.
 
 | Target | Planned build runner | Archive | Driver library search path for the child process |
 |---|---|---|---|
@@ -229,9 +229,11 @@ The release matrix contains four native targets across three operating systems. 
 | `aarch64-unknown-linux-gnu` | `ubuntu-22.04-arm` | `.tar.gz` | Use the same Linux layout and LTS glibc build baseline. |
 | `x86_64-pc-windows-msvc` | `windows-2022` | `.zip` | Prepend the sysroot's `bin` directory containing the driver DLL to `PATH`. |
 
-Select a runner with the listed native architecture and qualify the actual runner image at release time. Using the older Linux LTS build baseline reduces the minimum glibc requirement. Publish the tested runtime baseline with each artifact. The Linux container image supports `linux/amd64` and `linux/arm64`.
+Qualify each archive on a runner of its target architecture and publish the tested runtime baseline, including the Linux LTS glibc baseline.
 
 The stable `cratelens` executable launches the separately built `cratelens-driver`. It discovers the installed toolchain via `rustc +<version> --print sysroot` and verifies its host and exact rustc commit against the driver manifest. `doctor` should work even when the driver runtime is missing. The Action provisions or locates matching rustc and `rustc-dev` before analysis.
+
+The root composite Action and launcher support an explicit `RUSTUP_TOOLCHAIN` override for analysis and pass it to Cargo and rustc child processes. A project with an older MSRV can select the release's newer pinned compiler if its code builds with it. This check describes the selected compiler configuration. A project that requires an exact older compiler pins the corresponding older CrateLens release. Upgrading Rust means updating `rust-toolchain.toml` and running CI against that pin.
 
 Resolve shared libraries relative to the selected sysroot at runtime. Distribute the Windows executables with their `.exe` suffix. Use Rust's `Command` API with argument vectors for Cargo, rustc and driver invocations. Set environment variables in the relevant child process. The main binary and consumer code compile on stable without `RUSTC_BOOTSTRAP`. Only the driver build uses it.
 
@@ -243,8 +245,7 @@ Centralize path handling. Render stable workspace-relative paths with POSIX sepa
 |---|---|---|
 | `ci.yml` | Every push and PR | Native Linux, Apple Silicon macOS and Windows. Separate stable CLI and driver builds, formatting, Clippy, unit tests, positive and negative compiler corpus, deterministic reports, SARIF validation and self-checks. |
 | Version promotion | Successful native CI on the default branch | Calculate the next version, open or update a release PR, and tag its tested merge under the policy below. |
-| `release.yml` | A canonical product version tag | Build each supported tuple, assemble downloads, publish checksums and attestations, run clean-room tests, and use the qualified versions for GitHub Releases, the Action and containers. |
-| `nightly-and-canary.yml` | Weekly | Build the driver against Rust beta, run the corpus, and repeat measurements on three open-source workspaces at fixed commits. Repeat the public-workspace suite before release. |
+| `release.yml` | Explicit dispatch at the verified product tag | Build the four native archives, generate `SHA256SUMS`, unpack and smoke-test each archive on its target, then publish those exact files to GitHub Releases. |
 
 For the dual build, run `cargo check -p cratelens --locked` with bootstrap unset. Build `cratelens-driver` with its matched toolchain and a narrowly scoped bootstrap environment. Run the workspace formatting, lint and test jobs with the correct environment per package.
 
@@ -265,13 +266,15 @@ The first release PR proposes `0.1.0`. After a release, calculate the highest ap
 
 A maintainer explicitly requests `1.0.0` using the repository variable `CRATELENS_STABLE_RELEASE=true`. CI opens or updates one release PR with the computed workspace version, lockfile and changelog. Maintainers decide whether to merge. After that merge, require successful native CI for the exact default-branch revision, verify the release diff and create the version tag once. An ordinary green commit cannot directly create a release. A conflicting existing tag must stay at its original commit. Keep the default workflow token read-only and grant write permissions only to promotion jobs. Private repositories must permit Actions to create pull requests.
 
-Tag builds qualify the most recent three to four supported Rust stable releases for each advertised native target. Record the target, crate and driver versions, rustc release and commit, archive name and checksum in `release-manifest.json` and the checksum inventory.
+After pushing the verified tag, `tools/promote-release.py` explicitly dispatches `release.yml` at that tag. GitHub suppresses downstream push events for tags created with the workflow token. Build all four archives from the tagged source using its single pinned stable compiler. Record the target, tool and driver versions, exact rustc commit, archive name and SHA-256 digest for each artifact.
 
-Publish `SHA256SUMS` and GitHub Artifact Attestations with SLSA build provenance. The Action verifies downloaded binary checksums against the published release. Publish the multi-architecture image to GHCR and point the versioned Action at the corresponding release. Include the [Apache License, Version 2.0](../LICENSE) and run `cargo-deny` on dependencies before publication. Start public Git history at a reviewed, parentless product commit. Before the first public push, inspect the reachable commits and their trees for private records and local paths. Publish only the intended branch and release tags. Review local historical branches and stashes separately. Discard obsolete private entries only after the owner confirms they can be deleted. Build release archives from the selected product revision.
+The thin composite `action.yml` at the repository root selects the native archive for its CrateLens release, downloads it and `SHA256SUMS` from GitHub Releases, verifies the archive before extraction, and runs `cratelens check`. Include the [Apache License, Version 2.0](../LICENSE) in each archive.
 
-A clean-room job starts on each supported OS without a source checkout or preinstalled development environment for this project. Fetch the newly built candidate archive, provision documented toolchain prerequisites, unpack it in a fresh directory, and run `doctor`, `init`, `check` and `diff` on a standalone sample. A build tree or undeclared loader path must never supply a missing component.
+Start public Git history at a reviewed, parentless product commit. Before the first public push, inspect the reachable commits and their trees for private records and local paths. Publish only the intended branch and release tags. Review local historical branches and stashes separately. Discard obsolete private entries only after the owner confirms they can be deleted.
 
-Give users a one-command way to reproduce a finding on an existing checkout with the same tool release, candidate, target, features and project policy. Native reproduction uses `cratelens check --config cratelens.toml`. For a Linux configuration, a versioned container may reproduce the same result on any host that runs the image. Publish cache-size guidance for hosted runners.
+On a clean host for each of the four targets, provision only the documented prerequisites. Without a CrateLens source checkout, unpack the candidate archive and run `doctor`, `init`, `check` and `diff` on a standalone fixture. Repeat from a relocated directory to catch build-tree and loader-path dependencies before publication.
+
+Reproduce a finding locally with `cratelens check --config cratelens.toml` at the same tool release, candidate, target, features and project policy. An external author supplies the public quickstart in the root README. The maintainer reviews its commands against the packaged release.
 
 ## 7. Delivery stages
 
@@ -279,11 +282,11 @@ Give users a one-command way to reproduce a finding on an existing checkout with
 |---|---|---|
 | 0. Scope and foundation | Freeze this specification, prepare the Cargo workspace and three-OS CI skeleton, and provide the `Apache-2.0` license text. | The independent checkout and initial CI run work on all three operating systems. Public files and release inputs are in English and free of private project paths and records. |
 | 1. Native HIR core | Workspace driver, launcher, judge, direct and public API rules, manifest and size policies, waivers, five incomplete reasons, `check`, `init`, `doctor` and four report formats. | Positive and negative Rust fixtures pass on macOS, Linux and native Windows. Deterministic corpus results match, SARIF validates and the checker runs against itself. |
-| 2. Adoption and distribution | Offline `diff`, PR integration, recent stable matrix, native archives, Linux images, Action, multi-scenario coverage, rule health and `unreferenced`. | Clean-room installs pass. Three unfamiliar public Rust workspaces each complete CI adoption in 30 minutes, with cold/hot measurements and no unexplained false positives. |
-| 3. Public distribution and maintenance | GitHub Releases with checksums and provenance, GHCR, versioned Action, crates.io publication, quickstart, common policy examples, stable updates and weekly beta canary. | Complete one real stable upgrade and clean-room cycle on all three operating systems. Maintainer effort per upgrade is at most half a workday. |
+| 2. PR checks and installation | Offline `diff`, PR integration with `GITHUB_STEP_SUMMARY` on read-only forks, multi-scenario coverage, rule health, `unreferenced`, four native archives and the root composite Action. | Paired fixtures qualify the checks. The Action verifies the download, and all four archives pass clean-room installation on the pinned stable compiler. |
+| 3. GitHub Releases | Connect version promotion to `release.yml`. Publish four native archives and `SHA256SUMS`. Review the externally supplied README quickstart. | A verified tag dispatches the workflow, each archive passes its native extraction smoke test, and the versioned Action runs the published release. |
 | 4. Optional work | MIR-based transitive checks, repeated or blocking work detection, or a local query over existing facts. | Schedule against concrete demand. Consider MIR when `rustc_public` matures or at least two users document real incidents missed by HIR-only analysis. |
 
-Stages 0 through 3 are the planned release path. Stage 4 is an unscheduled pool of proposals. Product qualification uses standalone Rust fixtures, clean installations and public projects. A legacy migration is not a release gate.
+Stages 0 through 3 are the planned release path. Stage 4 is an unscheduled pool of proposals. Product qualification uses standalone Rust fixtures and clean installations. A legacy migration is not a release gate.
 
 ## 8. Acceptance criteria
 
@@ -310,9 +313,6 @@ Use the [paired corpus cases](CORPUS.md) to implement these planned checks. A ne
 | AC17 | Demonstrate `unreferenced` with an internal unused public item, a cross-crate user, a feature-specific user and an externally reachable API. Show roots and scope. A complete candidate warns by default and blocks only under a selected gating policy. |
 | AC18 | Report absent targets and vacuous policies under complete applicable coverage. A retired or oversized waiver warns by default and blocks under `--strict-waivers`. An inapplicable host never consumes or retires its waiver. |
 | AC19 | Generate PR Markdown, JSON and SARIF from the same decision. Post a review summary and annotations with sufficient permissions. On a read-only fork, preserve the verdict, reports and job summary without requiring write permissions. |
-| AC20 | Build all four release targets against the advertised three to four stable Rust versions. Each tuple has a driver match in the published manifest. Verify the intended glibc baseline and the Linux amd64/arm64 image variants. |
-| AC21 | Unpack candidate archives on clean Linux, Apple Silicon macOS and Windows hosts. Use only documented provisioning, verify loader behavior, and complete `doctor`, `init`, `check` and `diff`. Repeat from a relocated directory. |
-| AC22 | Record the tag-to-release chain for candidate archives, checksums, GitHub build attestations, GHCR, the versioned Action and crates.io packages. Reject an altered download before running it. Check license declarations and dependency licenses. |
-| AC23 | Three independent public workspaces, each pinned to a commit, complete CI onboarding within 30 minutes each. Publish the setup, reviewed findings, unresolved cases, cold/hot elapsed time and incremental CI cost. Record sample sizes for false-positive rates. |
-| AC24 | Weekly beta builds exercise the driver and corpus. Rerun the three pinned public workspaces before releases and on schedule. Record panics, compiler ICEs and changes in judge time, including a zero-panic and zero-ICE baseline for qualification. |
-| AC25 | Carry one real Rust stable upgrade through the build matrix and clean-room checks. Record hands-on maintenance time separately from elapsed CI time and confirm the half-workday hands-on target. |
+| AC20 | Build all four target archives with the single stable compiler pinned for the release. Verify each driver's host and compiler commit and the Linux glibc baseline. Exercise the Action and launcher toolchain override on a compatible older-MSRV fixture. A different compiler commit produces `toolchain_mismatch`. |
+| AC21 | Unpack each candidate archive on its native clean host, including both Linux architectures. Provision only the documented prerequisites and verify loader behavior with `doctor`, `init`, `check` and `diff` before and after relocation. |
+| AC22 | Trace one verified tag from explicit release-workflow dispatch through four successful native archive smoke tests to GitHub Releases. Match each published archive against `SHA256SUMS`. Run the root composite Action against a genuine archive and verify it rejects an altered download before extraction or execution. |

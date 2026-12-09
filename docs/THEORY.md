@@ -26,4 +26,4 @@ Across operating systems, reports can be compared byte for byte for the same por
 
 ## Evidence for shipping
 
-The qualified Rust corpus pairs each violation with a case that should pass. A negative case identifies the rule, source location, target symbol, and exit code. This distinguishes a policy violation from a fixture that simply failed to compile. Release candidates additionally exercise the packaged tools on clean macOS, Linux, and Windows runners. Three independently maintained open-source workspaces provide evidence on adoption, false findings, and execution time. [Adoption and operating costs](ASSESSMENT.md)
+The qualified Rust corpus pairs each violation with a case that should pass. A negative case identifies the rule, source location, target symbol, and exit code. This distinguishes a policy violation from a fixture that simply failed to compile. Release candidates exercise the packaged tools on clean native runners for Apple Silicon macOS, x86_64 and ARM64 Linux, and x86_64 Windows using the release's pinned compiler. [Adoption and operating costs](ASSESSMENT.md)
