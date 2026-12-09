@@ -1,8 +1,13 @@
 mod cargo_scan;
 mod check;
+mod init;
 mod judge;
 mod launcher;
 mod policy;
+mod policy_checks;
+mod report;
+mod waivers;
+mod workspace_paths;
 
 use std::env;
 use std::ffi::OsString;
@@ -10,8 +15,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 const USAGE: &str = "Usage: cratelens check [--config FILE] [--profile NAME] [--target TRIPLE]
-                       [--features LIST] [--no-default-features | --all-features] [--format text]
-       cratelens doctor [--probe SOURCE]";
+                       [--features LIST] [--no-default-features | --all-features] [--strict-waivers] [--format text]
+       cratelens init\n       cratelens doctor [--probe SOURCE]";
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
@@ -24,6 +29,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         [command, args @ ..] if command == "check" => return check::run(args),
+        [command] if command == "init" => return check::init(),
         [command] if command == "doctor" => None,
         [command, flag, source] if command == "doctor" && flag == "--probe" => {
             Some(Path::new(source))

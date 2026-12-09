@@ -158,13 +158,24 @@ def waiver_counts(top):
     write(ws, "src/lib.rs", "\n" * 8 + source)
     check(ws, 0)
     write(ws, "src/lib.rs", source.replace("first();", "first(); first();"))
-    assert "debt::first" in check(ws, 1)
+    expanded = check(ws, 1)
+    assert "debt::first" in expanded and "observed=2 allowed=1 open=1" in expanded, expanded
     write(ws, "src/lib.rs", source.replace("first();", "other();"))
     result = check(ws, 1)
     assert "debt::other" in result and "unused_allow" in result, result
     write(ws, "src/lib.rs", source.replace("first();", ""))
     assert "unused_allow" in check(ws, 0)
     assert "unused_allow" in run([CLI, "check", "--strict-waivers"], ws, 1)
+    write(ws, "src/lib.rs", source.replace("first();", ""))
+    absent = policy.replace("debt::other", "debt::missing")
+    write(ws, "cratelens.toml", absent)
+    assert "debt::missing" in check(ws, 0)
+    write(ws, "cratelens.toml", draft)
+    write(ws, "src/lib.rs", "compile_error!(\"incomplete fixture\");\n")
+    before = (ws / "cratelens.toml").read_bytes()
+    partial = subprocess.run([CLI, "init"], cwd=ws, capture_output=True, text=True)
+    assert partial.returncode == 2 and not partial.stdout and "compile_failed" in partial.stderr, partial
+    assert (ws / "cratelens.toml").read_bytes() == before
 
 
 def main():

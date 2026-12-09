@@ -2,12 +2,7 @@ use super::Observations;
 use crate::report::Severity;
 use glob::{MatchOptions, Pattern};
 use serde::Deserialize;
-use std::{
-    collections::BTreeSet,
-    fs,
-    path::{Component, Path},
-    process::Command,
-};
+use std::{collections::BTreeSet, fs, path::Path, process::Command};
 
 fn default_patterns() -> Vec<String> {
     vec!["**/*.rs".into()]
@@ -39,13 +34,7 @@ enum Level {
 }
 
 fn pattern(value: &str) -> Result<Pattern, String> {
-    if value.is_empty()
-        || value.contains('\\')
-        || value.split('/').any(|p| matches!(p, "" | "." | ".."))
-        || Path::new(value)
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_)))
-    {
+    if !crate::workspace_paths::policy_path(value) {
         return Err(format!(
             "limits paths must be repository-relative POSIX patterns: {value}"
         ));

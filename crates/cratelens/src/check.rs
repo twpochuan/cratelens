@@ -1,5 +1,13 @@
-use crate::{cargo_scan, judge, launcher::Toolchain, policy};
+use crate::report::{self, Compiler, Configuration, Diagnostic, Finding, Format, Report};
+use crate::{
+    cargo_scan, judge,
+    launcher::Toolchain,
+    policy::{self, Policy},
+    policy_checks, waivers,
+};
+use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -14,11 +22,15 @@ pub(crate) struct Selection {
 
 #[derive(Debug)]
 struct Options {
+    strict: bool,
+    format: Format,
     config: Option<PathBuf>,
     selection: Selection,
 }
 
 fn options(args: &[OsString]) -> Result<Options, String> {
+    let mut format = None;
+    let mut strict = false;
     let mut profile = None;
     let mut target = None;
     let mut config = None;
@@ -65,7 +77,15 @@ fn options(args: &[OsString]) -> Result<Options, String> {
             }
             "--all-features" => all_features = true,
             "--no-default-features" => no_default_features = true,
-            "--format" if value()? == "text" => {}
+            "--format" if format.is_none() => {
+                format = Some(
+                    value()?
+                        .to_str()
+                        .and_then(Format::parse)
+                        .ok_or("unknown report format")?,
+                );
+            }
+            "--strict-waivers" if !strict => strict = true,
             _ => {
                 return Err(format!(
                     "unsupported or repeated option {flag}; see cratelens check --help"
@@ -81,6 +101,8 @@ fn options(args: &[OsString]) -> Result<Options, String> {
     features.sort();
     features.dedup();
     Ok(Options {
+        strict,
+        format: format.unwrap_or_default(),
         config,
         selection: Selection {
             profile: profile.unwrap_or_else(|| "dev".into()),
@@ -92,80 +114,236 @@ fn options(args: &[OsString]) -> Result<Options, String> {
     })
 }
 
-fn reject(verdict: &str, message: String, code: u8) -> ExitCode {
-    println!("{verdict}\n{message}");
-    ExitCode::from(code)
+fn diagnose(report: &mut Report, error: cargo_scan::Error) {
+    match error {
+        cargo_scan::Error::Config(detail) => report.configuration_errors.push(detail),
+        cargo_scan::Error::Incomplete(detail) => {
+            report.coverage.gaps.push(Diagnostic::parse(&detail))
+        }
+    }
 }
 
-pub(crate) fn run(args: &[OsString]) -> ExitCode {
-    let opts = match options(args) {
-        Ok(o) => o,
-        Err(e) => return reject("CONFIG_ERROR", e, 3),
+struct Analysis {
+    report: Report,
+    draft: Vec<waivers::Waiver>,
+    scenario: String,
+}
+
+fn analyze(root: &Path, options: &Options, mut policy: Option<&mut Policy>) -> Analysis {
+    let mut report = Report {
+        gating: policy.is_some(),
+        ..Default::default()
     };
-    // An explicit configuration must be validated even if Cargo or the driver is unavailable.
-    let explicit = match opts
+    report.execution.checked_sha = report::checked_sha(root);
+    if let Some(p) = policy.as_ref() {
+        report.rule_ids = p.ids.clone();
+    }
+    let mut state = Analysis {
+        report,
+        draft: Vec::new(),
+        scenario: String::new(),
+    };
+    let r = &mut state.report;
+    let s = &options.selection;
+    if let Err(e) = cargo_scan::validate_selection(root, s) {
+        diagnose(r, e);
+        return state;
+    }
+    let tc = match Toolchain::discover() {
+        Ok(t) => t,
+        Err(e) => {
+            r.coverage.gaps.push(Diagnostic {
+                code: "toolchain_mismatch".into(),
+                detail: e,
+            });
+            return state;
+        }
+    };
+    let target = s.target.as_deref().unwrap_or(&tc.host);
+    state.scenario = format!(
+        "{};target={};features={};all={};no-default={}",
+        s.profile,
+        target,
+        s.features.join(","),
+        s.all_features,
+        s.no_default_features
+    );
+    r.execution.scenario = Some(state.scenario.clone());
+    r.execution.compiler = Some(Compiler {
+        release: tc.release.clone(),
+        commit: tc.commit.clone(),
+        host: tc.host.clone(),
+    });
+    r.execution.configuration = Some(Configuration {
+        profile: s.profile.clone(),
+        target: target.into(),
+        requested_features: s.features.clone(),
+        all_features: s.all_features,
+        no_default_features: s.no_default_features,
+    });
+    let mut raw = Vec::<Finding>::new();
+    if let Some(p) = policy.as_ref() {
+        let observed =
+            policy_checks::inspect(root, s, &tc.host, p.manifest.as_ref(), p.limits.as_ref());
+        raw.extend(observed.findings);
+        r.coverage
+            .gaps
+            .extend(observed.gaps.iter().map(|g| Diagnostic::parse(g)));
+    }
+    let mut inactive = BTreeSet::new();
+    let scan = tc
+        .check_driver()
+        .map_err(|e| cargo_scan::Error::Incomplete(format!("toolchain_mismatch: {e}")))
+        .and_then(|()| cargo_scan::scan(root, s, &tc));
+    match scan {
+        Err(e) => diagnose(r, e),
+        Ok(scan) => {
+            r.coverage
+                .gaps
+                .extend(scan.gaps.iter().map(|g| Diagnostic::parse(g)));
+            r.execution.units = scan.units;
+            if let Some(p) = policy.as_mut() {
+                match tc.target_cfg(target) {
+                    Ok(cfg) => {
+                        let (skipped, exclusions) = p.apply_target(&cfg);
+                        inactive = skipped;
+                        r.coverage.exclusions = exclusions;
+                    }
+                    Err(e) => r.coverage.gaps.push(Diagnostic {
+                        code: "uncovered_cfg".into(),
+                        detail: e,
+                    }),
+                }
+                raw.extend(judge::direct(&p.forbid, &scan.refs));
+                if r.coverage.gaps.is_empty() {
+                    raw.extend(p.health(&scan.refs));
+                }
+            }
+        }
+    }
+    if let Some(p) = policy {
+        if r.coverage.gaps.is_empty() && r.configuration_errors.is_empty() {
+            state.draft = waivers::draft(&raw, &state.scenario);
+        }
+        let w = waivers::apply(
+            &p.waivers,
+            &state.scenario,
+            r.coverage.gaps.is_empty(),
+            options.strict,
+            &inactive,
+            raw,
+        );
+        r.findings = w.findings;
+        r.waiver_counts = w.counts;
+    }
+    state
+}
+
+fn prepare(opts: &Options) -> Result<(PathBuf, Option<Policy>), cargo_scan::Error> {
+    let explicit = opts
         .config
         .as_deref()
         .map(|p| policy::load(p, true))
         .transpose()
-    {
-        Ok(policy) => policy.flatten(),
-        Err(e) => return reject("CONFIG_ERROR", e, 3),
-    };
-    let root = match cargo_scan::workspace_root() {
-        Ok(root) => root,
-        Err(e) => return reject("INCOMPLETE", format!("compile_failed: {e}"), 2),
-    };
-    let rules = if opts.config.is_some() {
+        .map_err(cargo_scan::Error::Config)?
+        .flatten();
+    let root = cargo_scan::workspace_root()
+        .map_err(|e| cargo_scan::Error::Incomplete(format!("compile_failed: {e}")))?;
+    let p = if opts.config.is_some() {
         explicit
     } else {
-        match policy::load(&root.join(Path::new("cratelens.toml")), false) {
-            Ok(policy) => policy,
-            Err(e) => return reject("CONFIG_ERROR", e, 3),
-        }
+        policy::load(&root.join("cratelens.toml"), false).map_err(cargo_scan::Error::Config)?
     };
-    match cargo_scan::validate_selection(&root, &opts.selection) {
-        Ok(()) => {}
-        Err(cargo_scan::Error::Config(e)) => return reject("CONFIG_ERROR", e, 3),
-        Err(cargo_scan::Error::Incomplete(e)) => return reject("INCOMPLETE", e, 2),
-    }
-    let toolchain = match Toolchain::discover().and_then(|toolchain| {
-        toolchain.check_driver()?;
-        Ok(toolchain)
-    }) {
-        Ok(toolchain) => toolchain,
-        Err(e) => return reject("INCOMPLETE", format!("toolchain_mismatch: {e}"), 2),
-    };
-    let scan = match cargo_scan::scan(&root, &opts.selection, &toolchain) {
-        Ok(scan) => scan,
-        Err(cargo_scan::Error::Config(e)) => return reject("CONFIG_ERROR", e, 3),
-        Err(cargo_scan::Error::Incomplete(e)) => return reject("INCOMPLETE", e, 2),
-    };
-    let decision = judge::judge(rules.as_deref(), &scan.refs, !scan.gaps.is_empty());
-    println!("{}", decision.verdict);
-    println!(
-        "configuration profile={} target={} features={} all_features={} no_default_features={}",
-        opts.selection.profile,
-        opts.selection.target.as_ref().unwrap_or(&toolchain.host),
-        opts.selection.features.join(","),
-        opts.selection.all_features,
-        opts.selection.no_default_features
-    );
-    for unit in &scan.units {
-        println!("unit {unit}");
-    }
-    for gap in &scan.gaps {
-        println!("{gap}");
-    }
-    for hit in decision.findings {
-        println!(
-            "{}:{}:{} [{}] {} -> {} ({}) {}",
-            hit.file, hit.line, hit.column, hit.rule, hit.source, hit.target, hit.kind, hit.reason
-        );
-    }
-    ExitCode::from(decision.exit)
+    Ok((root, p))
 }
 
+fn emit(mut r: Report, fmt: Format) -> ExitCode {
+    r.finish();
+    if let Err(e) = r.write(fmt, io::stdout().lock()) {
+        eprintln!("driver_io_error: write report: {e}");
+        return ExitCode::from(2);
+    }
+    ExitCode::from(r.exit_code)
+}
+
+pub(crate) fn run(args: &[OsString]) -> ExitCode {
+    let opts = match options(args) {
+        Ok(v) => v,
+        Err(e) => {
+            let format = args
+                .windows(2)
+                .find(|pair| pair[0] == "--format")
+                .and_then(|p| p[1].to_str())
+                .and_then(Format::parse)
+                .unwrap_or_default();
+            return emit(
+                Report {
+                    configuration_errors: vec![e],
+                    ..Default::default()
+                },
+                format,
+            );
+        }
+    };
+    let report = match prepare(&opts) {
+        Ok((root, mut p)) => analyze(&root, &opts, p.as_mut()).report,
+        Err(e) => {
+            let mut r = Report::default();
+            diagnose(&mut r, e);
+            r
+        }
+    };
+    emit(report, opts.format)
+}
+
+pub(crate) fn init() -> ExitCode {
+    let opts = options(&[]).expect("default options");
+    let (root, mut p) = match prepare(&opts) {
+        Ok(input) => input,
+        Err(e) => {
+            let mut r = Report::default();
+            diagnose(&mut r, e);
+            r.finish();
+            let _ = r.write(Format::Text, io::stderr().lock());
+            return ExitCode::from(r.exit_code);
+        }
+    };
+    let mut analysis = analyze(&root, &opts, p.as_mut());
+    analysis.report.finish();
+    if analysis.report.exit_code > 1 {
+        let _ = analysis.report.write(Format::Text, io::stderr().lock());
+        return ExitCode::from(analysis.report.exit_code);
+    }
+    let host = &analysis
+        .report
+        .execution
+        .compiler
+        .as_ref()
+        .expect("complete analysis has a compiler")
+        .host;
+    match crate::init::draft(
+        &root,
+        &opts.selection,
+        host,
+        p.as_ref().map(|p| p.text.as_str()),
+        &analysis.draft,
+    ) {
+        Ok(text) => {
+            use std::io::Write;
+            match io::stdout().lock().write_all(text.as_bytes()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("driver_io_error: write draft: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("driver_io_error: draft policy: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

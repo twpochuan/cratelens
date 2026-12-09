@@ -1,7 +1,7 @@
-use crate::{cargo_scan::selected_metadata, check::Selection, workspace_paths};
+use crate::{cargo_scan::selected_metadata, check::Selection};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq, Ord, PartialOrd)]
 #[serde(deny_unknown_fields)]
@@ -94,32 +94,7 @@ struct Metadata {
     workspace_members: BTreeSet<String>,
 }
 
-// Cargo emits absolute paths for path dependencies, including sibling packages outside the workspace.
-pub(super) fn relative_path(root: &Path, path: &Path) -> Result<String, String> {
-    if let Some(rel) = workspace_paths::relative(root, path) {
-        return Ok(if rel.is_empty() { ".".into() } else { rel });
-    }
-    let base = root.canonicalize().map_err(|e| e.to_string())?;
-    let path = path.canonicalize().map_err(|e| e.to_string())?;
-    let a: Vec<_> = base.components().collect();
-    let b: Vec<_> = path.components().collect();
-    let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-    if common == 0
-        || a[common..]
-            .iter()
-            .any(|c| !matches!(c, Component::Normal(_)))
-    {
-        return Err("dependency is on a different filesystem root".into());
-    }
-    let mut relative = PathBuf::new();
-    for _ in &a[common..] {
-        relative.push("..");
-    }
-    for c in &b[common..] {
-        relative.push(c.as_os_str());
-    }
-    workspace_paths::portable(&relative).ok_or_else(|| "invalid dependency path encoding".into())
-}
+pub(super) use crate::workspace_paths::relative_to_workspace as relative_path;
 
 pub(crate) fn workspace_inventory(
     root: &Path,

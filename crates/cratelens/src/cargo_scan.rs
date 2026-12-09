@@ -1,4 +1,6 @@
 mod facts;
+mod metadata;
+pub(crate) use metadata::selected_metadata;
 
 use crate::check::Selection;
 use crate::judge::Reference;

@@ -407,6 +407,15 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
     }
 
     fn visit_item(&mut self, item: &'tcx hir::Item<'tcx>) {
+        if let Some(ident) = item.kind.ident() {
+            self.record(
+                item.hir_id(),
+                item.owner_id.to_def_id(),
+                ident.span,
+                "definition",
+                Vec::new(),
+            );
+        }
         if let ItemKind::ExternCrate(_, name) = item.kind
             && let Some(krate) = self.tcx.extern_mod_stmt_cnum(item.owner_id.def_id)
         {

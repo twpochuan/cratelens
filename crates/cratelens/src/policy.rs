@@ -1,4 +1,7 @@
-use crate::judge::Rule;
+use crate::judge::{self, Reference, Rule};
+use crate::policy_checks::{LimitsPolicy, ManifestPolicy};
+use crate::report::{Diagnostic, Finding, Severity};
+use crate::waivers::{self, Waiver};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::fs;
@@ -11,12 +14,15 @@ struct PolicyFile {
     version: u32,
     #[serde(default)]
     rules: Rules,
+    manifest: Option<ManifestPolicy>,
+    limits: Option<LimitsPolicy>,
+    #[serde(default)]
+    waivers: Vec<Waiver>,
 }
 
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 struct Rules {
-    #[serde(default)]
     forbid: Vec<Forbid>,
 }
 
@@ -30,6 +36,15 @@ struct Forbid {
     reason: String,
 }
 
+pub(crate) struct Policy {
+    pub ids: BTreeSet<String>,
+    pub forbid: Vec<Rule>,
+    pub manifest: Option<ManifestPolicy>,
+    pub limits: Option<LimitsPolicy>,
+    pub waivers: Vec<Waiver>,
+    pub text: String,
+}
+
 fn valid_pattern(pattern: &str) -> bool {
     let prefix = pattern.strip_suffix("::**").unwrap_or(pattern);
     pattern == "**"
@@ -38,40 +53,136 @@ fn valid_pattern(pattern: &str) -> bool {
         })
 }
 
-pub(crate) fn load(path: &Path, required: bool) -> Result<Option<Vec<Rule>>, String> {
+pub(crate) fn load(path: &Path, required: bool) -> Result<Option<Policy>, String> {
     let text = match fs::read_to_string(path) {
         Err(e) if e.kind() == ErrorKind::NotFound && !required => return Ok(None),
         other => other.map_err(|e| format!("read policy {}: {e}", path.display()))?,
     };
-    let policy: PolicyFile =
+    let file: PolicyFile =
         toml::from_str(&text).map_err(|e| format!("policy {}: {e}", path.display()))?;
-    if policy.version != 1 {
-        return Err(format!("unsupported policy version {}", policy.version));
+    if file.version != 1 {
+        return Err(format!("unsupported policy version {}", file.version));
     }
+    if let Some(m) = &file.manifest {
+        m.validate()?;
+    }
+    if let Some(l) = &file.limits {
+        l.validate()?;
+    }
+    waivers::validate(&file.waivers)?;
     let mut ids = BTreeSet::new();
-    let mut rules = Vec::new();
-    for forbid in policy.rules.forbid {
-        if forbid.to.is_empty()
-            || !valid_pattern(&forbid.from)
-            || !forbid.to.iter().all(|p| valid_pattern(p))
+    let mut forbid = Vec::new();
+    for rule in file.rules.forbid {
+        if rule.to.is_empty()
+            || !valid_pattern(&rule.from)
+            || !rule.to.iter().all(|p| valid_pattern(p))
         {
             return Err("forbid requires a source and at least one destination; use Rust paths, **, or a trailing ::**".into());
         }
-        let mut targets = forbid.to;
+        let mut targets = rule.to;
         targets.sort();
         targets.dedup();
-        let id = forbid
+        let id = rule
             .id
-            .unwrap_or_else(|| format!("forbid({} -> {})", forbid.from, targets.join(",")));
+            .unwrap_or_else(|| format!("forbid({} -> {})", rule.from, targets.join(",")));
         if id.trim().is_empty() || !ids.insert(id.clone()) {
             return Err(format!("empty or duplicate rule id: {id:?}"));
         }
-        rules.push(Rule {
+        forbid.push(Rule {
             id,
-            from: forbid.from,
+            from: rule.from,
             to: targets,
-            reason: forbid.reason,
+            reason: rule.reason,
         });
     }
-    Ok(Some(rules))
+    Ok(Some(Policy {
+        ids,
+        forbid,
+        manifest: file.manifest,
+        limits: file.limits,
+        waivers: file.waivers,
+        text,
+    }))
+}
+
+impl Policy {
+    pub fn apply_target(&mut self, cfg: &BTreeSet<String>) -> (BTreeSet<String>, Vec<Diagnostic>) {
+        // An explicit std OS namespace has a known target-family restriction.
+        let excluded = |p: &str| {
+            let parts: Vec<_> = p.split("::").take(3).collect();
+            match parts.as_slice() {
+                ["std", "os", "windows"] => !cfg.contains("windows"),
+                ["std", "os", "unix"] => !cfg.contains("unix"),
+                _ => false,
+            }
+        };
+        let mut ids = BTreeSet::new();
+        let mut exclusions = Vec::new();
+        let mut keep = |id: &str, patterns: &mut Vec<String>| {
+            patterns.retain(|p| {
+                if excluded(p) {
+                    exclusions.push(Diagnostic {
+                        code: "not-applicable-on-host".into(),
+                        detail: format!("{id}: {p} is outside the selected target family"),
+                    });
+                    false
+                } else {
+                    true
+                }
+            });
+            if patterns.is_empty() {
+                ids.insert(id.to_owned());
+                false
+            } else {
+                true
+            }
+        };
+        self.forbid.retain_mut(|r| keep(&r.id, &mut r.to));
+        (ids, exclusions)
+    }
+
+    pub fn health(&self, refs: &[Reference]) -> Vec<Finding> {
+        let names: BTreeSet<_> = refs
+            .iter()
+            .filter(|r| matches!(r.kind.as_str(), "definition" | "module"))
+            .map(|r| r.target.as_str())
+            .collect();
+        let crates: BTreeSet<_> = names
+            .iter()
+            .filter_map(|name| name.split("::").next())
+            .collect();
+        let mut out = Vec::new();
+        let mut check = |id: &str, targets: &[String], universal: bool| {
+            if universal {
+                out.push(Finding {
+                    rule: id.into(),
+                    kind: "vacuous_rule".into(),
+                    origin: "policy".into(),
+                    reason: "The policy permits every source.".into(),
+                    severity: Severity::Warning,
+                    ..Default::default()
+                });
+            }
+            for p in targets {
+                if crates.contains(p.split("::").next().unwrap_or(""))
+                    && !names.iter().any(|n| judge::matches(p, n))
+                {
+                    out.push(Finding {
+                        rule: id.into(),
+                        target: p.clone(),
+                        kind: "rule_target_absent".into(),
+                        origin: "policy".into(),
+                        reason: "No matching definition in the selected workspace configuration."
+                            .into(),
+                        severity: Severity::Warning,
+                        ..Default::default()
+                    });
+                }
+            }
+        };
+        for r in &self.forbid {
+            check(&r.id, &r.to, false);
+        }
+        out
+    }
 }

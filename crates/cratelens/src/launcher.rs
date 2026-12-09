@@ -62,6 +62,18 @@ impl Toolchain {
         })
     }
 
+    pub(crate) fn target_cfg(
+        &self,
+        target: &str,
+    ) -> Result<std::collections::BTreeSet<String>, String> {
+        let output = output_text(
+            Command::new(native_compiler(&self.sysroot))
+                .args(["--print", "cfg", "--target", target]),
+            "read selected target configuration",
+        )?;
+        Ok(output.lines().map(str::to_owned).collect())
+    }
+
     pub(crate) fn driver(&self) -> Result<Command, String> {
         driver_command(&self.sysroot)
     }
