@@ -111,6 +111,22 @@ def structural_draft(top):
     assert "unowned_module" in incomplete and "internal_tools::left::added" in incomplete
     assert (ws / "cratelens.toml").read_text() == draft
 
+def local_module_draft(top):
+    ws = top / "local-module"
+    package(ws, "local-module")
+    source = ("pub fn local() { let _ = || { mod letters { pub fn f() {} } letters::f() }; }\n"
+              "pub mod a\u0332 { pub fn run() {} }\n")
+    write(ws, "src/lib.rs", source)
+    draft = run([CLI, "init"], ws)
+    owners = tomllib.loads(draft)["modules"]["local_module"]["owners"][""]
+    assert any("{closure#" in name and name.endswith("::letters") for name in owners)
+    assert "a\u0332" in owners and all("*" not in p for p in owners)
+    write(ws, "cratelens.toml", draft)
+    check(ws, 0)
+    write(ws, "src/lib.rs", source.replace("mod letters {", "mod letters { pub mod extra {}"))
+    assert "unowned_module" in check(ws, 2)
+
+
 def resolved_and_patched(top):
     ws = top / "source"
     package(ws, "consumer", '[dependencies]\nsource-fixture="0.1"\n')
@@ -218,7 +234,7 @@ def main():
     if "RUSTUP_TOOLCHAIN" not in os.environ:
         os.environ["RUSTUP_TOOLCHAIN"] = run(["rustup", "show", "active-toolchain"], ROOT).split()[0]
     with tempfile.TemporaryDirectory(prefix="cratelens policy ") as tmp:
-        for suite in (init_inventory, structural_draft, resolved_and_patched, file_limits, waiver_counts):
+        for suite in (init_inventory, structural_draft, local_module_draft, resolved_and_patched, file_limits, waiver_counts):
             suite(Path(tmp))
     print("Verified manifest inventory, selected sources, measured file limits, waiver counts and clean init stdout.")
 

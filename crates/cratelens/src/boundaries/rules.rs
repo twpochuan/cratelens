@@ -99,13 +99,24 @@ fn explicit_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Err
 }
 
 fn identifier(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || unicode_ident::is_xid_continue(c))
 }
 fn named_path(s: &str) -> bool {
     s.split("::").all(identifier)
 }
 fn valid_pattern(s: &str) -> bool {
     s == "**" || named_path(s.strip_suffix("::**").unwrap_or(s))
+}
+// A local module's exact rustc path can include synthetic segments such as
+// {closure#0}. Exact selectors are opaque; wildcards retain the usual Rust path grammar.
+fn owner_selector(s: &str) -> bool {
+    s.is_empty()
+        || valid_pattern(s)
+        || (!s.contains('*')
+            && s.split("::")
+                .all(|part| !part.is_empty() && !part.chars().any(char::is_control)))
 }
 fn sorted(values: &mut Vec<String>, check: fn(&str) -> bool) -> Result<(), String> {
     if let Some(value) = values.iter().find(|v| !check(v)) {
@@ -183,7 +194,7 @@ impl BoundaryPolicy {
                         "unknown owner or empty owner patterns for {krate}::{owner}"
                     ));
                 }
-                sorted(patterns, |s| s.is_empty() || valid_pattern(s))?;
+                sorted(patterns, owner_selector)?;
             }
             let mut scopes = Vec::<(&str, &str)>::new();
             for owner in policy.allow_internal.keys() {
