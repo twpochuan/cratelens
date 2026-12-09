@@ -111,6 +111,14 @@ def main():
         head.write_text(run(w, "check", "--format", "json", status=0))
         context = json.loads(run(offline, "diff", base, head, "--format", "json", status=0))
         assert {c["change"] for c in context["counts"]} == {"coverage_changed"}, context
+        correct = json.loads(head.read_bytes())
+        incomplete = json.loads(head.read_bytes())
+        del incomplete["execution"]["unit_cfg"][next(iter(incomplete["execution"]["unit_cfg"]))]
+        head.write_text(json.dumps(incomplete))
+        run(offline, "diff", base, head, status=3)
+        correct["coverage"]["gaps"].append({"code":"uncovered_cfg", "detail":"omitted required unit"})
+        head.write_text(json.dumps(correct))
+        run(offline, "diff", base, head, status=3)
     print("Native check and disconnected diff agreed on policy, debt, coverage and recorded code changes.")
 
 

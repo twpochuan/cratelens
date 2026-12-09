@@ -45,6 +45,7 @@ struct Coverage {
 struct Run {
     execution: Execution,
     coverage: Coverage,
+    configuration_errors: Vec<String>,
     verdict: String,
     exit_code: u8,
 }
@@ -73,7 +74,7 @@ pub(super) struct Input {
     pub gating: bool,
     pub declared_waivers: BTreeMap<String, Value>,
 }
-fn check_run(r: &Run) -> Result<(), String> {
+fn check_run(r: &Run, schema: u32, aggregate: bool) -> Result<(), String> {
     let expected = match r.verdict.as_str() {
         "PASS" | "OBSERVED" => 0,
         "VIOLATION" => 1,
@@ -83,6 +84,28 @@ fn check_run(r: &Run) -> Result<(), String> {
     };
     if r.exit_code != expected {
         return Err("report verdict and exit code disagree".into());
+    }
+    let valid = if !r.configuration_errors.is_empty() {
+        r.exit_code == 3
+    } else if !r.coverage.gaps.is_empty() {
+        r.exit_code == 2
+    } else {
+        r.exit_code <= 1
+    };
+    if !valid {
+        return Err("report diagnostics contradict its verdict".into());
+    }
+    if schema == 2 && !aggregate && r.exit_code < 2 {
+        let cfg = &r.execution.unit_cfg;
+        if cfg.keys().ne(r.execution.units.iter())
+            || cfg
+                .values()
+                .any(|v| v.len() != 64 || !v.bytes().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Err(
+                "complete report lacks a valid cfg signature for each selected unit".into(),
+            );
+        }
     }
     Ok(())
 }
@@ -102,7 +125,25 @@ pub(super) fn parse(value: &Value) -> Result<Input, String> {
     if !matches!(d.schema_version, 1 | 2) {
         return Err(format!("unsupported report schema {}", d.schema_version));
     }
-    check_run(&d.overall)?;
+    check_run(&d.overall, d.schema_version, !d.scenarios.is_empty())?;
+    if d.overall.exit_code < 2 {
+        let expected = if d.findings.iter().any(|f| f["severity"] == "error") {
+            "VIOLATION"
+        } else if d.gating {
+            "PASS"
+        } else {
+            "OBSERVED"
+        };
+        if d.overall.verdict != expected {
+            return Err("report findings or policy mode contradict its verdict".into());
+        }
+    }
+    if d.scenarios
+        .values()
+        .any(|r| r.exit_code > d.overall.exit_code)
+    {
+        return Err("report omits a more severe scenario verdict".into());
+    }
     if d.schema_version == 2
         && (!value["scenarios"].is_object()
             || d.gating && d.overall.exit_code < 2 && d.policy_snapshot.is_none())
@@ -142,7 +183,7 @@ pub(super) fn parse(value: &Value) -> Result<Input, String> {
         );
     } else {
         for (name, run) in &d.scenarios {
-            check_run(run)?;
+            check_run(run, d.schema_version, false)?;
             evidence.insert(name.clone(), scope(run));
         }
     }

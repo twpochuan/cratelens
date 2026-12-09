@@ -94,6 +94,14 @@ def main():
         (ws / "cratelens.toml").write_text('version=1\n[[rules.unreferenced]]\nid="usage"\n')
         result = check(ws, 0)
         assert not usage_findings(result), result["findings"]
+        policy = ws / "cratelens.toml"
+        policy.write_text(policy.read_text(encoding="utf-8") + 'from="array_user::typo"\n')
+        result = check(ws, 0)
+        assert any(f["kind"] == "rule_target_absent" and f["target"] == "array_user::typo"
+                   for f in result["findings"])
+        with policy.open("a") as f:
+            f.write('[coverage]\nrequired_files=["src/missing.rs"]\n')
+        assert not any(f["kind"] == "rule_target_absent" for f in check(ws, 2)["findings"])
     print("Stage 2 root and reachability checks passed.")
 
 

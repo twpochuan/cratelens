@@ -111,6 +111,9 @@ impl Policy {
         {
             health.vacuous("limits.file_lines");
         }
+        for r in &self.unreferenced {
+            symbol(&mut health, &r.id, &r.from, true);
+        }
         for r in &self.forbid {
             symbol(&mut health, &r.id, &r.from, true);
             for p in &r.to {
