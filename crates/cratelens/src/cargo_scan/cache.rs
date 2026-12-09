@@ -40,7 +40,7 @@ fn cache_base() -> Option<PathBuf> {
 fn owned_directory(base: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(base)?;
     let dir = base.join("cratelens-cargo-v1");
-    let mut builder = fs::DirBuilder::new();
+    let builder = &mut fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
