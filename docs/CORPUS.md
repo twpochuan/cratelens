@@ -1,0 +1,38 @@
+# Qualified Rust corpus
+
+The following cases specify the evidence required from the planned checker. Each pair uses a small, self-contained Cargo workspace. Change one condition between its passing and failing variants. Record the rule, package, build configuration, source location, resolved target, severity, and expected exit code before running either variant. [Product requirements](REQUIREMENTS.md)
+
+## Private implementation and public exposure
+
+Create a `backend` crate defining `Connection` and an `adapter` crate that uses it. Forbid `backend::Connection` in the public API of `adapter`. A private `Connection` field in a public struct must pass. In each of the following variants, the crate still compiles, and the gate must report the indicated public site and the resolved type `backend::Connection`.
+
+| Variant | Public site to report |
+|---|---|
+| A public alias names a private alias of `Connection` | The public alias |
+| `pub use backend::Connection as Handle` | The re-export |
+| A public struct exposes `Connection` in a public field | The field |
+| A public enum carries `Connection` in a tuple variant | The variant field |
+| A public function returns `Option<Connection>` | The function signature |
+| An impl of a public trait on a public type sets its associated `Output` to `Connection` | The associated type definition |
+
+Repeat the alias case with `#[doc(hidden)]`. The result follows the configured `include_doc_hidden` policy. Keep the underlying definition and the externally visible declaration as separate fields so a reviewer can locate the leak through either name.
+
+## Module access and cycles
+
+In a pair of crates, allow `app::client` to use `store::open` and forbid `app::input` from using it. A facade re-exports `open`. A call through the facade from `client` passes. Adding the same call to `input` must identify the forbidden source and the definition in `store`. Both variants should compile. A bad import that merely breaks the build exercises `compile_failed` instead.
+
+Within one compilation unit, let `writer` import `reader`. Adding a reverse reference must produce a two-hop cycle with a source location for each hop. Now place the two directions under mutually exclusive `cfg(unix)` and `cfg(windows)` conditions. Neither host may report a cycle from the union of those facts. A missing required host report still makes aggregate coverage incomplete.
+
+## Cargo declarations, waiver counts, and source files
+
+| Starting condition | Change and expected result |
+|---|---|
+| Direct dependencies match the configured inventory | Add an optional renamed build dependency under an inactive target. The manifest finding identifies the canonical package, alias, kind, and target even on a host where it never compiles. |
+| A registry dependency resolves to the expected package | Patch it to a local package of the same name and version. Check the declaration against the patch policy and the resolved package against the source policy separately. |
+| A package has a normal library target and forbids build scripts | Add an implicit `build.rs`. The finding names its `custom-build` target. |
+| A waiver permits a single use of a specified definition in one module | Moving the use a few lines preserves its allowance. Adding a second identical use must identify the additional occurrence. Replacing it with a different target cannot consume the original allowance. |
+| A tracked production file has a warning at more than 450 physical lines | Compare 450 and 451 lines. At 451 the report gains a warning and the gate stays green. Repeat a file-specific error threshold at 200 and 201 lines. Repeat with LF, CRLF, and an unterminated last line. |
+
+## Release evidence
+
+Use equivalent, host-independent fixtures for byte comparisons across operating systems and checkout paths. Preserve differences caused by genuinely different build configurations. Validate SARIF locations against the relative paths used in each fixture. Record installation and runtime behavior separately on clean machines using the packaged tools. These cases describe planned checks. Product measurements belong in the release evidence. [Cost and adoption measures](ASSESSMENT.md)

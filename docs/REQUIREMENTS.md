@@ -1,0 +1,299 @@
+# CrateLens v2.0 requirements
+
+CrateLens is a standalone Rust architecture checker for pull requests. It tells a reviewer which definition a module actually used, where the reference occurred, which rule applies, and how much of the requested build it examined. The same check applies to every contributor.
+
+This document specifies the product. Commands, release artifacts, workflows and acceptance criteria describe planned capabilities. Qualification results and timings require measurements from an implementation. The v2.0 specification targets a v1.0 public release.
+
+## 1. Product boundary
+
+A maintainer commits a declarative `cratelens.toml`. CI analyzes a fixed candidate using the requested Rust toolchain, host, target and features. A required check gates the candidate on the result. Reviewers see policy changes, findings and coverage directly in the pull request.
+
+| Question | Evidence |
+|---|---|
+| Did a manifest declare a forbidden build dependency, even behind a target condition? | Cargo declarations, including kind, target, rename and optional flags. |
+| Did a registry dependency resolve to a local replacement? | Resolved package identities and sources, plus the effective patch declarations when requested. |
+| Did a domain module use a storage type through a facade? | The compiler-resolved reference and its original definition. |
+| Does a public signature expose a database implementation type? | Effective visibility and the resolved type graph of the public item. |
+| Do two modules depend on each other in the same build? | A cycle with a source location for each edge in a compatible set of compilation units. |
+
+The project owns its requirements, exceptions and review permissions. CrateLens reads policy, gathers facts and produces a verdict. The hosting platform identifies the merge candidate, protects the policy file and decides whether users can merge.
+
+The source checkout, public build dependencies and documented toolchain suffice to build, test, package and use the product. Private project management is separate. Governance documents, credentials, approvals and receipts stay out of product commits, CI requirements and release archives. [Repository conventions](../AGENTS.md).
+
+All project documentation, source identifiers, comments, examples, fixtures, diagnostics and commit messages use English. Public files use repository-relative paths and portable, generic examples.
+
+Application tests, Clippy, mutation testing, duplicate detection and runtime counters retain their own CI jobs. The architecture gate consumes static structure. It needs no editor hooks, task history, handoff protocol, independent report verifier or checkout of another product. [Interpretation of evidence](THEORY.md) and [cost assessment](ASSESSMENT.md).
+
+## 2. Commands and results
+
+```text
+cratelens check [--config cratelens.toml] [--base <base.json>] [--format text|json|markdown|sarif] [--strict-waivers]
+cratelens diff <base.json> <head.json> [--format markdown|json]
+cratelens init
+cratelens doctor
+```
+
+| Command | Contract |
+|---|---|
+| `check` | Analyze the current checkout. Discover its policy by default. An explicit `--config` makes that file mandatory. Include a PR comparison when given a base report. Text is the default format. |
+| `diff` | Compare two stored JSON reports without a checkout, compiler or cache. Use the same change classification as `check --base`. |
+| `init` | Observe the workspace and print draft TOML on stdout. Send diagnostics to stderr. The maintainer chooses what to save. Existing files remain under their control. |
+| `doctor` | Report the selected rustc release and commit, host, target, sysroot, `rustc-dev`, driver compatibility and any missing prerequisite. |
+
+`check` can be useful before adoption. With complete evidence and no discovered policy, it reports observations. A required merge check explicitly names the policy and requires `gating: true`. Deleting the policy in a pull request must fail that check.
+
+| Verdict | Exit | Meaning |
+|---|---:|---|
+| `PASS` | 0 | All required coverage is complete and the policy has no open blocking findings. Warnings may remain. |
+| `OBSERVED` | 0 | The unconfigured observation completed for its stated scope. The report carries `gating: false`. |
+| `VIOLATION` | 1 | Coverage is complete and one or more findings violate a blocking rule beyond its waiver allowance. |
+| `INCOMPLETE` | 2 | A valid request could not obtain the required build or analysis evidence. The report retains confirmed findings from trustworthy units. |
+| `CONFIG_ERROR` | 3 | A required configuration file is missing, an input has the wrong syntax or schema, an argument is invalid, or the policy imposes contradictory constraints. Reject unknown fields. |
+
+Evaluate the overall verdict in this order: `CONFIG_ERROR` (3), `INCOMPLETE` (2), `VIOLATION` (1), then `PASS` or `OBSERVED` (0). Validate the request and policy first. A syntactically valid but impossible selection is a configuration error, even on a machine with a missing driver. For a valid policy, a missing required unit takes precedence over a confirmed violation in another unit. Keep that finding in the report.
+
+`diff` returns zero when the comparison completes, independent of the two recorded verdicts. Invalid inputs return a nonzero status. `init` and `doctor` also return nonzero when their requested operation fails.
+
+### Coverage diagnostics
+
+| `INCOMPLETE` reason | What the report identifies |
+|---|---|
+| `compile_failed` | The build unit that failed, its configuration and the Cargo or rustc diagnostic. |
+| `toolchain_mismatch` | The required and observed compiler, driver, target or missing sysroot component. |
+| `unowned_module` | A required module with no owner under a policy that requires explicit ownership. |
+| `uncovered_cfg` | A required file, target, feature or conditional region the run did not observe, with the attempted configurations. |
+| `driver_io_error` | Missing, truncated, unreadable or mismatched facts, or failed report I/O. Identify the affected unit or file. |
+
+A positively identified platform restriction produces the informational disposition `not-applicable-on-host` on the other host. For example, a Windows-only rule target need not exist in a Linux compilation. An unknown cfg, unavailable required target or missing unit still makes the relevant check incomplete. A declared multi-host matrix reports a missing required host separately.
+
+## 3. Inputs and compiler facts
+
+CI checks out the candidate commit in a source tree that stays fixed for the run. Build output goes to a separate writable location. The report identifies the checked SHA and the actual compiler inputs. Generated files and build-script outputs need their own read evidence.
+
+1. Expand the requested packages, targets, build profiles, roles and features into the expected workspace units. Stage 1 analyzes one selected configuration per invocation. Stage 2 adds multiple named scenarios.
+2. Wrap only workspace compilations with `cratelens-driver`. Read expanded HIR, name and method resolution, type-checking results and effective visibility from the matching rustc.
+3. For each unit, record package and crate identities, target and role, compiler identity, configuration, content hashes of files read and a completion marker.
+4. Match completed facts to the expected units and source hashes before judging the candidate. Keep the evidence for any confirmed violation in otherwise partial reports.
+5. Apply the policy to the validated facts and render each format from the same verdict.
+
+A reference identifies its source definition, destination definition, kind, owning module, build unit and original location. Macro and derive expansions retain an attributable call site. A re-export can cross crate boundaries. Keep the original definition as well as relevant binding information for rules about imports.
+
+Capture qualified paths inside bodies, inferred methods, function items used as values, glob imports, trait declarations and implementations. Dynamic dispatch contributes the declaration the compiler can identify. The initial product has no whole-program runtime call-graph claim.
+
+Check policies against their declared scopes. An observation without a configured scope defaults to the host, workspace library, binary and test targets, and Cargo's default features. Show inactive regions. A confirmed exclusion carries its predicate and reason. A missing expected unit cannot become an automatic exclusion or waiver.
+
+Use Cargo's ordinary cache for reusable builds. A Cargo freshness hit may skip the driver, so the checker must also possess matching complete facts. Recompile if those facts are absent or stale. Return an incomplete verdict if fresh facts cannot be obtained. Never credit an earlier candidate's findings as evidence for a failed build.
+
+The analysis child uses an isolated `CARGO_TARGET_DIR` such as `target/cratelens`. Resolve or clear inherited `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` settings in that child before installing the workspace wrapper. Preserve the caller's environment and keep third-party dependency builds outside the driver.
+
+## 4. Policy semantics
+
+| Rule | Meaning |
+|---|---|
+| `layers` | Check the declared dependency direction across crate, owner or module layers. |
+| `[modules.<crate>]` | Apply internal and external allowlists to compiler-resolved module references. |
+| `acyclic` | Detect strongly connected components in the module or owner graph and report one shortest cycle per cyclic component. |
+| `gateway` | Only the listed source modules may reference the target directly, including sensitive external APIs, unsafe constructs or FFI. |
+| `forbid` | Block direct use of named symbols, modules or crates from the selected sources. |
+| `construct` | Restrict construction of a named type to declared producer modules. |
+| `public_api_forbid` | Block selected types from escaping through externally visible items while permitting internal implementation use. |
+| `[manifest]` | Optionally enforce direct declarations, resolved package sources, patch policy and build-script boundaries. |
+| `[limits]` | Optionally warn or fail when selected tracked source files exceed a physical line limit. |
+| `unreferenced` | From Stage 2, report workspace items unreachable from declared roots. Default to a PR warning and allow opt-in gating. |
+
+A stable rule `id` identifies the rule across edits. Without an explicit ID, use the rule kind and normalized content. Print the author's `reason` with the finding. The text explains the policy and has no effect on its verdict.
+
+### Layers, modules and cycles
+
+List layers from low to high. Higher layers may reference lower layers. References inside a layer are allowed by default. A module must have exactly one owner wherever a rule requires ownership.
+
+In a module allowlist, the empty string denotes the crate root. The internal list declares permitted directions. An owner may reference itself and owners reachable down the declared hierarchy. Reject inconsistent or cyclic hierarchy declarations.
+
+For external workspace references, first apply the package boundary, then the source owner's list of exact destination owners. An omitted external list inherits the package policy. An explicit empty list forbids all external workspace owners for that source. Permission to use a crate-root owner does not grant every private submodule.
+
+Compute module cycles within an actual compilation unit. Owner cycles may combine compatible, linked units under the same scenario. Exclude same-owner edges when evaluating owner cycles and retain module-level evidence separately. Edges from mutually exclusive configurations cannot form one executable cycle.
+
+For each reported cycle, include ordered module or owner names, a location and reference count for every hop. Break shortest-path ties using stable names and locations. Other cycles may survive fixing the reported one.
+
+### Direct references and construction
+
+`gateway` covers direct calls, type uses and taking a function item as a value. An empty `only_from` forbids every source in scope. `@unsafe` identifies unsafe declarations and blocks. `@ffi` identifies foreign blocks and calls to foreign items.
+
+A domain rule may forbid `std::**`. Include root and nested modules, aliases, explicit imports and implicit bindings where applicable. A name reached through `std` may resolve to an item defined in `core`, so retain enough provenance to evaluate the policy. Claims about the entire dependency tree on a freestanding target require an actual build for that target.
+
+`construct` covers struct literals including update syntax, enum variant construction, and construction generated by macros or derives. An exposed trait implementation that constructs the protected type is checked against any permitted traits. A consumer may receive the value from an authorized producer. Raw memory operations lie outside the syntactic construction rule.
+
+### Public API and usage
+
+`public_api_forbid` traverses the effectively public API from the crate root. Use HIR, resolved signatures and rustc type queries such as `tcx.type_of` where appropriate. Follow renamed and privately aliased types to their original definitions.
+
+Cover public function and method inputs and results, nested type arguments, public fields, enum variants, public type aliases, public re-exports, public trait associated types and corresponding impl assignments. Private storage fields can use a forbidden public type internally. The policy explicitly selects whether to include `#[doc(hidden)]` public items.
+
+For each leak, print the public item and exposure site, forbidden type and original definition. A compilation error cannot count as proof that the expected leak was detected.
+
+`unreferenced` starts from entry points, tests, exported symbols, publicly reachable APIs of publishable crates and explicit project roots. An internal crate marked `publish = false` can expose unused workspace-only `pub` items. Print the root and scenario assumptions. A possible missing user or uncovered required unit prevents a definitive absence finding.
+
+### Manifest and physical lines
+
+The manifest policy accepts the following settings.
+
+- `forbid_patches` examines effective patch declarations. Source checks separately compare identities in the resolved graph so a local replacement cannot pass as the expected registry source.
+- `forbid_build_scripts` selects packages restricted from having custom-build targets, including an implicitly discovered `build.rs`.
+- `strict_direct_deps` compares workspace members, package and target identities, entry points, required features, and the complete declared dependency records. Records distinguish package name, rename, normal/build/dev kind, target predicate, optional status, requested features, default features, registry and expected path.
+- Inactive platform and optional declarations still enter the declaration inventory. Claims about actual resolution identify the selected target and features.
+
+`[limits]` is disabled by default. Select tracked files by repository-relative patterns. `warn_file_lines` gives a general warning threshold. A matching `[[limits.files]]` supplies `path`, `max_lines` and `severity = "warn" | "error"` in place of that threshold.
+
+Count physical lines, including blank lines. LF and CRLF each terminate one line. Count a nonempty final unterminated line. A file exactly at the threshold passes. Identify a missing or unreadable explicitly required file.
+
+### Example policy
+
+```toml
+version = 1
+
+[manifest]
+forbid_patches = true
+forbid_build_scripts = ["my-domain", "my-store"]
+
+[limits]
+warn_file_lines = 450
+
+[[limits.files]]
+path = "src/main.rs"
+max_lines = 200
+severity = "error"
+
+[[rules.acyclic]]
+id = "module-cycles"
+scope = "module"
+reason = "Keep modules independently reusable."
+
+[[rules.gateway]]
+id = "system-interface"
+targets = ["@unsafe", "@ffi"]
+only_from = ["my_sys::**"]
+reason = "Keep system interfaces in the platform adapter."
+
+[[rules.forbid]]
+from = "my_domain::**"
+to = ["std::**", "my_store::**"]
+reason = "The domain crate must build without the standard library or storage layer."
+
+[[rules.construct]]
+type = "my_domain::VerifiedReceipt"
+only_from = ["my_domain::verify"]
+reason = "Validate the input before constructing a receipt."
+
+[[rules.public_api_forbid]]
+crate = "my_store"
+forbid_types = ["rusqlite::**", "libsqlite3_sys::**"]
+include_doc_hidden = true
+reason = "Keep SQLite types inside the storage implementation."
+
+[modules.my_app]
+allow_internal = { "" = ["input", "client"], input = [], client = ["input"] }
+allow_external = { input = [], client = ["my_store", "my_store::error"] }
+```
+
+### Waivers and rule health
+
+`[[waivers]]` limit a finding under a named rule and scenario to evidence keys and their accepted counts. For reference rules the key includes source definition, destination definition, kind and origin. Source line and machine-specific paths are display fields. A new occurrence above the allowance or a different key stays open. Cycle waivers cover the underlying violating edges even if a different shortest cycle is displayed.
+
+`init` can draft waivers for observed debt. A partial analysis cannot silently exempt missing evidence. In a complete evaluation, report missing rule targets as `rule_target_absent` and ineffective, universally permissive rules as `vacuous_rule`. A waiver whose allowance can be removed or reduced produces `unused_allow`, a warning unless `--strict-waivers` is selected. Platform-inapplicable waivers retain their applicability status.
+
+## 5. Reports and pull requests
+
+Text, versioned JSON, Markdown and SARIF 2.1.0 render the same decision. JSON carries a stable `schema_version`, checked SHA, compiler identity, policy and waiver identifiers, selected units, coverage, locations, evidence keys, counts and disposition. Return complete machine-readable diagnostics even when analysis is incomplete.
+
+The first section of a PR summary lists changed rules, waivers, allowances, scenarios and exclusions. Subsequent sections list new or increased violations, resolved findings or waivers to clean up, and coverage with the overall verdict. Include the reason and position or shortest path needed to act.
+
+CI identifies the base report from the actual base commit and analyzes the head or merge candidate under its own policy. Mark initial adoption explicitly. When a comparison is required, a missing base, mismatched SHA or unreadable schema fails the comparison. A finding that vanishes after removing a rule or shrinking coverage cannot be described as a code fix.
+
+Use repository-relative URIs and annotated locations for SARIF. Represent cycle hops as related locations or a code flow. Some diagnostics have no source location and belong in the run summary. Link findings outside the changed lines to the complete report.
+
+A read-only fork PR must retain its verdict. If comment or code-scanning permissions are unavailable, write Markdown to `GITHUB_STEP_SUMMARY` and retain downloadable reports. Posting and uploading are independent of the check's exit code. Run candidate code with the normal unprivileged PR workflow.
+
+Projects may protect their policy through `CODEOWNERS` and a branch rule requiring code-owner review and the architecture check. The policy diff shows changes to reviewers. Approval and merge decisions remain with the host.
+
+## 6. Native platforms and releases
+
+The release matrix contains four native targets across three operating systems. Apple Silicon is the only supported macOS architecture. Native Windows support starts with the Stage 1 compiler implementation.
+
+| Target | Planned build runner | Archive | Driver library search path for the child process |
+|---|---|---|---|
+| `aarch64-apple-darwin` | `macos-14` on Apple Silicon | `.tar.gz` | Prepend the selected sysroot's `lib` directory to `DYLD_LIBRARY_PATH`. |
+| `x86_64-unknown-linux-gnu` | `ubuntu-22.04` | `.tar.gz` | Prepend the sysroot's `lib` directory to `LD_LIBRARY_PATH`. |
+| `aarch64-unknown-linux-gnu` | `ubuntu-22.04-arm` | `.tar.gz` | Use the same Linux layout and LTS glibc build baseline. |
+| `x86_64-pc-windows-msvc` | `windows-2022` | `.zip` | Prepend the sysroot's `bin` directory containing the driver DLL to `PATH`. |
+
+Select a runner with the listed native architecture and qualify the actual runner image at release time. Using the older Linux LTS build baseline reduces the minimum glibc requirement. Publish the tested runtime baseline with each artifact. The Linux container image supports `linux/amd64` and `linux/arm64`.
+
+The stable `cratelens` executable launches the separately built `cratelens-driver`. It discovers the installed toolchain via `rustc +<version> --print sysroot` and verifies its host and exact rustc commit against the driver manifest. `doctor` should work even when the driver runtime is missing. The Action provisions or locates matching rustc and `rustc-dev` before analysis.
+
+Resolve shared libraries relative to the selected sysroot at runtime. Distribute the Windows executables with their `.exe` suffix. Use Rust's `Command` API with argument vectors for Cargo, rustc and driver invocations. Set environment variables in the relevant child process. The main binary and consumer code compile on stable without `RUSTC_BOOTSTRAP`. Only the driver build uses it.
+
+Centralize path handling. Render stable workspace-relative paths with POSIX separators, handle Windows verbatim path prefixes and spaces, and normalize newlines for line counts and logical fingerprints. Content hashes used for read verification still identify the bytes the compiler actually read.
+
+### Planned GitHub workflows
+
+| Workflow | Trigger | Required work |
+|---|---|---|
+| `ci.yml` | Every push and PR | Native Linux, Apple Silicon macOS and Windows. Separate stable CLI and driver builds, formatting, Clippy, unit tests, positive and negative compiler corpus, deterministic reports, SARIF validation and self-checks. |
+| `release.yml` | A `v*` tag | Build each supported tuple, assemble downloads, publish checksums and attestations, run clean-room tests, and use the qualified versions for GitHub Releases, the Action and containers. |
+| `nightly-and-canary.yml` | Weekly | Build the driver against Rust beta, run the corpus, and repeat measurements on three open-source workspaces at fixed commits. Repeat the public-workspace suite before release. |
+
+For the dual build, run `cargo check -p cratelens --locked` with bootstrap unset. Build `cratelens-driver` with its matched toolchain and a narrowly scoped bootstrap environment. Run the workspace formatting, lint and test jobs with the correct environment per package.
+
+Self-checks exercise CrateLens on its own source. Rules keep filesystem, process, environment and time reads out of the judge, forbid unsafe code in product sources and route path normalization through one module. Treat SARIF schema validation and exact fixture outcomes as independent checks.
+
+Tag builds qualify the most recent three to four supported Rust stable releases for each advertised native target. Record the target, crate and driver versions, rustc release and commit, archive name and checksum in `release-manifest.json` and the checksum inventory.
+
+Publish `SHA256SUMS` and GitHub Artifact Attestations with SLSA build provenance. The Action verifies downloaded binary checksums against the published release. Publish the multi-architecture image to GHCR and point the versioned Action at the corresponding release. Include the [dual license](../LICENSE) and run `cargo-deny` on dependencies before publication. Start public Git history at a reviewed, parentless product commit. Before the first public push, inspect the reachable commits and their trees for private records and local paths. Publish only the intended branch and release tags. Build release archives from the selected product revision.
+
+A clean-room job starts on each supported OS without a source checkout or preinstalled development environment for this project. Fetch the newly built candidate archive, provision documented toolchain prerequisites, unpack it in a fresh directory, and run `doctor`, `init`, `check` and `diff` on a standalone sample. A build tree or undeclared loader path must never supply a missing component.
+
+Give users a one-command way to reproduce a finding on an existing checkout with the same tool release, candidate, target, features and project policy. Native reproduction uses `cratelens check --config cratelens.toml`. For a Linux configuration, a versioned container may reproduce the same result on any host that runs the image. Publish cache-size guidance for hosted runners.
+
+## 7. Delivery stages
+
+| Stage | Deliverables | Exit |
+|---|---|---|
+| 0. Scope and foundation | Freeze this specification, prepare the Cargo workspace and three-OS CI skeleton, and provide `MIT OR Apache-2.0` license texts. | The independent checkout and initial CI run work on all three operating systems. Public files and release inputs are in English and free of private project paths and records. |
+| 1. Native HIR core | Workspace driver, launcher, judge, direct and public API rules, manifest and size policies, waivers, five incomplete reasons, `check`, `init`, `doctor` and four report formats. | Positive and negative Rust fixtures pass on macOS, Linux and native Windows. Deterministic corpus results match, SARIF validates and the checker runs against itself. |
+| 2. Adoption and distribution | Offline `diff`, PR integration, recent stable matrix, native archives, Linux images, Action, multi-scenario coverage, rule health and `unreferenced`. | Clean-room installs pass. Three unfamiliar public Rust workspaces each complete CI adoption in 30 minutes, with cold/hot measurements and no unexplained false positives. |
+| 3. Public v1.0 and maintenance | GitHub Releases with checksums and provenance, GHCR, Action `v1`, crates.io publication, quickstart, common policy examples, stable updates and weekly beta canary. | Complete one real stable upgrade and clean-room cycle on all three operating systems. Maintainer effort per upgrade is at most half a workday. |
+| 4. Optional work | MIR-based transitive checks, repeated or blocking work detection, or a local query over existing facts. | Schedule against concrete demand. Consider MIR when `rustc_public` matures or at least two users document real incidents missed by HIR-only analysis. |
+
+Stages 0 through 3 are the planned release path. Stage 4 is an unscheduled pool of proposals. Product qualification uses standalone Rust fixtures, clean installations and public projects. A legacy migration is not a release gate.
+
+## 8. Acceptance criteria
+
+Use the [paired corpus cases](CORPUS.md) to implement these planned checks. A negative fixture specifies the expected finding kind, exact file and line, target symbol and exit code. For a manifest or coverage error, specify its corresponding declaration or diagnostic identity. An unrelated compile failure cannot satisfy a structural negative fixture.
+
+| ID | Acceptance evidence |
+|---|---|
+| AC01 | Build the CLI with bootstrap unset and the driver with a matched rustc on native Linux, Apple Silicon macOS and Windows. Verify `doctor` detects a mismatched compiler commit and reports its expected and actual identity. |
+| AC02 | Run bare `check` and get `OBSERVED` on a complete unconfigured fixture. Capture `init` stdout without overwriting an existing file. Select the saved policy explicitly for gating, and exercise the missing file, malformed TOML, duplicate ID and unknown-field cases. |
+| AC03 | Resolve qualified calls, inferred methods, aliases, facade and glob re-exports, macro and derive references, trait uses and a function item taken as a value to their original definitions and attributable positions. |
+| AC04 | Exercise crate, owner and module layer directions, internal closure and exact external allowlists. Cover inheritance and empty lists. Report an unmapped new module and keep two owners within one crate distinguishable. |
+| AC05 | In each cyclic component, return a shortest, stably selected module or owner cycle with a location for every hop. An acyclic component and two opposite edges in mutually exclusive unit configurations must yield no cycle. |
+| AC06 | Compare authorized and unauthorized uses of a named gateway, unsafe declaration and FFI operation. Use domain fixtures for direct, renamed and re-exported `std` bindings and a passing `no_std` control. |
+| AC07 | Distinguish authorized and unauthorized struct literals, update syntax, enum construction and derive-generated construction from an ordinary consumer of a producer's return value. |
+| AC08 | Permit a private implementation type and identify the expected public item and underlying type separately for hidden public aliases, re-exports, fields, variant payloads, function signatures and associated types in public trait implementations. |
+| AC09 | Identify the exact manifest or resolution violation after introducing a patch replacement, implicit build script, renamed optional target build dependency, dev dependency or mismatched feature selection. Test the corresponding allowed configuration. |
+| AC10 | Run line limits on LF and CRLF inputs, empty files and final unterminated lines. A 200-line explicit limit passes at 200 and blocks at 201. A general 450-line warning only warns at 451. |
+| AC11 | Reformat a waived occurrence, add a second identical occurrence and move an occurrence to a different evidence key. Preserve the first allowance, block the two expansions and show their excess counts. |
+| AC12 | Trigger each of the five incomplete reasons. Check both success dispositions, a violation, a mixed violation and evidence gap (exit 2 with the finding retained), and a contradictory policy alongside a toolchain gap (exit 3). For a confirmed OS-only item on another host, report `not-applicable-on-host`. |
+| AC13 | Compare cold and warm Cargo runs for one candidate. Rebuild with changed source, flags or missing facts. Use matching facts or fail closed. Isolate pre-existing wrappers, keep analysis output separate and bound hosted-runner disk use. |
+| AC14 | Run identical platform-neutral fixtures from two checkout paths on three OSes with spaces, native separators and LF/CRLF. Require byte-identical canonical result payloads after separating volatile timing, execution identity and host-specific evidence. Validate SARIF against the 2.1.0 schema. |
+| AC15 | Run the product's own architecture policy and confirm that prohibited judge I/O, unsafe code and path handling outside the designated module are caught. Compilation, formatting, linting and unit tests remain independent CI jobs. |
+| AC16 | Compare two report files without a checkout. `diff` and `check --base` agree on keys and counts. Reproduce all PR summary sections. Rule removal, waived debt, coverage loss and genuine code fixes are distinguishable. |
+| AC17 | Demonstrate `unreferenced` with an internal unused public item, a cross-crate user, a feature-specific user and an externally reachable API. Show roots and scope. A complete candidate warns by default and blocks only under a selected gating policy. |
+| AC18 | Report absent targets and vacuous policies under complete applicable coverage. A retired or oversized waiver warns by default and blocks under `--strict-waivers`. An inapplicable host never consumes or retires its waiver. |
+| AC19 | Generate PR Markdown, JSON and SARIF from the same decision. Post a review summary and annotations with sufficient permissions. On a read-only fork, preserve the verdict, reports and job summary without requiring write permissions. |
+| AC20 | Build all four release targets against the advertised three to four stable Rust versions. Each tuple has a driver match in the published manifest. Verify the intended glibc baseline and the Linux amd64/arm64 image variants. |
+| AC21 | Unpack candidate archives on clean Linux, Apple Silicon macOS and Windows hosts. Use only documented provisioning, verify loader behavior, and complete `doctor`, `init`, `check` and `diff`. Repeat from a relocated directory. |
+| AC22 | Record the tag-to-release chain for candidate archives, checksums, GitHub build attestations, GHCR, the versioned Action and crates.io packages. Reject an altered download before running it. Check license declarations and dependency licenses. |
+| AC23 | Three independent public workspaces, each pinned to a commit, complete CI onboarding within 30 minutes each. Publish the setup, reviewed findings, unresolved cases, cold/hot elapsed time and incremental CI cost. Record sample sizes for false-positive rates. |
+| AC24 | Weekly beta builds exercise the driver and corpus. Rerun the three pinned public workspaces before releases and on schedule. Record panics, compiler ICEs and changes in judge time, including a zero-panic and zero-ICE baseline for qualification. |
+| AC25 | Carry one real Rust stable upgrade through the build matrix and clean-room checks. Record hands-on maintenance time separately from elapsed CI time and confirm the half-workday hands-on target. |
