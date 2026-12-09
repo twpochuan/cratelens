@@ -1,3 +1,4 @@
+mod boundaries;
 mod cargo_scan;
 mod check;
 mod init;
@@ -15,7 +16,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 const USAGE: &str = "Usage: cratelens check [--config FILE] [--profile NAME] [--target TRIPLE]
-                       [--features LIST] [--no-default-features | --all-features] [--strict-waivers] [--format text]
+                       [--features LIST] [--no-default-features | --all-features] [--strict-waivers] [--format text|json]
        cratelens init\n       cratelens doctor [--probe SOURCE]";
 
 fn main() -> ExitCode {

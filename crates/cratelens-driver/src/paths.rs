@@ -21,8 +21,7 @@ impl WorkspacePaths {
         }
         let result = source.canonicalize().ok().and_then(|absolute| {
             let relative = absolute.strip_prefix(&self.root).ok()?;
-            let components: Option<Vec<_>> = relative.iter().map(|part| part.to_str()).collect();
-            Some(components?.join("/"))
+            relative.to_str().map(str::to_owned)
         });
         self.relative.insert(source.to_owned(), result.clone());
         result

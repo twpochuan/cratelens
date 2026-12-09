@@ -54,3 +54,12 @@ pub(crate) fn policy_path(s: &str) -> bool {
             .components()
             .all(|c| matches!(c, Component::Normal(_)))
 }
+
+pub(crate) fn reported(s: &str) -> Option<String> {
+    let posix = if cfg!(windows) {
+        s.replace('\\', "/")
+    } else {
+        s.to_owned()
+    };
+    policy_path(&posix).then_some(posix)
+}

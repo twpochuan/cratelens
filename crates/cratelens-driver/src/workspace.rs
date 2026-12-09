@@ -49,6 +49,7 @@ impl Callbacks for Capture {
             return Compilation::Continue;
         };
         let mut collector = Collector::new(tcx, &mut self.paths);
+        collector.root_module();
         tcx.hir_walk_toplevel_module(&mut collector);
         let missing_macros = self.macro_sites.unmatched(collector.macro_call_sites());
         collector.references.sort();

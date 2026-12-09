@@ -196,7 +196,7 @@ fn analyze(root: &Path, options: &Options, mut policy: Option<&mut Policy>) -> A
         .and_then(|()| cargo_scan::scan(root, s, &tc));
     match scan {
         Err(e) => diagnose(r, e),
-        Ok(scan) => {
+        Ok(mut scan) => {
             r.coverage
                 .gaps
                 .extend(scan.gaps.iter().map(|g| Diagnostic::parse(g)));
@@ -213,7 +213,13 @@ fn analyze(root: &Path, options: &Options, mut policy: Option<&mut Policy>) -> A
                         detail: e,
                     }),
                 }
+                crate::boundaries::link_bindings(&mut scan.refs);
                 raw.extend(judge::direct(&p.forbid, &scan.refs));
+                let findings = p.boundaries.evaluate(&scan.refs);
+                raw.extend(findings.findings);
+                r.coverage
+                    .gaps
+                    .extend(findings.gaps.iter().map(|g| Diagnostic::parse(g)));
                 if r.coverage.gaps.is_empty() {
                     raw.extend(p.health(&scan.refs));
                 }

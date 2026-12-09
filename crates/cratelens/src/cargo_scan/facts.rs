@@ -213,14 +213,22 @@ pub(super) fn reconcile(
             .or_default()
             .extend(artifact.features.iter().map(String::as_str));
         match take_unit(&mut pool, artifact, package, &build_dir, triple) {
-            Ok(unit) => {
+            Ok(mut unit) => {
                 if unit.unattributed_references != 0 {
                     scan.gaps.push(format!(
                         "driver_io_error: {label}: {} direct references could not be resolved or attributed to a workspace location",
                         unit.unattributed_references
                     ));
                 }
-                if unit.refs.iter().all(valid_reference) {
+                let normalized = unit.refs.iter_mut().all(|r| {
+                    if let Some(path) = crate::workspace_paths::reported(&r.file) {
+                        r.file = path;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if normalized && unit.refs.iter().all(valid_reference) {
                     scan.refs.extend(unit.refs);
                 } else {
                     scan.gaps.push(format!(

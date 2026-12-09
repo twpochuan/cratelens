@@ -22,6 +22,10 @@ pub(crate) struct Reference {
     pub target_unit: String,
     #[serde(default)]
     pub impl_trait: Option<String>,
+    #[serde(default)]
+    pub binding: Option<String>,
+    #[serde(default)]
+    pub upstream: Vec<(String, String)>,
 }
 
 #[derive(Debug)]

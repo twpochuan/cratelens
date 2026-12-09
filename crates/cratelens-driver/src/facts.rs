@@ -1,15 +1,18 @@
 use crate::definition_path;
 use crate::paths::WorkspacePaths;
-use rustc_hir::def::{DefKind, Res};
+use rustc_hir::def::{DefKind, Namespace, Res};
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::intravisit::{self, Visitor};
 use rustc_hir::{self as hir, ExprKind, HirId, ItemKind, Node, PatKind, QPath, UseKind};
 use rustc_middle::hir::nested_filter;
+use rustc_middle::metadata::Reexport;
 use rustc_middle::ty::{self, TyCtxt, TypeckResults};
 use rustc_span::hygiene::ExpnKind;
 use rustc_span::{FileName, Span, Symbol, kw};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+
+mod api;
 
 fn source_site(span: Span) -> Option<Span> {
     if span.is_dummy()
@@ -30,7 +33,14 @@ pub(crate) struct Reference {
     source: String,
     source_module: String,
     target: String,
+    target_module: String,
+    unit: String,
+    target_unit: String,
+    impl_trait: Option<String>,
+    origin: String,
     via: Vec<String>,
+    binding: Option<String>,
+    upstream: Vec<(String, String)>,
     kind: &'static str,
 }
 
@@ -39,6 +49,7 @@ pub(crate) struct Collector<'a, 'tcx> {
     paths: &'a mut WorkspacePaths,
     macros_seen: HashSet<(DefId, Span)>,
     indexed_modules: HashSet<LocalDefId>,
+    prelude_bindings: HashMap<(Symbol, DefId), String>,
     block_imports: HashMap<HirId, Vec<hir::ItemId>>,
     imports: HashMap<(LocalDefId, Symbol, DefId), Vec<LocalDefId>>,
     pub(crate) references: Vec<Reference>,
@@ -47,7 +58,67 @@ pub(crate) struct Collector<'a, 'tcx> {
 
 impl<'a, 'tcx> Collector<'a, 'tcx> {
     pub(crate) fn new(tcx: TyCtxt<'tcx>, paths: &'a mut WorkspacePaths) -> Self {
+        let mut prelude_bindings = HashMap::new();
+        for item_id in tcx.hir_root_module().item_ids {
+            let item = tcx.hir_item(*item_id);
+            if !hir::find_attr!(tcx.hir_attrs(item.hir_id()), PreludeImport) {
+                continue;
+            }
+            if let ItemKind::Use(path, UseKind::Glob) = item.kind {
+                // rustc keeps the injected glob in HIR but leaves its per-namespace
+                // Res entries empty. Follow its actual extern crate and module bindings.
+                let mut segments = path
+                    .segments
+                    .iter()
+                    .filter(|s| s.ident.name != kw::PathRoot);
+                let Some(first) = segments.next() else {
+                    continue;
+                };
+                let Some(root) = tcx.hir_root_module().item_ids.iter().find_map(|i| {
+                    let i = tcx.hir_item(*i);
+                    if let ItemKind::ExternCrate(_, name) = i.kind
+                        && name.name == first.ident.name
+                    {
+                        tcx.extern_mod_stmt_cnum(i.owner_id.def_id)
+                    } else {
+                        None
+                    }
+                }) else {
+                    continue;
+                };
+                let module = segments.try_fold(root.as_def_id(), |module, segment| {
+                    tcx.module_children(module)
+                        .iter()
+                        .find(|c| {
+                            c.ident.name == segment.ident.name
+                                && matches!(c.res, Res::Def(DefKind::Mod, _))
+                        })
+                        .and_then(|c| c.res.opt_def_id())
+                });
+                let Some(module) = module else { continue };
+                let prefix = path
+                    .segments
+                    .iter()
+                    .filter(|s| s.ident.name != kw::PathRoot)
+                    .map(|s| s.ident.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                let children = match module.as_local() {
+                    Some(local) => tcx.module_children_local(local),
+                    None => tcx.module_children(module),
+                };
+                for child in children {
+                    if let Some(def) = child.res.opt_def_id() {
+                        prelude_bindings.insert(
+                            (child.ident.name, def),
+                            format!("{prefix}::{}", child.ident.name),
+                        );
+                    }
+                }
+            }
+        }
         Self {
+            prelude_bindings,
             tcx,
             paths,
             references: Vec::new(),
@@ -59,11 +130,68 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         }
     }
 
+    pub(crate) fn root_module(&mut self) {
+        self.marker(
+            hir::CRATE_HIR_ID,
+            self.tcx.hir_root_module().spans.inner_span,
+            "module",
+        );
+    }
+
     fn types(&self, id: HirId) -> Option<&'tcx TypeckResults<'tcx>> {
         self.tcx
             .has_typeck_results(id.owner.def_id)
             .then(|| self.tcx.typeck(id.owner.def_id))
             .filter(|types| types.hir_owner == id.owner)
+    }
+
+    // Signature types are lowered during item collection and need not occur
+    // in a body type-checking table. Only use item lowering for signature nodes;
+    // body-local inferred types must use their actual TypeckResults.
+    fn signature_projection(&self, id: HirId) -> Option<DefId> {
+        let Node::Ty(ty) = self.tcx.hir_node(id) else {
+            return None;
+        };
+        if let Some(checked) = self.types(id).and_then(|types| types.node_type_opt(id))
+            && let ty::Alias(alias) = checked.kind()
+        {
+            return Some(alias.kind.def_id());
+        }
+        // Body type checking may already have normalized Self::Item to its
+        // concrete type. The self binding still identifies the implementing trait.
+        if let hir::TyKind::Path(QPath::TypeRelative(base, segment)) = ty.kind
+            && let hir::TyKind::Path(QPath::Resolved(None, bound)) = base.kind
+            && let Res::SelfTyAlias {
+                alias_to,
+                is_trait_impl: true,
+            } = bound.res
+            && let Some(item) = self
+                .tcx
+                .associated_items(self.tcx.impl_trait_id(alias_to))
+                .filter_by_name_unhygienic(segment.ident.name)
+                .find(|item| item.is_type())
+        {
+            return Some(item.def_id);
+        }
+        for (_, parent) in self.tcx.hir_parent_iter(id) {
+            match parent {
+                Node::Expr(_)
+                | Node::Block(_)
+                | Node::Pat(_)
+                | Node::Param(_)
+                | Node::AnonConst(_)
+                | Node::ConstBlock(_) => return None,
+                Node::Item(_) | Node::ImplItem(_) | Node::TraitItem(_) | Node::ForeignItem(_) => {
+                    let lowered = rustc_hir_analysis::lower_ty(self.tcx, ty);
+                    if let ty::Alias(alias) = *lowered.kind() {
+                        return Some(alias.kind.def_id());
+                    }
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     fn nominal(&self, id: DefId) -> DefId {
@@ -96,6 +224,10 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         kind: &'static str,
         mut via: Vec<String>,
     ) {
+        let origin = span
+            .macro_backtrace()
+            .find_map(|exp| exp.macro_def_id)
+            .map_or_else(|| "source".to_owned(), |def| definition_path(self.tcx, def));
         let Some(span) = source_site(span) else {
             return;
         };
@@ -133,6 +265,8 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
                 self.tcx.item_name(target)
             ));
         }
+        let target_module = self.module_of(target);
+        let target_unit = format!("{:?}", self.tcx.stable_crate_id(target.krate));
         let target = definition_path(self.tcx, target);
         via.retain(|path| path != &target);
         via.sort();
@@ -141,12 +275,61 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             source: definition_path(self.tcx, self.source_owner(id)),
             source_module: definition_path(self.tcx, self.tcx.parent_module(id).to_def_id()),
             target,
+            target_module,
+            target_unit,
+            unit: format!(
+                "{:?}",
+                self.tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE)
+            ),
+            impl_trait: if kind == "construct" {
+                self.construct_trait(id)
+            } else {
+                None
+            },
+            origin,
+            binding: None,
+            upstream: Vec::new(),
             via,
             kind,
             file,
             line: loc.line,
             column: loc.col.0 + 1,
         });
+    }
+
+    fn module_of(&self, mut definition: DefId) -> String {
+        while self.tcx.def_kind(definition) != DefKind::Mod {
+            let Some(parent) = self.tcx.opt_parent(definition) else {
+                break;
+            };
+            definition = parent;
+        }
+        definition_path(self.tcx, definition)
+    }
+
+    fn construct_trait(&self, id: HirId) -> Option<String> {
+        let mut definition = id.owner.to_def_id();
+        while self.tcx.def_kind(definition) != DefKind::Mod {
+            if let Some(implementation) = self.tcx.impl_of_assoc(definition)
+                && self.tcx.impl_is_of_trait(implementation)
+            {
+                self.api_kind(definition.as_local()?)?;
+                return Some(definition_path(
+                    self.tcx,
+                    self.tcx.impl_trait_id(implementation),
+                ));
+            }
+            definition = self.tcx.opt_parent(definition)?;
+        }
+        None
+    }
+
+    fn marker(&mut self, id: HirId, span: Span, kind: &'static str) {
+        let before = self.references.len();
+        self.record(id, id.owner.to_def_id(), span, kind, Vec::new());
+        if self.references.len() != before && matches!(kind, "unsafe" | "ffi") {
+            self.references.last_mut().unwrap().target = format!("@{kind}");
+        }
     }
 
     fn macros(&mut self, id: HirId, span: Span) {
@@ -247,11 +430,34 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             .unwrap_or_default()
     }
 
+    fn binding_key(&self, id: DefId, namespace: Option<Namespace>) -> String {
+        format!("{:?}/{namespace:?}", self.tcx.def_path_hash(id))
+    }
+
+    fn upstream_binding(
+        &self,
+        reexport: Reexport,
+        name: Symbol,
+        namespace: Option<Namespace>,
+        tail: &str,
+    ) -> Option<(String, String)> {
+        let id = reexport.id()?;
+        Some(if matches!(reexport, Reexport::Glob(_)) {
+            (
+                self.binding_key(id, Some(Namespace::TypeNS)),
+                format!("::{name}{tail}"),
+            )
+        } else {
+            (self.binding_key(id, namespace), tail.to_owned())
+        })
+    }
+
     fn provenance(
         &mut self,
         path: &hir::Path<'tcx>,
         id: HirId,
         seen: &mut HashSet<LocalDefId>,
+        upstream: &mut Vec<(String, String)>,
     ) -> Vec<String> {
         let segments: Vec<_> = path
             .segments
@@ -285,7 +491,70 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         let Some(first_def) = first_def else {
             return via;
         };
-        for import in self.import_chain(id, first.ident.name, first_def) {
+        let mut imports: Vec<_> = self
+            .import_chain(id, first.ident.name, first_def)
+            .into_iter()
+            .map(|import| (import, first.ident.name, suffix.clone()))
+            .collect();
+        if imports.is_empty()
+            && path
+                .segments
+                .first()
+                .is_some_and(|s| s.ident.name != kw::PathRoot)
+            && let Some(binding) = self.prelude_bindings.get(&(first.ident.name, first_def))
+            && !self
+                .tcx
+                .hir_parent_iter(id)
+                .any(|(parent, _)| hir::find_attr!(self.tcx.hir_attrs(parent), NoImplicitPrelude))
+        {
+            via.push(format!("{binding}{suffix}"));
+        }
+        // Resolve the named child of each module prefix. The facade along a
+        // qualified path may introduce an alias even when the caller imports nothing.
+        let mut parent = Some(first_def);
+        for (index, child) in rest.iter().enumerate() {
+            let Some(module) = parent.filter(|def| self.tcx.def_kind(*def) == DefKind::Mod) else {
+                break;
+            };
+            let bindings = match module.as_local() {
+                Some(local) => self.tcx.module_children_local(local),
+                None => self.tcx.module_children(module),
+            };
+            let expected = child.res.opt_def_id().or_else(|| {
+                (index + 1 == rest.len())
+                    .then(|| path.res.opt_def_id())
+                    .flatten()
+            });
+            let binding = bindings.iter().find(|binding| {
+                binding.ident.name == child.ident.name
+                    && binding
+                        .res
+                        .opt_def_id()
+                        .is_some_and(|def| expected.is_none_or(|expected| def == expected))
+            });
+            parent = binding.and_then(|b| b.res.opt_def_id()).or(expected);
+            if let Some(binding) = binding {
+                let tail = rest[index + 1..]
+                    .iter()
+                    .map(|s| format!("::{}", s.ident.name))
+                    .collect::<String>();
+                for import in &binding.reexport_chain {
+                    if let Some(def) = import.id() {
+                        if let Some(local) = def.as_local() {
+                            imports.push((local, child.ident.name, tail.clone()));
+                        } else if let Some(link) = self.upstream_binding(
+                            *import,
+                            child.ident.name,
+                            binding.res.ns(),
+                            &tail,
+                        ) {
+                            upstream.push(link);
+                        }
+                    }
+                }
+            }
+        }
+        while let Some((import, name, suffix)) = imports.pop() {
             if !seen.insert(import) {
                 continue;
             }
@@ -293,8 +562,37 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
                 && let ItemKind::Use(imported, kind @ (UseKind::Single(_) | UseKind::Glob)) =
                     item.kind
             {
+                if kind == UseKind::Glob {
+                    for module in imported
+                        .res
+                        .present_items()
+                        .filter_map(|r| r.opt_def_id())
+                        .filter(|def| self.tcx.def_kind(*def) == DefKind::Mod)
+                    {
+                        let children = match module.as_local() {
+                            Some(local) => self.tcx.module_children_local(local),
+                            None => self.tcx.module_children(module),
+                        };
+                        for binding in children.iter().filter(|b| b.ident.name == name) {
+                            for reexport in &binding.reexport_chain {
+                                if let Some(def) = reexport.id() {
+                                    if let Some(local) = def.as_local() {
+                                        imports.push((local, name, suffix.clone()));
+                                    } else if let Some(link) = self.upstream_binding(
+                                        *reexport,
+                                        name,
+                                        binding.res.ns(),
+                                        &suffix,
+                                    ) {
+                                        upstream.push(link);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let suffix = if kind == UseKind::Glob {
-                    format!("::{}{}", first.ident.name, suffix)
+                    format!("::{name}{suffix}")
                 } else {
                     suffix.clone()
                 };
@@ -304,11 +602,13 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
                         res,
                         segments: imported.segments,
                     };
+                    let mut earlier = Vec::new();
                     via.extend(
-                        self.provenance(&imported, item.hir_id(), seen)
+                        self.provenance(&imported, item.hir_id(), seen, &mut earlier)
                             .into_iter()
                             .map(|prefix| prefix + &suffix),
                     );
+                    upstream.extend(earlier.into_iter().map(|(id, tail)| (id, tail + &suffix)));
                 }
             }
         }
@@ -339,7 +639,8 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             return;
         }
         let span = path.segments.last().map_or(path.span, |s| s.ident.span);
-        let via = self.provenance(path, id, &mut HashSet::new());
+        let mut upstream = Vec::new();
+        let via = self.provenance(path, id, &mut HashSet::new(), &mut upstream);
         let inferred_kind = match category {
             DefKind::Trait | DefKind::TraitAlias => "trait",
             DefKind::TyAlias
@@ -349,7 +650,19 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             | DefKind::AssocTy => "type",
             _ => "value",
         };
+        let binding = if matches!(kind, Some("import" | "reexport")) {
+            Some(self.binding_key(id.owner.to_def_id(), path.res.ns()))
+        } else {
+            None
+        };
+        let prior = self.references.len();
         self.record_resolved(id, target, span, kind.unwrap_or(inferred_kind), via);
+        if let Some(reference) = self.references.get_mut(prior) {
+            upstream.sort();
+            upstream.dedup();
+            reference.upstream = upstream;
+            reference.binding = binding;
+        }
     }
 
     fn record_resolved(
@@ -408,13 +721,26 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
 
     fn visit_item(&mut self, item: &'tcx hir::Item<'tcx>) {
         if let Some(ident) = item.kind.ident() {
-            self.record(
-                item.hir_id(),
-                item.owner_id.to_def_id(),
-                ident.span,
-                "definition",
-                Vec::new(),
-            );
+            self.marker(item.hir_id(), ident.span, "definition");
+        }
+        self.api_item(item);
+        match item.kind {
+            ItemKind::Mod(name, _) => self.marker(item.hir_id(), name.span, "module"),
+            ItemKind::ForeignMod { .. } => self.marker(item.hir_id(), item.span, "ffi"),
+            ItemKind::Fn { sig, .. } if sig.header.is_unsafe() => {
+                self.marker(item.hir_id(), sig.span, "unsafe")
+            }
+            ItemKind::Trait { safety, .. } if safety.is_unsafe() => {
+                self.marker(item.hir_id(), item.span, "unsafe")
+            }
+            ItemKind::Impl(implementation)
+                if implementation
+                    .of_trait
+                    .is_some_and(|h| h.safety.is_unsafe()) =>
+            {
+                self.marker(item.hir_id(), item.span, "unsafe")
+            }
+            _ => {}
         }
         if let ItemKind::ExternCrate(_, name) = item.kind
             && let Some(krate) = self.tcx.extern_mod_stmt_cnum(item.owner_id.def_id)
@@ -433,6 +759,48 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
     fn visit_path(&mut self, path: &hir::Path<'tcx>, id: HirId) {
         self.referred_path(path, id, None);
         intravisit::walk_path(self, path);
+    }
+
+    fn visit_field_def(&mut self, field: &'tcx hir::FieldDef<'tcx>) {
+        self.record(
+            field.hir_id,
+            field.def_id.to_def_id(),
+            field.ident.span,
+            "definition",
+            Vec::new(),
+        );
+        self.api_field(field);
+        intravisit::walk_field_def(self, field);
+    }
+
+    fn visit_variant(&mut self, variant: &'tcx hir::Variant<'tcx>) {
+        self.record(
+            variant.hir_id,
+            variant.def_id.to_def_id(),
+            variant.ident.span,
+            "definition",
+            Vec::new(),
+        );
+        intravisit::walk_variant(self, variant);
+    }
+
+    fn visit_impl_item(&mut self, item: &'tcx hir::ImplItem<'tcx>) {
+        self.marker(item.hir_id(), item.ident.span, "definition");
+        self.api_impl_item(item);
+        intravisit::walk_impl_item(self, item);
+    }
+
+    fn visit_trait_item(&mut self, item: &'tcx hir::TraitItem<'tcx>) {
+        self.marker(item.hir_id(), item.ident.span, "definition");
+        self.api_trait_item(item);
+        intravisit::walk_trait_item(self, item);
+    }
+
+    fn visit_block(&mut self, block: &'tcx hir::Block<'tcx>) {
+        if block.rules == hir::BlockCheckMode::UnsafeBlock(hir::UnsafeSource::UserProvided) {
+            self.marker(block.hir_id, block.span, "unsafe");
+        }
+        intravisit::walk_block(self, block);
     }
 
     fn visit_use(&mut self, path: &'tcx hir::UsePath<'tcx>, id: HirId) {
@@ -469,10 +837,11 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
             if let Some(target) = self
                 .types(id)
                 .and_then(|types| types.type_dependent_def_id(id))
+                .or_else(|| self.signature_projection(id))
             {
                 self.record_resolved(id, target, segment.ident.span, "value", Vec::new());
             } else if source_site(segment.ident.span).is_some() {
-                // Certain item-signature projections have no body type-checking table.
+                // Retain a coverage gap if neither resolution table identifies this projection.
                 self.unattributed += 1;
             }
         }
@@ -495,6 +864,38 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
                         );
                     }
                 }
+                ExprKind::Call(callee, _) => {
+                    if let ty::FnDef(def, _) = types.expr_ty(callee).kind() {
+                        if self.tcx.is_foreign_item(*def) {
+                            self.marker(id, callee.span, "ffi");
+                        }
+                        if matches!(self.tcx.def_kind(*def), DefKind::Ctor(..))
+                            && let Some(adt) = types.expr_ty(expr).ty_adt_def()
+                        {
+                            self.record(
+                                id,
+                                adt.did(),
+                                callee.span,
+                                "construct",
+                                vec![definition_path(self.tcx, self.nominal(*def))],
+                            );
+                        }
+                    }
+                }
+                ExprKind::Path(ref path) => {
+                    if let Some(def) = types.qpath_res(path, id).opt_def_id()
+                        && matches!(self.tcx.def_kind(def), DefKind::Ctor(..) | DefKind::Variant)
+                        && let Some(adt) = types.expr_ty(expr).ty_adt_def()
+                    {
+                        self.record(
+                            id,
+                            adt.did(),
+                            expr.span,
+                            "construct",
+                            vec![definition_path(self.tcx, self.nominal(def))],
+                        );
+                    }
+                }
                 ExprKind::Field(base, name) => {
                     if let Some(adt) = types.expr_ty_adjusted(base).ty_adt_def()
                         && !adt.is_enum()
@@ -512,6 +913,13 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
                 ExprKind::Struct(path, fields, _) => {
                     if let Some(adt) = types.expr_ty(expr).ty_adt_def() {
                         let variant = adt.variant_of_res(types.qpath_res(path, id));
+                        self.record(
+                            id,
+                            adt.did(),
+                            path.span(),
+                            "construct",
+                            vec![definition_path(self.tcx, variant.def_id)],
+                        );
                         for field in fields {
                             if let Some(index) = types.opt_field_index(field.hir_id) {
                                 self.record(

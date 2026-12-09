@@ -1,3 +1,6 @@
+use crate::boundaries::{
+    BoundaryPolicy, ConstructRule, CycleRule, GatewayRule, LayerRule, Modules, PublicApiRule,
+};
 use crate::judge::{self, Reference, Rule};
 use crate::policy_checks::{LimitsPolicy, ManifestPolicy};
 use crate::report::{Diagnostic, Finding, Severity};
@@ -14,6 +17,8 @@ struct PolicyFile {
     version: u32,
     #[serde(default)]
     rules: Rules,
+    #[serde(default)]
+    modules: Modules,
     manifest: Option<ManifestPolicy>,
     limits: Option<LimitsPolicy>,
     #[serde(default)]
@@ -24,6 +29,11 @@ struct PolicyFile {
 #[serde(default, deny_unknown_fields)]
 struct Rules {
     forbid: Vec<Forbid>,
+    layers: Vec<LayerRule>,
+    acyclic: Vec<CycleRule>,
+    gateway: Vec<GatewayRule>,
+    construct: Vec<ConstructRule>,
+    public_api_forbid: Vec<PublicApiRule>,
 }
 
 #[derive(Deserialize)]
@@ -39,6 +49,7 @@ struct Forbid {
 pub(crate) struct Policy {
     pub ids: BTreeSet<String>,
     pub forbid: Vec<Rule>,
+    pub boundaries: BoundaryPolicy,
     pub manifest: Option<ManifestPolicy>,
     pub limits: Option<LimitsPolicy>,
     pub waivers: Vec<Waiver>,
@@ -104,9 +115,19 @@ pub(crate) fn load(path: &Path, required: bool) -> Result<Option<Policy>, String
             reason: rule.reason,
         });
     }
+    let mut boundaries = BoundaryPolicy {
+        modules: file.modules,
+        layers: file.rules.layers,
+        acyclic: file.rules.acyclic,
+        gateway: file.rules.gateway,
+        construct: file.rules.construct,
+        public_api_forbid: file.rules.public_api_forbid,
+    };
+    boundaries.validate(&mut ids)?;
     Ok(Some(Policy {
         ids,
         forbid,
+        boundaries,
         manifest: file.manifest,
         limits: file.limits,
         waivers: file.waivers,
@@ -154,6 +175,9 @@ impl Policy {
             }
         };
         self.forbid.retain_mut(|r| keep(&r.id, &mut r.to));
+        self.boundaries
+            .gateway
+            .retain_mut(|r| keep(&r.id, &mut r.targets));
         (skipped, exclusions)
     }
 
@@ -201,6 +225,16 @@ impl Policy {
         }
         for r in &self.forbid {
             check(&r.id, &r.to, false);
+        }
+        for r in &self.boundaries.gateway {
+            check(&r.id, &r.targets, r.only_from.iter().any(|s| s == "**"));
+        }
+        for r in &self.boundaries.construct {
+            check(
+                &r.id,
+                std::slice::from_ref(&r.ty),
+                r.only_from.iter().any(|s| s == "**") && r.allowed_traits.is_none(),
+            );
         }
         out
     }

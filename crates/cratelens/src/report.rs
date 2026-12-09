@@ -58,6 +58,7 @@ pub(crate) struct Finding {
 pub(crate) enum Format {
     #[default]
     Text,
+    Json,
 }
 
 impl Copy for Format {}
@@ -66,6 +67,7 @@ impl Format {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "text" => Some(Self::Text),
+            "json" => Some(Self::Json),
             _ => None,
         }
     }
@@ -176,9 +178,13 @@ impl Report {
         };
     }
 
-    pub fn write(&self, format: Format, writer: impl Write) -> io::Result<()> {
+    pub fn write(&self, format: Format, mut writer: impl Write) -> io::Result<()> {
         match format {
             Format::Text => render::text(self, writer),
+            Format::Json => {
+                serde_json::to_writer_pretty(&mut writer, self)?;
+                writeln!(writer)
+            }
         }
     }
 }
