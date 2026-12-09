@@ -106,7 +106,7 @@ struct ProbeDirectory(PathBuf);
 
 impl ProbeDirectory {
     fn create() -> io::Result<Self> {
-        let mut builder = DirBuilder::new();
+        let builder = &mut DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
