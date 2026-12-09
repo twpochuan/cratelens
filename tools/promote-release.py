@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RELEASE_BRANCH = "automation/version-release"
 RELEASE_FILES = ("Cargo.toml", "Cargo.lock", "CHANGELOG.md")
 SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
-NATIVE_HOSTS = {"aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"}
+NATIVE_HOSTS = {"aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc"}
 
 
 def run(*args, cwd=None):
@@ -41,9 +41,9 @@ def native_checks():
         f"actions/runs/{os.environ['CI_RUN']}/attempts/{os.environ['CI_ATTEMPT']}/jobs?per_page=100",
         "--paginate", "--slurp",
     )
-    passed = {job["name"].split(" / ")[-1]
+    passed = {job["name"]
               for batch in batches for job in batch["jobs"] if job["conclusion"] == "success"}
-    require(NATIVE_HOSTS <= passed, "The CI attempt lacks a successful job for every required native host.")
+    require({f"Native / {host}" for host in NATIVE_HOSTS} <= passed, "The CI attempt lacks a successful job for every required native host.")
 
 
 def generate(worktree):

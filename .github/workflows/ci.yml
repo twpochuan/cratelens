@@ -43,17 +43,18 @@ jobs:
         run: python -B -m unittest discover -s tests -p "test_*.py" -v
 
   native:
-    # Retain the protected, host-specific check names used by version promotion.
-    name: Stage 0 / ${{ matrix.host }}
+    name: Build and qualify / ${{ matrix.host }}
     needs: [format, lint, unit]
     if: ${{ !cancelled() }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
-      matrix:
+      matrix: &native-matrix
         include:
           - runner: ubuntu-22.04
             host: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            host: aarch64-unknown-linux-gnu
           - runner: macos-15
             host: aarch64-apple-darwin
           - runner: windows-2022
@@ -129,6 +130,31 @@ jobs:
           path: ${{ runner.temp }}/cratelens-reports/
           if-no-files-found: error
           retention-days: 7
+      - name: Build release launcher
+        run: cargo build --release --locked -p cratelens
+      - name: Build release driver
+        env:
+          RUSTC_BOOTSTRAP: '1'
+        run: cargo build --release --locked -p cratelens-driver
+      - name: Package native tools and check runtime identity
+        env:
+          EXPECTED_HOST: ${{ matrix.host }}
+        run: python tools/package.py dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate-${{ matrix.host }}
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+      - name: Prepare checkout-free qualification harness
+        if: matrix.host == 'x86_64-unknown-linux-gnu'
+        run: python tools/qualification-kit.py qualification-kit
+      - uses: actions/upload-artifact@v4
+        if: matrix.host == 'x86_64-unknown-linux-gnu'
+        with:
+          name: action-qualification-kit
+          path: qualification-kit/
+          overwrite: true
       - name: Require independent formatting, lint and unit jobs to pass
         if: ${{ !cancelled() }}
         env:
@@ -137,3 +163,119 @@ jobs:
           python -c "import json, os, sys;
           r = json.loads(os.environ['RESULTS']); print(r);
           sys.exit(0 if r == ['success'] * 3 else 1)"
+
+  checksums:
+    name: Assemble checksums
+    needs: native
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: candidate-*
+          path: candidates
+      - name: Check the four archive digests
+        shell: python
+        run: |
+          from pathlib import Path
+          import hashlib
+          import re
+          rows = []
+          for sums in sorted(Path("candidates").glob("*/SHA256SUMS")):
+              digest, name = sums.read_text().split()
+              assert hashlib.sha256((sums.parent / name).read_bytes()).hexdigest() == digest
+              rows.append(f"{digest}  {name}\n")
+          expected = {"aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc"}
+          selected = [re.fullmatch(r"[0-9a-f]{64}  cratelens-(v[0-9]+\.[0-9]+\.[0-9]+)-(.*)\.(tar\.gz|zip)\n", row) for row in rows]
+          assert len(selected) == 4 and all(selected)
+          assert len({m[1] for m in selected}) == 1 and {m[2] for m in selected} == expected
+          assert all(m[3] == ("zip" if "windows" in m[2] else "tar.gz") for m in selected)
+          Path("SHA256SUMS").write_text("".join(rows), encoding="ascii")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-checksums
+          path: SHA256SUMS
+          overwrite: true
+
+  installed:
+    name: Native / ${{ matrix.host }}
+    needs: [native, checksums]
+    if: ${{ !cancelled() }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix: *native-matrix
+    env:
+      EXPECTED_HOST: ${{ matrix.host }}
+    steps:
+      - name: Require all native build and qualification jobs
+        env:
+          READY: ${{ needs.native.result == 'success' && needs.checksums.result == 'success' }}
+        shell: bash
+        run: test "$READY" = true
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-${{ matrix.host }}
+          path: distribution
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-checksums
+          path: distribution
+      - uses: actions/download-artifact@v4
+        with:
+          name: action-qualification-kit
+          path: kit
+      - name: Prepare an older-MSRV consumer and damaged archive
+        id: fixture
+        run: python kit/tests/install_smoke.py prepare
+      - name: Exercise composite download, verification and check
+        id: installed
+        uses: ./kit
+        with:
+          distribution-url: ${{ steps.fixture.outputs.url }}
+          toolchain: ${{ steps.fixture.outputs.toolchain }}
+          working-directory: consumer
+      - name: Provision a genuinely different compiler
+        run: rustup toolchain install 1.86.0 --profile minimal
+      - name: Exercise commands and loader before and after relocation
+        env:
+          BIN_DIR: ${{ steps.installed.outputs.bin }}
+          REPORT_DIR: ${{ steps.installed.outputs.report-dir }}
+        shell: bash
+        run: python kit/tests/install_smoke.py "$BIN_DIR"
+      - name: Exercise composite offline diff
+        uses: ./kit
+        with:
+          release: ${{ steps.fixture.outputs.tag }}
+          distribution-url: ${{ steps.fixture.outputs.url }}
+          command: diff
+          working-directory: consumer
+          base: before.json
+          head: after.json
+      - name: Exercise composite verdict propagation
+        id: violation
+        continue-on-error: true
+        uses: ./kit
+        with:
+          release: ${{ steps.fixture.outputs.tag }}
+          distribution-url: ${{ steps.fixture.outputs.url }}
+          toolchain: ${{ steps.fixture.outputs.toolchain }}
+          working-directory: consumer
+      - name: Reject altered download
+        id: corrupt
+        continue-on-error: true
+        uses: ./kit
+        with:
+          release: ${{ steps.fixture.outputs.tag }}
+          distribution-url: ${{ steps.fixture.outputs.corrupt }}
+          working-directory: consumer
+      - name: Verify both failure paths
+        shell: bash
+        env:
+          GATE: ${{ steps.violation.outcome }}
+          EXIT: ${{ steps.violation.outputs.exit-code }}
+          CORRUPT: ${{ steps.corrupt.outcome }}
+          CORRUPT_BIN: ${{ steps.corrupt.outputs.bin }}
+        run: test "$GATE" = failure && test "$EXIT" = 1 && test "$CORRUPT" = failure && test -z "$CORRUPT_BIN"

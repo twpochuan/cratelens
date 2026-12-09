@@ -13,6 +13,12 @@ CrateLens is in early development at **0.1.0**. The CLI has four commands.
 
 The planned native releases target Apple Silicon macOS (`aarch64-apple-darwin`), Linux x86_64 and ARM64 (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`), and Windows x86_64 MSVC (`x86_64-pc-windows-msvc`). Apple Silicon is the only supported Mac architecture. [Product requirements and version policy](docs/REQUIREMENTS.md) · [Qualification corpus](docs/CORPUS.md)
 
+## Native installation
+
+CI builds and tests candidate archives for the four targets on Rust 1.97.1. Linux archives target glibc 2.35. Each archive includes both executables, the Apache license and a manifest identifying the compiler commit. Keep the two executables together when moving an installation.
+
+After a version is published, the root GitHub Action downloads the matching archive from GitHub Releases, verifies its SHA-256 and installs the matching compiler components through rustup. Its `toolchain` input or `RUSTUP_TOOLCHAIN` selects the analysis compiler for a workspace with an older MSRV. The runner needs rustup, Python 3.10 or newer and its native system linker. A `check` produces JSON, Markdown and SARIF in the Action's `report-dir` output.
+
 ## Build the launcher and driver
 
 From this checkout, install the matching compiler component and build the stable launcher:
