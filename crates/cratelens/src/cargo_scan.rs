@@ -312,6 +312,10 @@ fn check_command(
         .env("CRATELENS_FACTS_DIR", facts)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    command.env_remove("CRATELENS_RUSTUP_PROXY");
+    if let Some(proxy) = crate::launcher::rustup_proxy(&tc.sysroot) {
+        command.env("CRATELENS_RUSTUP_PROXY", proxy);
+    }
     feature_args(&mut command, s);
     Ok(command)
 }

@@ -97,36 +97,58 @@ fn driver_command(sysroot: &Path) -> Result<Command, String> {
     Ok(command)
 }
 
-// A configured compiler frontend can add flags before invoking rustc. The driver
-// cannot reproduce those semantics by forwarding its original Cargo arguments.
-fn cargo_compiler_is_native(compiler: &Path, sysroot: &Path) -> bool {
-    let expected = sysroot
+fn executable(name: &Path) -> Option<PathBuf> {
+    if name.components().count() != 1 {
+        return Some(name.to_owned());
+    }
+    env::split_paths(&env::var_os("PATH")?).find_map(|dir| {
+        let candidate = dir.join(name);
+        #[cfg(windows)]
+        let candidate = if candidate.extension().is_none() {
+            candidate.with_extension("exe")
+        } else {
+            candidate
+        };
+        candidate.is_file().then_some(candidate)
+    })
+}
+
+fn native_compiler(sysroot: &Path) -> PathBuf {
+    sysroot
         .join("bin")
-        .join(format!("rustc{}", env::consts::EXE_SUFFIX));
-    let Ok(expected) = expected.canonicalize() else {
+        .join(format!("rustc{}", env::consts::EXE_SUFFIX))
+}
+
+// rustup installs its rustc proxy as a symlink or hard link to the rustup binary.
+// Check the actual file and selected toolchain once before spawning Cargo.
+pub(crate) fn rustup_proxy(sysroot: &Path) -> Option<PathBuf> {
+    let rustup = executable(Path::new("rustup"))?;
+    let proxy = rustup.with_file_name(format!("rustc{}", env::consts::EXE_SUFFIX));
+    if !same_file::is_same_file(&proxy, &rustup).unwrap_or(false) {
+        return None;
+    }
+    let selected = output_text(
+        Command::new(&rustup).args(["which", "rustc"]),
+        "locate rustup compiler",
+    )
+    .ok()?;
+    same_file::is_same_file(selected, native_compiler(sysroot))
+        .unwrap_or(false)
+        .then_some(proxy)
+}
+
+// Other frontends may inject flags. Replaying their original Cargo arguments
+// would analyze a different program.
+fn cargo_compiler_is_native(compiler: &Path, sysroot: &Path) -> bool {
+    let Some(actual) = executable(compiler) else {
         return false;
     };
-    let executable = if compiler.components().count() == 1 {
-        let Some(path) = env::var_os("PATH") else {
-            return false;
-        };
-        env::split_paths(&path).find_map(|dir| {
-            let candidate = dir.join(compiler);
-            #[cfg(windows)]
-            let candidate = if candidate.extension().is_none() {
-                candidate.with_extension("exe")
-            } else {
-                candidate
-            };
-            candidate.is_file().then_some(candidate)
+    same_file::is_same_file(&actual, native_compiler(sysroot)).unwrap_or(false)
+        || env::var_os("CRATELENS_RUSTUP_PROXY").is_some_and(|proxy| {
+            let expected_name = format!("rustc{}", env::consts::EXE_SUFFIX);
+            actual.file_name() == Some(expected_name.as_ref())
+                && same_file::is_same_file(&actual, proxy).unwrap_or(false)
         })
-    } else {
-        Some(compiler.to_owned())
-    };
-    executable
-        .and_then(|file| file.canonicalize().ok())
-        .as_ref()
-        == Some(&expected)
 }
 
 pub(crate) fn wrap(args: &[OsString]) -> ExitCode {

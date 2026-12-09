@@ -16,8 +16,8 @@ CLI = (ROOT / TARGET / "debug" / ("cratelens.exe" if os.name == "nt" else "crate
 LOCATION = re.compile(r"^(\S+):(\d+):(\d+) \[direct\] .+? -> (\S+) \(")
 
 
-def check(workspace, *args, status, verdict):
-    result = subprocess.run([CLI, "check", *args], cwd=workspace, text=True, capture_output=True)
+def check(workspace, *args, status, verdict, env=None):
+    result = subprocess.run([CLI, "check", *args], cwd=workspace, env=env, text=True, capture_output=True)
     lines = result.stdout.splitlines()
     if result.returncode != status or lines[:1] != [verdict]:
         raise AssertionError(f"expected {verdict}/{status}, got {result.returncode}\n{result.stdout}\n{result.stderr}")
@@ -44,6 +44,8 @@ reason = "Use the approved entry point."
 """
     policy.write_text(template.replace("SCOPE", "clean"), encoding="utf-8")
     check(ws, "--config", policy.name, status=0, verdict="PASS")
+    # Cargo also accepts the rustup-managed compiler by its bare executable name.
+    check(ws, status=0, verdict="PASS", env={**os.environ, "RUSTC": "rustc"})
     policy.write_text(template.replace("SCOPE", "restricted"), encoding="utf-8")
     result = check(ws, status=1, verdict="VIOLATION")
     rows = [m.groups() for line in result if (m := LOCATION.match(line))]
