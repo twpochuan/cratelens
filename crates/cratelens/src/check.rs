@@ -134,6 +134,7 @@ fn analyze(root: &Path, options: &Options, mut policy: Option<&mut Policy>) -> A
         ..Default::default()
     };
     report.execution.checked_sha = report::checked_sha(root);
+    report.execution.workspace_prefix = crate::workspace_paths::repository_prefix(root);
     if let Some(p) = policy.as_ref() {
         report.rule_ids = p.ids.clone();
     }
@@ -201,6 +202,7 @@ fn analyze(root: &Path, options: &Options, mut policy: Option<&mut Policy>) -> A
                 .gaps
                 .extend(scan.gaps.iter().map(|g| Diagnostic::parse(g)));
             r.execution.units = scan.units;
+            r.execution.inputs = scan.inputs;
             if let Some(p) = policy.as_mut() {
                 match tc.target_cfg(target) {
                     Ok(cfg) => {
@@ -212,6 +214,14 @@ fn analyze(root: &Path, options: &Options, mut policy: Option<&mut Policy>) -> A
                         code: "uncovered_cfg".into(),
                         detail: e,
                     }),
+                }
+                for file in &p.coverage.required_files {
+                    if !r.execution.inputs.iter().any(|i| i.file == *file) {
+                        r.coverage.gaps.push(Diagnostic {
+                            code: "uncovered_cfg".into(),
+                            detail: format!("{file}: no compiler read in {}", state.scenario),
+                        });
+                    }
                 }
                 crate::boundaries::link_bindings(&mut scan.refs);
                 raw.extend(judge::direct(&p.forbid, &scan.refs));

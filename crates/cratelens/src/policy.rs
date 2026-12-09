@@ -19,10 +19,19 @@ struct PolicyFile {
     rules: Rules,
     #[serde(default)]
     modules: Modules,
+    #[serde(default)]
+    coverage: Coverage,
     manifest: Option<ManifestPolicy>,
     limits: Option<LimitsPolicy>,
     #[serde(default)]
     waivers: Vec<Waiver>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Coverage {
+    #[serde(default)]
+    pub required_files: BTreeSet<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -53,6 +62,7 @@ pub(crate) struct Policy {
     pub manifest: Option<ManifestPolicy>,
     pub limits: Option<LimitsPolicy>,
     pub waivers: Vec<Waiver>,
+    pub coverage: Coverage,
     pub text: String,
 }
 
@@ -65,14 +75,24 @@ fn valid_pattern(pattern: &str) -> bool {
 }
 
 pub(crate) fn load(path: &Path, required: bool) -> Result<Option<Policy>, String> {
+    let display = crate::workspace_paths::portable(path)
+        .or_else(|| path.file_name()?.to_str().map(str::to_owned))
+        .unwrap_or_else(|| "selected configuration".into());
     let text = match fs::read_to_string(path) {
         Err(e) if e.kind() == ErrorKind::NotFound && !required => return Ok(None),
-        other => other.map_err(|e| format!("read policy {}: {e}", path.display()))?,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(format!("missing required policy {display}"));
+        }
+        other => other.map_err(|e| format!("read policy {display}: {e}"))?,
     };
-    let file: PolicyFile =
-        toml::from_str(&text).map_err(|e| format!("policy {}: {e}", path.display()))?;
+    let file: PolicyFile = toml::from_str(&text).map_err(|e| format!("policy {display}: {e}"))?;
     if file.version != 1 {
         return Err(format!("unsupported policy version {}", file.version));
+    }
+    for p in &file.coverage.required_files {
+        if !crate::workspace_paths::policy_path(p) {
+            return Err(format!("required file must be workspace-relative: {p}"));
+        }
     }
     if let Some(m) = &file.manifest {
         m.validate()?;
@@ -130,6 +150,7 @@ pub(crate) fn load(path: &Path, required: bool) -> Result<Option<Policy>, String
         boundaries,
         manifest: file.manifest,
         limits: file.limits,
+        coverage: file.coverage,
         waivers: file.waivers,
         text,
     }))

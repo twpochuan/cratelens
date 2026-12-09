@@ -110,7 +110,7 @@ fn driver_command(sysroot: &Path) -> Result<Command, String> {
 }
 
 fn executable(name: &Path) -> Option<PathBuf> {
-    if name.components().count() != 1 {
+    if name.file_name().is_none_or(|part| part != name.as_os_str()) {
         return Some(name.to_owned());
     }
     env::split_paths(&env::var_os("PATH")?).find_map(|dir| {
@@ -273,6 +273,19 @@ pub(crate) fn wrap(args: &[OsString]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
+        // Honor a named private-compiler crate for this invocation only. A blanket bootstrap
+        // in the caller must never grant unstable features to the inspected workspace.
+        if let Some(name) = flags
+            .windows(2)
+            .find(|pair| pair[0] == "--crate-name")
+            .map(|pair| &pair[1])
+            && let Some(allow) = env::var_os("RUSTC_BOOTSTRAP")
+            && allow
+                .to_str()
+                .is_some_and(|value| value.split(',').any(|entry| Some(entry) == name.to_str()))
+        {
+            command.env("RUSTC_BOOTSTRAP", name);
+        }
         command.arg("--workspace-rustc").arg(compiler);
         command
     };
@@ -343,9 +356,10 @@ pub fn doctor(source: Option<&Path>) -> Result<(), String> {
         }
     } else {
         println!(
-            "rustc: {}\ncommit: {}\nhost: {}\nsysroot: {}\ndriver: compatible",
+            "rustc: {}\ncommit: {}\nhost: {}\ntarget: {}\nsysroot: {}\nrustc-dev: driver runtime loaded\ndriver: compatible",
             toolchain.release,
             toolchain.commit,
+            toolchain.host,
             toolchain.host,
             toolchain.sysroot.display()
         );

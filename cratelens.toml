@@ -1,0 +1,31 @@
+version = 1
+
+[[rules.forbid]]
+id = "pure-judge"
+from = "cratelens::judge::**"
+to = ["std::fs::**", "std::process::**", "std::env::**", "std::time::**"]
+reason = "Pass observed facts into the policy judge."
+
+[[rules.gateway]]
+id = "no-unsafe"
+targets = ["@unsafe"]
+only_from = []
+reason = "Keep product sources free of unsafe declarations and blocks."
+
+[[rules.gateway]]
+id = "portable-paths"
+targets = ["std::path::Path::components"]
+only_from = ["cratelens::workspace_paths::**"]
+reason = "Normalize workspace paths in the shared reporting path module."
+
+[[rules.forbid]]
+id = "pure-boundaries"
+from = "cratelens::boundaries::**"
+to = ["std::fs::**", "std::process::**", "std::env::**", "std::time::**"]
+reason = "Evaluate policy using only the supplied facts."
+
+[[rules.forbid]]
+id = "pure-waivers"
+from = "cratelens::waivers::**"
+to = ["std::fs::**", "std::process::**", "std::env::**", "std::time::**"]
+reason = "Evaluate policy using only the supplied facts."

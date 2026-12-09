@@ -1,0 +1,243 @@
+"""Qualify the four outputs against independent locations, the official schema and portable bytes."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from urllib.request import urlopen
+
+from jsonschema import Draft4Validator
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+CLI = (ROOT / TARGET / "debug" / ("cratelens.exe" if os.name == "nt" else "cratelens")).resolve()
+SCHEMA_URL = ("https://raw.githubusercontent.com/oasis-tcs/sarif-spec/"
+              "1742a253eb654bf8a4ed7c60eaef7412b2c23553/sarif-2.1/schema/sarif-schema-2.1.0.json")
+SCHEMA_SHA = "c3b4bb2d6093897483348925aaa73af03b3e3f4bd4ca38cef26dcb4212a2682e"
+
+
+def schema():
+    local = os.environ.get("CRATELENS_TEST_SARIF_SCHEMA")
+    if local:
+        data = Path(local).read_bytes()
+    else:
+        with urlopen(SCHEMA_URL, timeout=30) as response:
+            data = response.read()
+    assert hashlib.sha256(data).hexdigest() == SCHEMA_SHA
+    document = json.loads(data)
+    Draft4Validator.check_schema(document)
+    return Draft4Validator(document)
+
+
+def check(ws, fmt, expected, *options, env=None):
+    p = subprocess.run([CLI, "check", "--format", fmt, *options], cwd=ws, capture_output=True, text=True, env=env)
+    assert p.returncode == expected, (fmt, expected, p.returncode, p.stdout, p.stderr)
+    return json.loads(p.stdout) if fmt in ("json", "sarif") else p.stdout
+
+
+def git(ws, *args):
+    return subprocess.check_output(["git", "-C", ws, *args], text=True).strip()
+
+
+def portable(workspace, newline, validator):
+    ws = workspace / "portable package"
+    (ws / "src").mkdir(parents=True)
+    (ws / "Cargo.toml").write_text('[package]\nname="portable"\nversion="0.1.0"\nedition="2024"\n')
+    (ws / "src/lib.rs").write_bytes(b'#[path = "odd file.rs"]\npub mod logic;\n')
+    source = b'pub fn blocked() {}\npub fn caller() { blocked(); }\n'.replace(b'\n', newline)
+    (ws / "src/odd file.rs").write_bytes(source)
+    cfg = ws / "cratelens.toml"
+    cfg.write_text('version=1\n[[rules.forbid]]\nid="path-check"\nfrom="portable::logic::caller"\n'
+                   'to=["portable::logic::blocked"]\nreason="Use the approved function."\n')
+    git(ws, "init", "-q")
+    git(ws, "add", ".")
+    git(ws, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "Fix the report input")
+    report = check(ws, "json", 1)
+    assert report["verdict"] == "VIOLATION" and report["gating"] and report["schema_version"] == 1
+    execution = report["execution"]
+    rustc = subprocess.check_output(["rustc", "-vV"], cwd=ws, text=True)
+    identity = dict(line.split(": ", 1) for line in rustc.splitlines() if ": " in line)
+    assert execution["checked_sha"] == git(ws, "rev-parse", "HEAD")
+    assert execution["compiler"] == {"release": identity["release"], "commit": identity["commit-hash"],
+                                     "host": identity["host"]}
+    assert execution["configuration"] == {"profile": "dev", "target": identity["host"], "requested_features": [],
+                                          "all_features": False, "no_default_features": False}
+    assert sorted(execution["units"]) == ["portable::portable [lib/test] features=", "portable::portable [lib] features="]
+    reads = {item["file"]: item["sha256"] for item in execution["inputs"]}
+    assert reads == {name: hashlib.sha256((ws / name).read_bytes()).hexdigest()
+                     for name in ["src/lib.rs", "src/odd file.rs"]}
+    site, = report["findings"]
+    assert (site["rule"], site["source"], site["target"]) == ("path-check", "portable::logic::caller", "portable::logic::blocked")
+    assert site["location"]["file"] == "src/odd file.rs" and site["location"]["line"] == 2
+    assert site["location"]["column"] == 19
+    txt = check(ws, "text", 1)
+    md = check(ws, "markdown", 1)
+    assert txt.startswith("VIOLATION\n") and "src/odd file.rs:2:19" in txt
+    assert "CrateLens VIOLATION" in md and "src/odd file.rs:2:19" in md and site["reason"] in md
+    sarif = check(ws, "sarif", 1)
+    validator.validate(sarif)
+    run, = sarif["runs"]
+    issue, = run["results"]
+    assert run["properties"]["verdict"] == "VIOLATION" and issue["ruleId"] == "path-check"
+    assert run["columnKind"] == "unicodeCodePoints"
+    loc = issue["locations"][0]["physicalLocation"]
+    assert loc["artifactLocation"]["uri"] == "src/odd%20file.rs"
+    assert loc["region"] == {"startLine": 2, "startColumn": 19}
+
+    # rustc counts Unicode scalar values. A surrogate pair must not shift the annotation.
+    labeled = source.replace(b"{ blocked();", "{ /* \U0001f980 */ blocked();".encode("utf-8"))
+    odd = ws / "src/odd file.rs"
+    odd.write_bytes(labeled)
+    highlighted = check(ws, "sarif", 1)["runs"][0]
+    assert highlighted["columnKind"] == "unicodeCodePoints"
+    point = highlighted["results"][0]["locations"][0]["physicalLocation"]["region"]
+    statement = labeled.decode("utf-8").splitlines()[point["startLine"] - 1]
+    assert statement[point["startColumn"] - 1:].startswith("blocked()"), point
+    odd.write_bytes(source)
+
+    with cfg.open("a") as file:
+        file.write('\n[coverage]\nrequired_files=["src/inactive.rs"]\n')
+    mixed = check(ws, "json", 2)
+    assert mixed["verdict"] == "INCOMPLETE" and mixed["findings"] == report["findings"]
+    assert "uncovered_cfg" in {gap["code"] for gap in mixed["coverage"]["gaps"]}
+    s = check(ws, "sarif", 2)
+    validator.validate(s)
+    sarif_run, = s["runs"]
+    invocation, = sarif_run["invocations"]
+    assert not invocation["executionSuccessful"] and invocation["exitCode"] == 2
+    assert {notice["descriptor"]["id"] for notice in invocation["toolExecutionNotifications"]} == {"uncovered_cfg"}
+    assert [finding["ruleId"] for finding in sarif_run["results"]] == ["path-check"]
+    markdown = check(ws, "markdown", 2)
+    assert "CrateLens INCOMPLETE" in markdown and "uncovered_cfg" in markdown and site["reason"] in markdown
+    for fmt in ("json", "sarif"):
+        error = check(ws, fmt, 3, "--config", "missing.toml")
+        if fmt == "json":
+            assert error["verdict"] == "CONFIG_ERROR" and error["configuration_errors"]
+        else:
+            validator.validate(error)
+    cfg.write_text("version=[\n")
+    malformed = check(ws, "json", 3)
+    error, = malformed["configuration_errors"]
+    assert error.startswith("policy cratelens.toml:") and str(ws) not in error, error
+    # The native target, candidate SHA and actual read-byte hashes legitimately differ.
+    # All policy outputs except the explicitly selected scenario must have identical bytes.
+    selected = report.pop("execution")["scenario"]
+    for entry in report["waiver_counts"]:
+        assert entry["scenario"] == selected
+        entry["scenario"] = "selected"
+    return (json.dumps(report, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode()
+
+
+def verdicts(ws, validator):
+    (ws / "src").mkdir(parents=True)
+    src = ws / "src/lib.rs"
+    cfg = ws / "cratelens.toml"
+    (ws / "Cargo.toml").write_text('[package]\nname="cases"\nversion="0.1.0"\nedition="2024"\n', encoding="utf-8")
+    src.write_text("pub mod extra { pub fn run() {} }\n", encoding="utf-8")
+    observed = check(ws, "json", 0)
+    assert observed["verdict"] == "OBSERVED" and not observed["gating"]
+
+    def policy(text=""):
+        cfg.write_text("version=1\n" + text, encoding="utf-8")
+
+    def gap(code, detail, env=None):
+        report = check(ws, "json", 2, env=env)
+        assert report["verdict"] == "INCOMPLETE" and report["exit_code"] == 2, report
+        assert any(g["code"] == code and detail in g["detail"] for g in report["coverage"]["gaps"]), report
+
+    policy()
+    passing = check(ws, "json", 0)
+    assert passing["verdict"] == "PASS" and passing["gating"] and not passing["coverage"]["gaps"]
+    src.write_text('compile_error!("deliberate compiler failure");\n', encoding="utf-8")
+    gap("compile_failed", "deliberate compiler failure")
+    src.write_text("pub mod extra { pub fn run() {} }\n", encoding="utf-8")
+    policy('[modules.cases]\nallow_internal={""=[]}\n')
+    gap("unowned_module", "cases::extra")
+    policy('[coverage]\nrequired_files=["src/absent.rs"]\n')
+    gap("uncovered_cfg", "src/absent.rs")
+    git(ws, "init", "-q")
+    policy('[[limits.files]]\npath="missing.rs"\nmax_lines=1\nseverity="error"\n')
+    gap("driver_io_error", "missing.rs")
+
+    policy()
+    no_compiler = {**os.environ, "RUSTC": str(ws / "absent-rustc")}
+    gap("toolchain_mismatch", "rustc", env=no_compiler)
+    policy('[modules.cases]\nallow_internal={left=["right"],right=["left"]}\n')
+    r = check(ws, "json", 3, env=no_compiler)
+    assert (r["verdict"], r["exit_code"]) == ("CONFIG_ERROR", 3)
+    assert any("cyclic internal owner hierarchy" in e for e in r["configuration_errors"]), r
+    assert not r["coverage"]["gaps"] and not r["execution"]["compiler"], r
+
+    # Compare the same two genuine OS namespaces on all three native runners.
+    target = "std::os::windows::ffi::OsStrExt" if os.name != "nt" else "std::os::unix::ffi::OsStrExt"
+    source = "cases::extra::run"
+    scenario = passing["execution"]["scenario"]
+    policy(f'[[rules.forbid]]\nid="platform"\nfrom="{source}"\nto=["{target}"]\n'
+           f'[[waivers]]\nrule="platform"\nscenario="{scenario}"\ncount=1\n'
+           f'key={{source="{source}",target="{target}",kind="call",origin="source"}}\n')
+    excluded = check(ws, "json", 0, "--strict-waivers")
+    assert excluded["verdict"] == "PASS" and not excluded["findings"] and not excluded["coverage"]["gaps"]
+    exclusion, = excluded["coverage"]["exclusions"]
+    assert exclusion["code"] == "not-applicable-on-host" and target in exclusion["detail"], excluded
+    waiver, = excluded["waiver_counts"]
+    assert waiver["status"] == "not-applicable-on-host" and (waiver["observed"], waiver["allowed"], waiver["open"]) == (0, 1, 0)
+
+    # A host-inapplicable debt stays protected when its rule also names a portable target.
+    cfg = ws / "cratelens.toml"
+    cfg.write_text(cfg.read_text().replace(f'to=["{target}"]', f'to=["{target}", "std::mem::drop"]'))
+    mixed_targets = check(ws, "json", 0, "--strict-waivers")
+    assert mixed_targets["waiver_counts"][0]["status"] == "not-applicable-on-host", mixed_targets
+
+    src.write_text("pub mod first { pub fn a() { crate::second::b(); } }\n"
+                   "pub mod second { pub fn b() { crate::first::a(); } }\n", encoding="utf-8")
+    policy('[[rules.acyclic]]\nid="cycle"\nscope="module"\n')
+    cycle = check(ws, "sarif", 1)
+    validator.validate(cycle)
+    result, = cycle["runs"][0]["results"]
+    assert result["ruleId"] == "cycle"
+    assert {(loc["physicalLocation"]["artifactLocation"]["uri"], loc["physicalLocation"]["region"]["startLine"])
+            for loc in result["relatedLocations"]} == {("src/lib.rs", 1), ("src/lib.rs", 2)}, result
+
+
+def nested_uris(parent, validator):
+    repo = parent / "repo"
+    ws = repo / "components" / "engine"
+    for root in (repo, ws):
+        (root / "src").mkdir(parents=True)
+    (repo / "src/lib.rs").write_text("// Unrelated file at repository root.\n")
+    (ws / "src/lib.rs").write_text("pub fn blocked() {}\npub fn run() { blocked(); }\n")
+    (ws / "Cargo.toml").write_text('[package]\nname="nested"\nversion="0.1.0"\nedition="2024"\n')
+    rel = "components/engine/src/lib.rs"
+    (ws / "cratelens.toml").write_text(
+        'version=1\n[[rules.forbid]]\nid="call"\nfrom="nested::run"\nto=["nested::blocked"]\n'
+        f'[[limits.files]]\npath="{rel}"\nmax_lines=1\nseverity="warn"\n')
+    git(repo, "init", "-q")
+    git(repo, "add", ".")
+    sarif = check(ws, "sarif", 1)
+    validator.validate(sarif)
+    locations = {r["ruleId"]: r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+                 for r in sarif["runs"][0]["results"]}
+    assert locations == {"call": rel, "limits.file_lines": rel}, locations
+
+
+def main():
+    os.environ.setdefault("RUSTUP_TOOLCHAIN", subprocess.check_output(
+        ["rustup", "show", "active-toolchain"], cwd=ROOT, text=True).split()[0])
+    validator = schema()
+    with tempfile.TemporaryDirectory() as nested:
+        nested_uris(Path(nested), validator)
+    with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory(prefix="relocated check ") as b:
+        verdicts(Path(a) / "coverage", validator)
+        first = portable(Path(a), b"\n", validator)
+        other = portable(Path(b), b"\r\n", validator)
+        assert first == other, (first, other)
+    expected = ROOT / "tests/corpus/portable-report.json"
+    assert first == expected.read_text(encoding="utf-8").encode(), first
+    print("Portable JSON, text, Markdown, SARIF 2.1.0, coverage precedence and source hashes passed.")
+
+
+if __name__ == "__main__":
+    main()

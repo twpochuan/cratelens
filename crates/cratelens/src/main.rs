@@ -16,7 +16,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 const USAGE: &str = "Usage: cratelens check [--config FILE] [--profile NAME] [--target TRIPLE]
-                       [--features LIST] [--no-default-features | --all-features] [--strict-waivers] [--format text|json]
+                       [--features LIST] [--no-default-features | --all-features] [--strict-waivers] [--format text|json|markdown|sarif]
        cratelens init\n       cratelens doctor [--probe SOURCE]";
 
 fn main() -> ExitCode {

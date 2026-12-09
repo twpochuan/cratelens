@@ -63,3 +63,20 @@ pub(crate) fn reported(s: &str) -> Option<String> {
     };
     policy_path(&posix).then_some(posix)
 }
+
+// Git's prefix is relative to the repository root, even for nested Cargo workspaces.
+pub(crate) fn repository_prefix(workspace: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .current_dir(workspace)
+        .args(["rev-parse", "--show-prefix"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = std::str::from_utf8(&output.stdout)
+        .ok()?
+        .strip_suffix('\n')?;
+    let prefix = raw.strip_suffix('\r').unwrap_or(raw).trim_end_matches('/');
+    (prefix.is_empty() || policy_path(prefix)).then(|| prefix.to_owned())
+}

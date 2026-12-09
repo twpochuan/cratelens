@@ -59,6 +59,8 @@ pub(crate) enum Format {
     #[default]
     Text,
     Json,
+    Markdown,
+    Sarif,
 }
 
 impl Copy for Format {}
@@ -68,6 +70,8 @@ impl Format {
         match s {
             "text" => Some(Self::Text),
             "json" => Some(Self::Json),
+            "markdown" => Some(Self::Markdown),
+            "sarif" => Some(Self::Sarif),
             _ => None,
         }
     }
@@ -76,6 +80,7 @@ impl Format {
 #[derive(Default, Serialize)]
 pub(crate) struct Execution {
     pub checked_sha: Option<String>,
+    pub workspace_prefix: Option<String>,
     pub scenario: Option<String>,
     pub compiler: Option<Compiler>,
     pub configuration: Option<Configuration>,
@@ -181,8 +186,13 @@ impl Report {
     pub fn write(&self, format: Format, mut writer: impl Write) -> io::Result<()> {
         match format {
             Format::Text => render::text(self, writer),
-            Format::Json => {
-                serde_json::to_writer_pretty(&mut writer, self)?;
+            Format::Markdown => render::markdown(self, writer),
+            Format::Json | Format::Sarif => {
+                if format == Format::Json {
+                    serde_json::to_writer_pretty(&mut writer, self)?;
+                } else {
+                    serde_json::to_writer_pretty(&mut writer, &render::sarif(self))?;
+                }
                 writeln!(writer)
             }
         }

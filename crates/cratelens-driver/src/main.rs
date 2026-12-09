@@ -12,6 +12,7 @@ extern crate rustc_session;
 extern crate rustc_span;
 
 mod facts;
+mod inputs;
 mod macro_sites;
 mod paths;
 mod workspace;

@@ -226,7 +226,12 @@ def run(cli: Path):
         details = command([instrumented, "doctor"], workspace, env)
         assert str(selected) in details and "driver: compatible" in details, details
         for field in ("commit", "host"):
-            output = check(instrumented, workspace, {**env, "BOUNDARY_WRONG_ID": field}, 2)
+            mismatch = {**env, "BOUNDARY_WRONG_ID": field}
+            diagnosis = subprocess.run([instrumented, "doctor"], cwd=workspace, env=mismatch,
+                                       capture_output=True, text=True)
+            assert diagnosis.returncode == 2 and "expected " in diagnosis.stderr, diagnosis
+            assert host in diagnosis.stderr and "got " in diagnosis.stderr and "intentionally-different-" + field in diagnosis.stderr, diagnosis
+            output = check(instrumented, workspace, mismatch, 2)
             assert "toolchain_mismatch" in output and "intentionally-different-" + field in output, output
             assert not any(row["role"] == "driver" for row in records(log))
         selection(instrumented, workspace, env, log, host, generic, member)

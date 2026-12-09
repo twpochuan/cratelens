@@ -14,6 +14,7 @@ use std::process::{Command, ExitCode};
 
 #[derive(Serialize)]
 struct Unit {
+    reads: std::collections::BTreeMap<PathBuf, String>,
     package_dir: PathBuf,
     src: PathBuf,
     crate_name: String,
@@ -27,6 +28,7 @@ struct Unit {
 }
 
 struct Capture {
+    reads: crate::inputs::Inputs,
     macro_sites: MacroSites,
     paths: WorkspacePaths,
     package_dir: PathBuf,
@@ -37,6 +39,7 @@ struct Capture {
 impl Callbacks for Capture {
     fn config(&mut self, config: &mut rustc_interface::interface::Config) {
         self.macro_sites.observe(config);
+        self.reads.install(config);
     }
     fn after_analysis<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
         let Some(src) = tcx
@@ -54,6 +57,7 @@ impl Callbacks for Capture {
         let missing_macros = self.macro_sites.unmatched(collector.macro_call_sites());
         collector.references.sort();
         self.unit = Some(Unit {
+            reads: Default::default(),
             package_dir: self.package_dir.clone(),
             src,
             crate_name: tcx.crate_name(LOCAL_CRATE).to_string(),
@@ -128,6 +132,7 @@ pub(crate) fn compile(rustc: &str, arguments: &[String]) -> ExitCode {
         }
     };
     let mut capture = Capture {
+        reads: Default::default(),
         macro_sites: MacroSites::default(),
         paths,
         package_dir,
@@ -143,8 +148,11 @@ pub(crate) fn compile(rustc: &str, arguments: &[String]) -> ExitCode {
     let status =
         rustc_driver::catch_with_exit_code(|| rustc_driver::run_compiler(&args, &mut capture));
     if status == ExitCode::SUCCESS
-        && let Some(unit) = capture.unit
-        && let Err(error) = publish(&facts_dir, unit)
+        && let Some(mut unit) = capture.unit
+        && let Err(error) = {
+            unit.reads = capture.reads.take();
+            publish(&facts_dir, unit)
+        }
     {
         // Cargo still reports its successful artifact. The launcher detects the missing fact.
         eprintln!("could not publish workspace fact: {error}");

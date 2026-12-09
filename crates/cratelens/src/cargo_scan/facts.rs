@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
 struct Unit {
+    reads: BTreeMap<PathBuf, String>,
     package_dir: PathBuf,
     src: PathBuf,
     crate_name: String,
@@ -170,6 +171,72 @@ fn valid_reference(r: &Reference) -> bool {
         && r.file.as_bytes().get(1..3) != Some(b":/")
 }
 
+fn trusted_inputs(
+    unit: &Unit,
+    root: &Path,
+    build: &Path,
+) -> Result<Vec<crate::report::Input>, String> {
+    use sha2::{Digest, Sha256};
+    let mut includes_crate_root = false;
+    let mut inputs = Vec::new();
+    for (original, expected) in &unit.reads {
+        if !original.is_absolute()
+            || expected.len() != 64
+            || !expected
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("invalid compiler input identity".into());
+        }
+        let canonical = original
+            .canonicalize()
+            .map_err(|_| "cannot locate a compiler input")?;
+        includes_crate_root |= canonical == unit.src;
+        let label = crate::workspace_paths::relative(root, &canonical)
+            .or_else(|| expected_input_label(&canonical, build, expected))
+            .ok_or("unrepresentable compiler input path")?;
+        let mut file =
+            fs::File::open(original).map_err(|e| format!("read compiler input {label}: {e}"))?;
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return Err(format!("compiler input {label} is not a regular file"));
+        }
+        let mut hash = Sha256::new();
+        io::copy(&mut file, &mut hash).map_err(|e| format!("hash compiler input {label}: {e}"))?;
+        if format!("{:x}", hash.finalize()) != *expected {
+            return Err(format!("compiler input {label} changed since compilation"));
+        }
+        inputs.push(crate::report::Input {
+            file: label,
+            sha256: expected.clone(),
+        });
+    }
+    if !includes_crate_root {
+        return Err("unit is missing its crate-root read evidence".into());
+    }
+    Ok(inputs)
+}
+
+fn expected_input_label(path: &Path, build: &Path, digest: &str) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    // Cargo places generated sources in build/<package>-<hash>/out. Avoid
+    // publishing the runner checkout or ephemeral target directory in reports.
+    if let Ok(relative) = path.strip_prefix(build) {
+        let parts: Vec<_> = relative.iter().collect();
+        if let Some(i) = parts
+            .windows(3)
+            .position(|w| w[0] == "build" && w[2] == "out")
+        {
+            let package = parts[i + 1].to_str()?.rsplit_once('-')?.0;
+            let tail: PathBuf = parts[i + 3..].iter().collect();
+            return Some(format!(
+                "@generated/{package}/{}",
+                crate::workspace_paths::portable(&tail)?
+            ));
+        }
+    }
+    Some(format!("@external/{digest}/{name}"))
+}
+
 pub(super) fn reconcile(
     build: Build,
     packages: &BTreeMap<String, Package>,
@@ -177,8 +244,10 @@ pub(super) fn reconcile(
     build_dir: &Path,
     triple: &str,
     tc: &Toolchain,
+    root: &Path,
 ) -> Scan {
     let mut scan = Scan {
+        inputs: Vec::new(),
         refs: Vec::new(),
         gaps: build.gaps,
         units: Vec::new(),
@@ -214,12 +283,6 @@ pub(super) fn reconcile(
             .extend(artifact.features.iter().map(String::as_str));
         match take_unit(&mut pool, artifact, package, &build_dir, triple) {
             Ok(mut unit) => {
-                if unit.unattributed_references != 0 {
-                    scan.gaps.push(format!(
-                        "driver_io_error: {label}: {} direct references could not be resolved or attributed to a workspace location",
-                        unit.unattributed_references
-                    ));
-                }
                 let normalized = unit.refs.iter_mut().all(|r| {
                     if let Some(path) = crate::workspace_paths::reported(&r.file) {
                         r.file = path;
@@ -228,6 +291,21 @@ pub(super) fn reconcile(
                         false
                     }
                 });
+                match trusted_inputs(&unit, root, &build_dir) {
+                    Ok(inputs) => scan.inputs.extend(inputs),
+                    Err(reason) => {
+                        scan.gaps
+                            .push(format!("driver_io_error: {label}: {reason}"));
+                        scan.units.push(label);
+                        continue;
+                    }
+                }
+                if unit.unattributed_references != 0 {
+                    scan.gaps.push(format!(
+                        "driver_io_error: {label}: {} direct references could not be resolved or attributed to a workspace location",
+                        unit.unattributed_references
+                    ));
+                }
                 if normalized && unit.refs.iter().all(valid_reference) {
                     scan.refs.extend(unit.refs);
                 } else {
@@ -275,9 +353,63 @@ pub(super) fn reconcile(
                 .push("uncovered_cfg: no workspace compilation units in this configuration".into());
         }
     }
+    scan.inputs.sort();
+    scan.inputs.dedup();
     scan.gaps.sort();
     scan.gaps.dedup();
     scan.units.sort();
     scan.units.dedup();
     scan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn crate_root_and_every_input_bind_the_unit_to_the_bytes_read() {
+        let run = super::super::RunDir::create().unwrap();
+        let root = run.0.join("checkout");
+        let build = run.0.join("target");
+        fs::create_dir(&root).unwrap();
+        let src = root.join("lib.rs");
+        let generated = build.join("debug/build/fixture-1a2b3c/out/bytes.dat");
+        fs::create_dir_all(generated.parent().unwrap()).unwrap();
+        fs::write(&src, b"pub fn clean() {}\r\n").unwrap();
+        fs::write(&generated, [0, 255, 13, 10]).unwrap();
+        let mut unit = Unit {
+            reads: BTreeMap::new(),
+            package_dir: root.clone(),
+            src: src.canonicalize().unwrap(),
+            crate_name: "fixture".into(),
+            test: false,
+            extra_filename: String::new(),
+            target_triple: None,
+            compiler_id: "test".into(),
+            host: "test".into(),
+            unattributed_references: 0,
+            refs: vec![],
+        };
+        assert!(trusted_inputs(&unit, &root, &build).is_err());
+        for p in [&src, &generated] {
+            unit.reads.insert(
+                p.clone(),
+                format!("{:x}", Sha256::digest(fs::read(p).unwrap())),
+            );
+        }
+        let inputs = trusted_inputs(&unit, &root, &build.canonicalize().unwrap()).unwrap();
+        assert!(inputs.iter().any(|i| i.file == "lib.rs"));
+        assert!(
+            inputs
+                .iter()
+                .any(|i| i.file == "@generated/fixture/bytes.dat")
+        );
+        fs::write(&generated, [0, 255, 10]).unwrap();
+        assert!(
+            trusted_inputs(&unit, &root, &build.canonicalize().unwrap())
+                .unwrap_err()
+                .contains("changed since compilation")
+        );
+    }
 }

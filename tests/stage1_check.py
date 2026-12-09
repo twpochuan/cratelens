@@ -120,6 +120,8 @@ reason = "Use the approved entry point."
     check(ws, status=0, verdict="PASS")
     policy.write_text(template.replace("SCOPE","restricted") + "[[rules.forbid]]\nid='direct'\nfrom='app'\nto=['store']\n", encoding="utf-8")
     check(ws, status=3, verdict="CONFIG_ERROR")
+    policy.write_text("version = ]", encoding="utf-8")
+    check(ws, status=3, verdict="CONFIG_ERROR")
     policy.write_text("version = 1\nunsupported = true", encoding="utf-8")
     check(ws, status=3, verdict="CONFIG_ERROR")
     if lock.read_bytes() != original_lock:

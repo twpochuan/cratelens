@@ -1,3 +1,4 @@
+mod cache;
 mod facts;
 mod metadata;
 pub(crate) use metadata::selected_metadata;
@@ -15,6 +16,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 
 pub(crate) struct Scan {
+    pub inputs: Vec<crate::report::Input>,
     pub refs: Vec<Reference>,
     pub gaps: Vec<String>,
     pub units: Vec<String>,
@@ -389,8 +391,14 @@ fn collect(mut command: Command) -> Result<CargoResult, Error> {
     })
 }
 
-fn build(root: &Path, s: &Selection, tc: &Toolchain, run: &RunDir) -> Result<Build, Error> {
-    let command = || check_command(root, s, tc, &run.0.join("build"), &run.0.join("facts"));
+fn build(
+    root: &Path,
+    s: &Selection,
+    tc: &Toolchain,
+    run: &RunDir,
+    build_dir: &Path,
+) -> Result<Build, Error> {
+    let command = || check_command(root, s, tc, build_dir, &run.0.join("facts"));
     // Let Cargo resolve its configured lock (including inherited or included config) read-only.
     let mut locked = command()?;
     locked.arg("--locked");
@@ -450,15 +458,63 @@ pub(crate) fn scan(root: &Path, selection: &Selection, tc: &Toolchain) -> Result
     let facts_dir = run.0.join("facts");
     fs::create_dir(&facts_dir)
         .map_err(|e| Error::Incomplete(format!("driver_io_error: create facts directory: {e}")))?;
-    // A fresh isolated build ensures Cargo cannot skip a required wrapper invocation for lack of matching facts.
-    let build_dir = run.0.join("build");
-    let build = build(root, selection, tc, &run)?;
+    let cache = cache::Cache::open(root, selection, tc);
+    let mut build_dir = run.0.join("build");
+    if let Some(c) = &cache
+        && clear_workspace_products(root, &packages, selection, tc, &c.build, &run)
+    {
+        build_dir = c.build.clone();
+    }
+    let build = build(root, selection, tc, &run, &build_dir)?;
     Ok(facts::reconcile(
         build,
         &packages,
         &facts_dir,
         &build_dir,
-        selection.target.as_ref().unwrap_or(&tc.host),
+        selection.target.as_deref().unwrap_or(&tc.host),
         tc,
+        root,
     ))
+}
+
+// Outside workspaces Cargo keeps responsibility for dependency freshness. Only
+// member products are removed; all facts in this invocation must come from its own driver.
+fn clear_workspace_products(
+    root: &Path,
+    packages: &BTreeMap<String, Package>,
+    selection: &Selection,
+    tc: &Toolchain,
+    build_dir: &Path,
+    run: &RunDir,
+) -> bool {
+    if !build_dir.exists() {
+        return true;
+    }
+    let command = || {
+        let mut cmd = cargo();
+        cmd.current_dir(root)
+            .arg("clean")
+            .arg("--profile")
+            .arg(&selection.profile)
+            .arg("--target-dir")
+            .arg(build_dir)
+            .arg("--target")
+            .arg(selection.target.as_deref().unwrap_or(&tc.host))
+            .env("CARGO_BUILD_BUILD_DIR", build_dir);
+        for p in packages.values() {
+            cmd.arg("-p").arg(&p.name);
+        }
+        cmd
+    };
+    let Ok(o) = command().arg("--locked").output() else {
+        return false;
+    };
+    if o.status.success() {
+        return true;
+    }
+    missing_lock_message(&String::from_utf8_lossy(&o.stderr))
+        && command()
+            .env("CARGO_RESOLVER_LOCKFILE_PATH", run.0.join("Cargo.lock"))
+            .output()
+            .is_ok_and(|res| res.status.success())
 }

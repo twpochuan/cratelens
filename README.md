@@ -7,8 +7,8 @@ CrateLens is in early development at **0.1.0**. The CLI design has four commands
 | Command | Purpose |
 |---|---|
 | `doctor` | Inspect the toolchain and driver. The working `--probe` option resolves statically identifiable calls in a Rust source file. |
-| `check` | Check direct forbidden references for one Cargo profile, target and feature selection. |
-| `init` | Print a proposed project policy for review (planned). |
+| `check` | Check a Cargo workspace under one profile, target and feature selection. |
+| `init` | Write a proposed policy and observed allowances to standard output for review. |
 | `diff` | Compare reports from two revisions (planned). |
 
 The planned native releases target Apple Silicon macOS (`aarch64-apple-darwin`), Linux x86_64 and ARM64 (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`), and Windows x86_64 MSVC (`x86_64-pc-windows-msvc`). Apple Silicon is the only supported Mac architecture. The initial CI exercises the macOS, Linux x86_64 and Windows launchers. [Product requirements and version policy](docs/REQUIREMENTS.md) · [Qualification corpus](docs/CORPUS.md)
@@ -53,6 +53,14 @@ reason = "Access storage through the adapter."
 
 Run `cratelens check --config cratelens.toml`. For another build configuration, use options such as `--profile release --no-default-features --features app/persistence` or `--target <triple>`. An exact Rust path selects one name. A terminal `::**` includes the named module and its descendants.
 
-The text report identifies the selected build and the workspace-relative file, line and column of each confirmed violation. Exit 0 means the configured check passed, 1 means a violation, 2 means required evidence was incomplete, and 3 means the configuration was invalid. A bare check with complete evidence and no policy reports `OBSERVED`. This first slice supports `forbid` and text output. Each run uses a fresh analysis target directory, so budget for a Cargo check even when the original workspace build is warm. Existing Cargo lockfiles are read with `--locked`; a workspace without a lockfile resolves dependencies in a temporary directory. The checker loads the sibling driver against the selected native compiler. A custom compiler frontend that could change compilation flags yields `INCOMPLETE`.
+Select `--format text|json|markdown|sarif` for the same verdict. The JSON includes compiler identity, checked Git revision when available, observed units, input digests, coverage and confirmed findings. Exit 0 means `PASS` or unconfigured `OBSERVED`, 1 means `VIOLATION`, 2 means `INCOMPLETE`, and 3 means `CONFIG_ERROR`. Incomplete evidence takes precedence over a violation and the report preserves confirmed findings from other units.
+
+Use `cratelens init` to print a TOML proposal, inspect it and save it as your policy. A configuration can enforce layer direction, module ownership and allowlists, cycles, gateways (including unsafe or FFI), permitted producers of a type and public API exposure. Optional manifest and file limits cover dependency declarations, package sources, build scripts and tracked file lengths. The [policy reference and examples](docs/REQUIREMENTS.md#4-policy-semantics) describe the settings.
+
+Each waiver applies to a rule, configuration, evidence key and occurrence count. Moving a call within its source definition preserves its allowance. Adding a second occurrence can still fail the check. Use `--strict-waivers` to block on surplus allowances when coverage is complete.
+
+## Build cost
+
+Each check recompiles selected workspace units and verifies the bytes the compiler read. Cargo can reuse dependency artifacts between checks of the same Git checkout, revision and build configuration. The shared cache retains up to 1 GiB between runs. A running build can temporarily exceed that size. Set `CRATELENS_CACHE_DIR` to choose its parent directory. Unavailable or busy caches use a disposable build directory. Existing Cargo lockfiles are read with `--locked`. A workspace without a lockfile resolves dependencies in a temporary directory.
 
 Licensed under [the Apache License, Version 2.0](LICENSE).
