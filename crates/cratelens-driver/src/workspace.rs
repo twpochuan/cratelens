@@ -1,4 +1,5 @@
 use crate::facts::{Collector, Reference};
+use crate::macro_sites::MacroSites;
 use crate::paths::WorkspacePaths;
 use rustc_driver::{Callbacks, Compilation};
 use rustc_hir::def_id::LOCAL_CRATE;
@@ -26,6 +27,7 @@ struct Unit {
 }
 
 struct Capture {
+    macro_sites: MacroSites,
     paths: WorkspacePaths,
     package_dir: PathBuf,
     explicit_target: bool,
@@ -33,6 +35,9 @@ struct Capture {
 }
 
 impl Callbacks for Capture {
+    fn config(&mut self, config: &mut rustc_interface::interface::Config) {
+        self.macro_sites.observe(config);
+    }
     fn after_analysis<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
         let Some(src) = tcx
             .sess
@@ -45,6 +50,7 @@ impl Callbacks for Capture {
         };
         let mut collector = Collector::new(tcx, &mut self.paths);
         tcx.hir_walk_toplevel_module(&mut collector);
+        let missing_macros = self.macro_sites.unmatched(collector.macro_call_sites());
         collector.references.sort();
         self.unit = Some(Unit {
             package_dir: self.package_dir.clone(),
@@ -58,7 +64,7 @@ impl Callbacks for Capture {
             compiler_id: env!("CRATELENS_RUSTC_COMMIT"),
             host: env!("CRATELENS_RUSTC_HOST"),
             refs: collector.references,
-            unattributed_references: collector.unattributed,
+            unattributed_references: collector.unattributed + missing_macros,
         });
         Compilation::Continue
     }
@@ -121,6 +127,7 @@ pub(crate) fn compile(rustc: &str, arguments: &[String]) -> ExitCode {
         }
     };
     let mut capture = Capture {
+        macro_sites: MacroSites::default(),
         paths,
         package_dir,
         explicit_target: arguments

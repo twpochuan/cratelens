@@ -97,6 +97,38 @@ fn driver_command(sysroot: &Path) -> Result<Command, String> {
     Ok(command)
 }
 
+// A configured compiler frontend can add flags before invoking rustc. The driver
+// cannot reproduce those semantics by forwarding its original Cargo arguments.
+fn cargo_compiler_is_native(compiler: &Path, sysroot: &Path) -> bool {
+    let expected = sysroot
+        .join("bin")
+        .join(format!("rustc{}", env::consts::EXE_SUFFIX));
+    let Ok(expected) = expected.canonicalize() else {
+        return false;
+    };
+    let executable = if compiler.components().count() == 1 {
+        let Some(path) = env::var_os("PATH") else {
+            return false;
+        };
+        env::split_paths(&path).find_map(|dir| {
+            let candidate = dir.join(compiler);
+            #[cfg(windows)]
+            let candidate = if candidate.extension().is_none() {
+                candidate.with_extension("exe")
+            } else {
+                candidate
+            };
+            candidate.is_file().then_some(candidate)
+        })
+    } else {
+        Some(compiler.to_owned())
+    };
+    executable
+        .and_then(|file| file.canonicalize().ok())
+        .as_ref()
+        == Some(&expected)
+}
+
 pub(crate) fn wrap(args: &[OsString]) -> ExitCode {
     let Some((compiler, flags)) = args.split_first() else {
         eprintln!("missing Cargo compiler argument");
@@ -116,6 +148,13 @@ pub(crate) fn wrap(args: &[OsString]) -> ExitCode {
             eprintln!("missing analysis sysroot");
             return ExitCode::from(2);
         };
+        if !cargo_compiler_is_native(Path::new(compiler), Path::new(&sysroot)) {
+            eprintln!(
+                "cratelens toolchain_mismatch: Cargo selected compiler {} outside the verified native compiler path",
+                Path::new(compiler).display()
+            );
+            return ExitCode::from(2);
+        }
         let mut command = match driver_command(Path::new(&sysroot)) {
             Ok(command) => command,
             Err(error) => {

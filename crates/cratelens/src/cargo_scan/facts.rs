@@ -216,7 +216,7 @@ pub(super) fn reconcile(
             Ok(unit) => {
                 if unit.unattributed_references != 0 {
                     scan.gaps.push(format!(
-                        "driver_io_error: {label}: {} references lack a workspace position",
+                        "driver_io_error: {label}: {} direct references could not be resolved or attributed to a workspace location",
                         unit.unattributed_references
                     ));
                 }

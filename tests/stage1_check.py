@@ -52,6 +52,36 @@ reason = "Use the approved entry point."
     sites = {(int(line), dest) for file,line,column,dest in rows if file == "app/src/restricted.rs" and int(column) >= 1}
     if not expected <= sites or any(file != "app/src/restricted.rs" for file, *_ in rows):
         raise AssertionError(f"missing {expected - sites}\n" + "\n".join(result))
+    def exact_rule(source, target):
+        policy.write_text(
+            f'version = 1\n[[rules.forbid]]\nid = "direct"\nfrom = "{source}"\nto = ["{target}"]\n',
+            encoding="utf-8",
+        )
+
+    exact_rule("app::macro_sites::**", "app::macro_sites::site_probe")
+    macros = check(ws, status=1, verdict="VIOLATION")
+    macro_rows = {int(m[2]) for row in macros if (m := LOCATION.match(row))
+                  and m[1] == "app/src/macro_sites.rs" and m[4] == "app::macro_sites::site_probe"}
+    assert {7, 11} <= macro_rows, macros
+    macro_file = ws / "app/src/macro_sites.rs"
+    original_macro_source = macro_file.read_bytes()
+    with macro_file.open("ab") as file:
+        file.write(b"\nsite_probe!(empty);\n")
+    partial = check(ws, status=2, verdict="INCOMPLETE")
+    assert "driver_io_error" in "\n".join(partial) and any(LOCATION.match(row) for row in partial), partial
+    macro_file.write_bytes(original_macro_source)
+    exact_rule("app::macro_sites::lexical", "std::mem::drop")
+    lexical = check(ws, status=1, verdict="VIOLATION")
+    assert any(row.startswith("app/src/macro_sites.rs:18:") and "core::mem::drop" in row
+               for row in lexical), lexical
+    exact_rule("app::macro_sites::glob", "std::mem::drop")
+    glob = check(ws, status=1, verdict="VIOLATION")
+    assert any(row.startswith("app/src/macro_sites.rs:28:") and "core::mem::drop" in row
+               for row in glob), glob
+    exact_rule("app::macro_sites::shadowed", "std::mem::drop")
+    check(ws, status=0, verdict="PASS")
+    exact_rule("app::macro_sites::explicit_core", "std::mem::drop")
+    check(ws, status=0, verdict="PASS")
     policy.write_text(template.replace("SCOPE","restricted") + "[[rules.forbid]]\nid='direct'\nfrom='app'\nto=['store']\n", encoding="utf-8")
     check(ws, status=3, verdict="CONFIG_ERROR")
     policy.write_text("version = 1\nunsupported = true", encoding="utf-8")

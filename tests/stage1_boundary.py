@@ -24,6 +24,8 @@ def proxy(role, args):
     if role in {"generic-wrapper", "workspace-wrapper"}:
         event(role=role, args=args)
         return subprocess.call(args)
+    if role == "selected-rustc":
+        return subprocess.call([os.environ["BOUNDARY_NATIVE_RUSTC"], "--cfg", "chosen_by_compiler", *args])
     if role == "cargo-proxy":
         result = subprocess.run([os.environ["BOUNDARY_CARGO"], *args], stdout=subprocess.PIPE)
         if "check" in args:
@@ -246,8 +248,25 @@ def run(cli: Path):
         assert "compile_failed" in output and "withheld" in output, output
         assert any(row["role"] == "cargo" and row["status"] != 0 for row in records(log))
 
+        (workspace / "withheld" / "src" / "lib.rs").write_text("pub fn healthy() {}\n")
+        (workspace / "app" / "src" / "lib.rs").write_text(
+            "pub fn selected() { #[cfg(chosen_by_compiler)] external::blocked(); }\n"
+        )
+        frontend = temp / ("selected-rustc" + EXE)
+        copy_or_link(shim, frontend)
+        config = workspace / ".cargo" / "config.toml"
+        config.write_text("[build]\nrustc = " + json.dumps(str(frontend)) + "\n", encoding="utf-8")
+        custom = {**env, "BOUNDARY_NATIVE_RUSTC": env["RUSTC"]}
+        del custom["RUSTC"]
+        assert "chosen_by_compiler" in command([frontend, "--print", "cfg"], workspace, custom).splitlines()
+        output = check(instrumented, workspace, custom, 2)
+        assert "toolchain_mismatch" in output, output
+        config.unlink()
+
         driver_shim.unlink()
         check(instrumented, workspace, env, 3, "--all-features", "--features", "switch")
+        check(instrumented, workspace, env, 3, "--features", "missing_feature")
+        check(instrumented, workspace, env, 3, "--profile", "missing_profile")
     print("Verified compiler identity, wrapper isolation, selection and mixed coverage.")
 
 

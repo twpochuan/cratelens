@@ -124,6 +124,11 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
             Err(e) => return reject("CONFIG_ERROR", e, 3),
         }
     };
+    match cargo_scan::validate_selection(&root, &opts.selection) {
+        Ok(()) => {}
+        Err(cargo_scan::Error::Config(e)) => return reject("CONFIG_ERROR", e, 3),
+        Err(cargo_scan::Error::Incomplete(e)) => return reject("INCOMPLETE", e, 2),
+    }
     let toolchain = match Toolchain::discover().and_then(|toolchain| {
         toolchain.check_driver()?;
         Ok(toolchain)
