@@ -1,7 +1,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -119,22 +119,52 @@ fn native_compiler(sysroot: &Path) -> PathBuf {
         .join(format!("rustc{}", env::consts::EXE_SUFFIX))
 }
 
-// rustup installs its rustc proxy as a symlink or hard link to the rustup binary.
-// Check the actual file and selected toolchain once before spawning Cargo.
-pub(crate) fn rustup_proxy(sysroot: &Path) -> Option<PathBuf> {
-    let rustup = executable(Path::new("rustup"))?;
-    let proxy = rustup.with_file_name(format!("rustc{}", env::consts::EXE_SUFFIX));
-    if !same_file::is_same_file(&proxy, &rustup).unwrap_or(false) {
-        return None;
+// Image builders can turn rustup's hard links into separate regular files.
+fn same_executable(left: &Path, right: &Path) -> io::Result<bool> {
+    if same_file::is_same_file(left, right)? {
+        return Ok(true);
+    }
+    let mut left = fs::File::open(left)?;
+    let mut right = fs::File::open(right)?;
+    let mut remaining = left.metadata()?.len();
+    if remaining != right.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut a, mut b) = ([0; 16384], [0; 16384]);
+    while remaining > 0 {
+        let size = remaining.min(a.len() as u64) as usize;
+        left.read_exact(&mut a[..size])?;
+        right.read_exact(&mut b[..size])?;
+        if a[..size] != b[..size] {
+            return Ok(false);
+        }
+        remaining -= size as u64;
+    }
+    Ok(true)
+}
+
+// Only admit a rustc proxy if it is rustup itself and selects this same compiler.
+pub(crate) fn rustup_proxy(sysroot: &Path) -> Result<PathBuf, String> {
+    let rustup = executable(Path::new("rustup")).ok_or("rustup absent from PATH")?;
+    let proxy = executable(Path::new("rustc")).ok_or("rustc absent from PATH")?;
+    if !same_executable(&proxy, &rustup).map_err(|e| e.to_string())? {
+        return Err(format!(
+            "{} differs from {}",
+            proxy.display(),
+            rustup.display()
+        ));
     }
     let selected = output_text(
         Command::new(&rustup).args(["which", "rustc"]),
         "locate rustup compiler",
-    )
-    .ok()?;
-    same_file::is_same_file(selected, native_compiler(sysroot))
-        .unwrap_or(false)
-        .then_some(proxy)
+    )?;
+    if !same_file::is_same_file(&selected, native_compiler(sysroot)).unwrap_or(false) {
+        return Err(format!(
+            "rustup at {} selected {selected}",
+            rustup.display()
+        ));
+    }
+    Ok(proxy)
 }
 
 // Other frontends may inject flags. Replaying their original Cargo arguments
@@ -171,9 +201,14 @@ pub(crate) fn wrap(args: &[OsString]) -> ExitCode {
             return ExitCode::from(2);
         };
         if !cargo_compiler_is_native(Path::new(compiler), Path::new(&sysroot)) {
+            let actual = executable(Path::new(compiler)).unwrap_or_else(|| compiler.into());
+            let proof = env::var_os("CRATELENS_PROXY_DIAGNOSTIC").unwrap_or_default();
             eprintln!(
-                "cratelens toolchain_mismatch: Cargo selected compiler {} outside the verified native compiler path",
-                Path::new(compiler).display()
+                "cratelens toolchain_mismatch: Cargo selected {} ({}), expected {}. {}",
+                Path::new(compiler).display(),
+                actual.display(),
+                native_compiler(Path::new(&sysroot)).display(),
+                proof.to_string_lossy()
             );
             return ExitCode::from(2);
         }

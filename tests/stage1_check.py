@@ -46,6 +46,16 @@ reason = "Use the approved entry point."
     check(ws, "--config", policy.name, status=0, verdict="PASS")
     # Cargo also accepts the rustup-managed compiler by its bare executable name.
     check(ws, status=0, verdict="PASS", env={**os.environ, "RUSTC": "rustc"})
+    # Hosted images may install the proxy as a copy and keep rustup elsewhere on PATH.
+    proxy_dir = root / "copied compiler"
+    proxy_dir.mkdir()
+    proxy = proxy_dir / ("rustc.exe" if os.name == "nt" else "rustc")
+    rustup = Path(shutil.which("rustup"))
+    shutil.copy2(rustup, proxy)
+    assert not proxy.samefile(rustup)
+    check(ws, status=0, verdict="PASS", env={
+        **os.environ, "PATH": str(proxy_dir) + os.pathsep + os.environ["PATH"], "RUSTC": "rustc",
+    })
     policy.write_text(template.replace("SCOPE", "restricted"), encoding="utf-8")
     result = check(ws, status=1, verdict="VIOLATION")
     rows = [m.groups() for line in result if (m := LOCATION.match(line))]

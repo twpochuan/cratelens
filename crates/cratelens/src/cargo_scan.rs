@@ -313,8 +313,17 @@ fn check_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command.env_remove("CRATELENS_RUSTUP_PROXY");
-    if let Some(proxy) = crate::launcher::rustup_proxy(&tc.sysroot) {
-        command.env("CRATELENS_RUSTUP_PROXY", proxy);
+    command.env_remove("CRATELENS_PROXY_DIAGNOSTIC");
+    match crate::launcher::rustup_proxy(&tc.sysroot) {
+        Ok(proxy) => {
+            command.env("CRATELENS_RUSTUP_PROXY", &proxy).env(
+                "CRATELENS_PROXY_DIAGNOSTIC",
+                format!("verified proxy {}", proxy.display()),
+            );
+        }
+        Err(detail) => {
+            command.env("CRATELENS_PROXY_DIAGNOSTIC", detail);
+        }
     }
     feature_args(&mut command, s);
     Ok(command)
