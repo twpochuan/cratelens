@@ -28,6 +28,23 @@ pub(crate) struct Reference {
     pub upstream: Vec<(String, String)>,
 }
 
+impl Reference {
+    pub(crate) fn location(&self) -> Location {
+        Location {
+            file: self.file.clone(),
+            line: self.line,
+            column: self.column,
+            message: String::new(),
+        }
+    }
+    pub(crate) fn is_dependency(&self) -> bool {
+        !matches!(
+            self.kind.as_str(),
+            "construct" | "module" | "definition" | "api" | "api_hidden" | "unsafe" | "ffi"
+        )
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Rule {
     pub id: String,
@@ -78,12 +95,7 @@ pub(crate) fn direct(rules: &[Rule], refs: &[Reference]) -> Vec<Finding> {
                     reason: rule.reason.clone(),
                     via: r.via.clone(),
                     severity: Severity::Error,
-                    location: Some(Location {
-                        file: r.file.clone(),
-                        line: r.line,
-                        column: r.column,
-                        message: String::new(),
-                    }),
+                    location: Some(r.location()),
                     ..Default::default()
                 });
             }

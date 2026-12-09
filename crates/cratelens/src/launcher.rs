@@ -158,7 +158,7 @@ fn same_executable(left: &Path, right: &Path) -> io::Result<bool> {
 // Homebrew wraps each rustup entry point separately. Match its complete two-line
 // launcher and literal paths before treating the inner executable as a proxy.
 fn homebrew_launcher(script: &Path, name: &str) -> Option<(String, PathBuf)> {
-    let script = script.canonicalize().ok()?;
+    let script = crate::workspace_paths::canonical(script).ok()?;
     if script.metadata().ok()?.len() > 4096 {
         return None;
     }

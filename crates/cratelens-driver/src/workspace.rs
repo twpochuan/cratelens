@@ -1,6 +1,6 @@
 use crate::facts::{Collector, Reference};
 use crate::macro_sites::MacroSites;
-use crate::paths::WorkspacePaths;
+use crate::workspace_paths::{WorkspacePaths, canonical};
 use rustc_driver::{Callbacks, Compilation};
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_interface::interface::Compiler;
@@ -42,13 +42,7 @@ impl Callbacks for Capture {
         self.reads.install(config);
     }
     fn after_analysis<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
-        let Some(src) = tcx
-            .sess
-            .io
-            .input
-            .opt_path()
-            .and_then(|p| p.canonicalize().ok())
-        else {
+        let Some(src) = tcx.sess.io.input.opt_path().and_then(|p| canonical(p).ok()) else {
             return Compilation::Continue;
         };
         let mut collector = Collector::new(tcx, &mut self.paths);
@@ -100,7 +94,7 @@ fn publish(dir: &Path, unit: Unit) -> io::Result<()> {
 fn directory(variable: &'static str) -> io::Result<PathBuf> {
     let path =
         env::var_os(variable).ok_or_else(|| io::Error::other(format!("missing {variable}")))?;
-    Path::new(&path).canonicalize()
+    canonical(Path::new(&path))
 }
 
 pub(crate) fn compile(rustc: &str, arguments: &[String]) -> ExitCode {

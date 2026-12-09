@@ -1,4 +1,4 @@
-use crate::report::{self, Compiler, Configuration, Diagnostic, Finding, Format, Report};
+use crate::report::{Compiler, Configuration, Diagnostic, Finding, Format, Report};
 use crate::{
     cargo_scan, judge,
     launcher::Toolchain,
@@ -10,14 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-#[derive(Debug)]
-pub(crate) struct Selection {
-    pub profile: String,
-    pub target: Option<String>,
-    pub features: Vec<String>,
-    pub all_features: bool,
-    pub no_default_features: bool,
-}
+use crate::selection::Selection;
 
 #[derive(Debug)]
 struct Options {
@@ -125,22 +118,29 @@ fn diagnose(report: &mut Report, error: cargo_scan::Error) {
 struct Analysis {
     report: Report,
     draft: Vec<waivers::Waiver>,
+    observed_refs: Vec<judge::Reference>,
     scenario: String,
 }
 
-fn analyze(root: &Path, options: &Options, mut policy: Option<&mut Policy>) -> Analysis {
+fn analyze(
+    root: &Path,
+    options: &Options,
+    mut policy: Option<&mut Policy>,
+    observe_modules: bool,
+) -> Analysis {
     let mut report = Report {
         gating: policy.is_some(),
         ..Default::default()
     };
-    report.execution.checked_sha = report::checked_sha(root);
-    report.execution.workspace_prefix = crate::workspace_paths::repository_prefix(root);
+    report.execution.checked_sha = crate::repository::checked_sha(root);
+    report.execution.workspace_prefix = crate::repository::prefix(root);
     if let Some(p) = policy.as_ref() {
         report.rule_ids = p.ids.clone();
     }
     let mut state = Analysis {
         report,
         draft: Vec::new(),
+        observed_refs: Vec::new(),
         scenario: String::new(),
     };
     let r = &mut state.report;
@@ -234,6 +234,9 @@ fn analyze(root: &Path, options: &Options, mut policy: Option<&mut Policy>) -> A
                     raw.extend(p.health(&scan.refs));
                 }
             }
+            if observe_modules {
+                state.observed_refs = scan.refs;
+            }
         }
     }
     if let Some(p) = policy {
@@ -301,7 +304,7 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
         }
     };
     let report = match prepare(&opts) {
-        Ok((root, mut p)) => analyze(&root, &opts, p.as_mut()).report,
+        Ok((root, mut p)) => analyze(&root, &opts, p.as_mut(), false).report,
         Err(e) => {
             let mut r = Report::default();
             diagnose(&mut r, e);
@@ -311,7 +314,7 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
     emit(report, opts.format)
 }
 
-pub(crate) fn init() -> ExitCode {
+pub(crate) fn init(strict_deps: bool) -> ExitCode {
     let opts = options(&[]).expect("default options");
     let (root, mut p) = match prepare(&opts) {
         Ok(input) => input,
@@ -323,7 +326,8 @@ pub(crate) fn init() -> ExitCode {
             return ExitCode::from(r.exit_code);
         }
     };
-    let mut analysis = analyze(&root, &opts, p.as_mut());
+    let fresh = p.is_none();
+    let mut analysis = analyze(&root, &opts, p.as_mut(), fresh);
     analysis.report.finish();
     if analysis.report.exit_code > 1 {
         let _ = analysis.report.write(Format::Text, io::stderr().lock());
@@ -341,7 +345,12 @@ pub(crate) fn init() -> ExitCode {
         &opts.selection,
         host,
         p.as_ref().map(|p| p.text.as_str()),
-        &analysis.draft,
+        crate::init::Observation {
+            refs: &analysis.observed_refs,
+            scenario: &analysis.scenario,
+            waivers: &analysis.draft,
+        },
+        strict_deps,
     ) {
         Ok(text) => {
             use std::io::Write;

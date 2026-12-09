@@ -1,4 +1,4 @@
-use super::{Location, Report, Severity};
+use super::{Format, Location, Report, Severity};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::io::{self, Write};
@@ -251,4 +251,21 @@ pub(super) fn sarif(r: &Report) -> Value {
         "tool":{"driver":{"name":"CrateLens", "version":env!("CARGO_PKG_VERSION")}},
         "invocations":[{"executionSuccessful":r.exit_code<2,"exitCode":r.exit_code,"toolExecutionNotifications":notices}],
         "properties":{"verdict":r.verdict,"gating":r.gating,"waiverCounts":r.waiver_counts,"checkedSha":r.execution.checked_sha},"results":results}]})
+}
+
+impl Report {
+    pub fn write(&self, format: Format, mut writer: impl Write) -> io::Result<()> {
+        match format {
+            Format::Text => text(self, writer),
+            Format::Markdown => markdown(self, writer),
+            Format::Json | Format::Sarif => {
+                if format == Format::Json {
+                    serde_json::to_writer_pretty(&mut writer, self)?;
+                } else {
+                    serde_json::to_writer_pretty(&mut writer, &sarif(self))?;
+                }
+                writeln!(writer)
+            }
+        }
+    }
 }

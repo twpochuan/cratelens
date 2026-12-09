@@ -43,7 +43,12 @@ def init_inventory(top):
     dep = top / "outside"
     package(dep, "extra-deps", '[features]\nfine=[]\n')
     package(ws, "gated")
-    base = run([CLI, "init"], ws)
+    write(ws, "src/lib.rs", "pub mod domain { pub fn run() {} }\n")
+    structural = tomllib.loads(run([CLI, "init"], ws))
+    assert structural["rules"]["acyclic"][0]["scope"] == "module", structural
+    assert structural["modules"]["gated"]["owners"][""] == ["", "domain"], structural
+    assert not structural.get("manifest", {}).get("strict_direct_deps"), structural
+    base = run([CLI, "init", "--strict-direct-deps"], ws)
     assert not (ws / "cratelens.toml").exists() and not (ws / "Cargo.lock").exists()
     inventory = tomllib.loads(base)
     assert [m["name"] for m in inventory["manifest"]["packages"]] == ["gated"]
@@ -69,7 +74,7 @@ def init_inventory(top):
     expected = manifest + '\n[dependencies]\nrenamed={package="extra-deps",path="../outside",default-features=false,features=["fine"]}\n'
     write(ws, "Cargo.toml", expected)
     (ws / "cratelens.toml").unlink()
-    feature_policy = run([CLI, "init"], ws)
+    feature_policy = run([CLI, "init", "--strict-direct-deps"], ws)
     write(ws, "cratelens.toml", feature_policy)
     check(ws, 0)
     write(ws, "Cargo.toml", expected.replace('features=["fine"]', 'features=[]'))
@@ -87,6 +92,24 @@ def init_inventory(top):
     write(ws, "build.rs", "fn main() {}\n")
     assert "build.rs" in check(ws, 1)
 
+
+
+def structural_draft(top):
+    ws = top / "structure"
+    package(ws, "internal-tools")
+    source = ("pub mod left { pub fn run() { crate::right::leaf(); } pub fn leaf() {} }\n"
+              "pub mod right { pub fn run() { crate::left::leaf(); } pub fn leaf() {} }\n")
+    write(ws, "src/lib.rs", source)
+    draft = run([CLI, "init"], ws)
+    document = tomllib.loads(draft)
+    assert document["modules"]["internal_tools"]["owners"][""] == ["", "left", "right"]
+    assert document["waivers"] and all(w["rule"] == "module-cycles" for w in document["waivers"])
+    write(ws, "cratelens.toml", draft)
+    check(ws, 0)
+    write(ws, "src/lib.rs", source.replace("pub mod left {", "pub mod left { pub mod added {}"))
+    incomplete = check(ws, 2)
+    assert "unowned_module" in incomplete and "internal_tools::left::added" in incomplete
+    assert (ws / "cratelens.toml").read_text() == draft
 
 def resolved_and_patched(top):
     ws = top / "source"
@@ -195,7 +218,7 @@ def main():
     if "RUSTUP_TOOLCHAIN" not in os.environ:
         os.environ["RUSTUP_TOOLCHAIN"] = run(["rustup", "show", "active-toolchain"], ROOT).split()[0]
     with tempfile.TemporaryDirectory(prefix="cratelens policy ") as tmp:
-        for suite in (init_inventory, resolved_and_patched, file_limits, waiver_counts):
+        for suite in (init_inventory, structural_draft, resolved_and_patched, file_limits, waiver_counts):
             suite(Path(tmp))
     print("Verified manifest inventory, selected sources, measured file limits, waiver counts and clean init stdout.")
 

@@ -1,15 +1,6 @@
-use crate::report::{Finding, Severity};
+use crate::report::{EvidenceKey, Finding, Severity, WaiverCount};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct EvidenceKey {
-    pub source: String,
-    pub target: String,
-    pub kind: String,
-    pub origin: String,
-}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -18,17 +9,6 @@ pub(crate) struct Waiver {
     pub scenario: String,
     pub key: EvidenceKey,
     pub count: usize,
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct WaiverCount {
-    pub rule: String,
-    pub scenario: String,
-    pub key: EvidenceKey,
-    pub observed: usize,
-    pub allowed: usize,
-    pub open: usize,
-    pub status: &'static str,
 }
 
 pub(crate) struct WaiverResult {

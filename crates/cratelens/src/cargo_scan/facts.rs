@@ -1,4 +1,4 @@
-use super::{Artifact, Build, Package, Scan};
+use super::build::{Artifact, Build, Package};
 use crate::judge::Reference;
 use crate::launcher::Toolchain;
 use serde::Deserialize;
@@ -6,6 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+
+pub(crate) struct Scan {
+    pub inputs: Vec<crate::report::Input>,
+    pub refs: Vec<Reference>,
+    pub gaps: Vec<String>,
+    pub units: Vec<String>,
+}
 
 #[derive(Deserialize)]
 struct Unit {
@@ -78,8 +85,7 @@ fn checked_output(
     let mut hashes = BTreeSet::new();
     let mut roles = BTreeSet::new();
     for output in &artifact.filenames {
-        let file = output
-            .canonicalize()
+        let file = crate::workspace_paths::canonical(output)
             .map_err(|e| format!("missing Cargo artifact: {e}"))?;
         let relative = file
             .strip_prefix(build_dir)
@@ -121,17 +127,14 @@ fn take_unit(
     build_dir: &Path,
     triple: &str,
 ) -> Result<Unit, String> {
-    let package_dir = package
-        .manifest_path
-        .parent()
-        .ok_or("invalid package manifest path")?
-        .canonicalize()
-        .map_err(|e| e.to_string())?;
-    let src = art
-        .target
-        .src_path
-        .canonicalize()
-        .map_err(|e| e.to_string())?;
+    let package_dir = crate::workspace_paths::canonical(
+        package
+            .manifest_path
+            .parent()
+            .ok_or("invalid package manifest path")?,
+    )
+    .map_err(|e| e.to_string())?;
+    let src = crate::workspace_paths::canonical(&art.target.src_path).map_err(|e| e.to_string())?;
     let crate_name = art.target.name.replace('-', "_");
     let (hash, target_role) = checked_output(art, build_dir, triple)?;
     let units = pool
@@ -188,8 +191,7 @@ fn trusted_inputs(
         {
             return Err("invalid compiler input identity".into());
         }
-        let canonical = original
-            .canonicalize()
+        let canonical = crate::workspace_paths::canonical(original)
             .map_err(|_| "cannot locate a compiler input")?;
         includes_crate_root |= canonical == unit.src;
         let label = crate::workspace_paths::relative(root, &canonical)
@@ -253,9 +255,8 @@ pub(super) fn reconcile(
         units: Vec::new(),
     };
     let mut pool = load(directory, tc, &mut scan.gaps);
-    let build_dir = build_dir
-        .canonicalize()
-        .unwrap_or_else(|_| build_dir.to_owned());
+    let build_dir =
+        crate::workspace_paths::canonical(build_dir).unwrap_or_else(|_| build_dir.to_owned());
     let mut seen = BTreeSet::new();
     let mut active_features = BTreeMap::<&str, BTreeSet<&str>>::new();
     for artifact in &build.artifacts {
@@ -369,7 +370,7 @@ mod tests {
 
     #[test]
     fn crate_root_and_every_input_bind_the_unit_to_the_bytes_read() {
-        let run = super::super::RunDir::create().unwrap();
+        let run = super::super::invocation::RunDir::create().unwrap();
         let root = run.0.join("checkout");
         let build = run.0.join("target");
         fs::create_dir(&root).unwrap();
@@ -381,7 +382,7 @@ mod tests {
         let mut unit = Unit {
             reads: BTreeMap::new(),
             package_dir: root.clone(),
-            src: src.canonicalize().unwrap(),
+            src: crate::workspace_paths::canonical(&src).unwrap(),
             crate_name: "fixture".into(),
             test: false,
             extra_filename: String::new(),
@@ -398,7 +399,12 @@ mod tests {
                 format!("{:x}", Sha256::digest(fs::read(p).unwrap())),
             );
         }
-        let inputs = trusted_inputs(&unit, &root, &build.canonicalize().unwrap()).unwrap();
+        let inputs = trusted_inputs(
+            &unit,
+            &root,
+            &crate::workspace_paths::canonical(&build).unwrap(),
+        )
+        .unwrap();
         assert!(inputs.iter().any(|i| i.file == "lib.rs"));
         assert!(
             inputs
@@ -407,9 +413,13 @@ mod tests {
         );
         fs::write(&generated, [0, 255, 10]).unwrap();
         assert!(
-            trusted_inputs(&unit, &root, &build.canonicalize().unwrap())
-                .unwrap_err()
-                .contains("changed since compilation")
+            trusted_inputs(
+                &unit,
+                &root,
+                &crate::workspace_paths::canonical(&build).unwrap()
+            )
+            .unwrap_err()
+            .contains("changed since compilation")
         );
     }
 }

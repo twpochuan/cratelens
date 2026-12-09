@@ -160,7 +160,7 @@ def wrapper_control(workspace, env, log, target):
 def selection(cli, workspace, env, log, host, generic, member):
     config = workspace / ".cargo" / "config.toml"
     for source in ("env", "config"):
-        scoped = env.copy()
+        scoped = {**env, "CRATELENS_CACHE_DIR": str(workspace.parent / f"cache-{source}")}
         if source == "env":
             scoped.update(RUSTC_WRAPPER=str(generic), RUSTC_WORKSPACE_WRAPPER=str(member))
         else:

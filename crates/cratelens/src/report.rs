@@ -1,9 +1,7 @@
 mod render;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::io::{self, Write};
-use std::path::Path;
 
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -132,6 +130,26 @@ pub(crate) struct Coverage {
     pub exclusions: Vec<Diagnostic>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EvidenceKey {
+    pub source: String,
+    pub target: String,
+    pub kind: String,
+    pub origin: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct WaiverCount {
+    pub rule: String,
+    pub scenario: String,
+    pub key: EvidenceKey,
+    pub observed: usize,
+    pub allowed: usize,
+    pub open: usize,
+    pub status: &'static str,
+}
+
 #[derive(Serialize)]
 pub(crate) struct Report {
     pub schema_version: u32,
@@ -139,7 +157,7 @@ pub(crate) struct Report {
     pub verdict: &'static str,
     pub exit_code: u8,
     pub rule_ids: BTreeSet<String>,
-    pub waiver_counts: Vec<crate::waivers::WaiverCount>,
+    pub waiver_counts: Vec<WaiverCount>,
     pub coverage: Coverage,
     pub configuration_errors: Vec<String>,
     pub findings: Vec<Finding>,
@@ -182,32 +200,4 @@ impl Report {
             ("OBSERVED", 0)
         };
     }
-
-    pub fn write(&self, format: Format, mut writer: impl Write) -> io::Result<()> {
-        match format {
-            Format::Text => render::text(self, writer),
-            Format::Markdown => render::markdown(self, writer),
-            Format::Json | Format::Sarif => {
-                if format == Format::Json {
-                    serde_json::to_writer_pretty(&mut writer, self)?;
-                } else {
-                    serde_json::to_writer_pretty(&mut writer, &render::sarif(self))?;
-                }
-                writeln!(writer)
-            }
-        }
-    }
-}
-
-pub(crate) fn checked_sha(root: &Path) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .current_dir(root)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()
-        .ok()?;
-    let sha = std::str::from_utf8(&out.stdout).ok()?.trim();
-    (out.status.success()
-        && matches!(sha.len(), 40 | 64)
-        && sha.bytes().all(|b| b.is_ascii_hexdigit()))
-    .then(|| sha.to_owned())
 }
