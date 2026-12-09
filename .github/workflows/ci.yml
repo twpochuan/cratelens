@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Stage 0 / ${{ matrix.host }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            host: x86_64-unknown-linux-gnu
+          - runner: macos-15
+            host: aarch64-apple-darwin
+          - runner: windows-2022
+            host: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Prepare the pinned compiler
+        run: rustup component add rustc-dev llvm-tools-preview clippy rustfmt
+
+      - name: Check the native host and stable environment
+        env:
+          EXPECTED_HOST: ${{ matrix.host }}
+        run: >
+          python -c "import os, subprocess, sys;
+          version = subprocess.check_output(['rustc', '-vV'], text=True);
+          print(version);
+          sys.exit(0 if 'host: ' + os.environ['EXPECTED_HOST'] in version.splitlines()
+          and 'RUSTC_BOOTSTRAP' not in os.environ else 1)"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check the stable launcher
+        run: cargo check --locked -p cratelens
+
+      - name: Lint the stable launcher
+        run: cargo clippy --locked -p cratelens --all-targets -- -D warnings
+
+      - name: Test the stable launcher
+        run: cargo test --locked -p cratelens
+
+      - name: Build the stable launcher
+        run: cargo build --locked -p cratelens
+
+      - name: Build the matched compiler driver
+        env:
+          RUSTC_BOOTSTRAP: '1'
+        run: cargo build --locked -p cratelens-driver
+
+      - name: Run the native compiler corpus
+        run: python tests/stage0_smoke.py
