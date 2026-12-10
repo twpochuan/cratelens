@@ -85,6 +85,18 @@ def dispatch(branch):
     run("gh", "workflow", "run", "ci.yml", "--ref", branch)
 
 
+def dispatch_missing_release(tag):
+    # Listing includes drafts visible to the workflow. An API error must not
+    # be mistaken for a missing release.
+    pages = api("releases?per_page=100", "--paginate", "--slurp")
+    for page in pages:
+        for release in page:
+            if release["tag_name"] == tag:
+                require(not release["draft"], f"An existing draft release for {tag} needs maintainer review.")
+                return
+    run("gh", "workflow", "run", "release.yml", "--ref", tag)
+
+
 def tag_merge(pr, sha, branch):
     title = pr["title"]
     version = title.removeprefix("chore(release): ")
@@ -102,21 +114,22 @@ def tag_merge(pr, sha, branch):
         run("git", "fetch", "--no-tags", "origin", f"refs/tags/{tag}")
         require(run("git", "rev-parse", "FETCH_HEAD^{commit}") == sha,
                 f"The immutable tag {tag} already points elsewhere.")
-        if tip(branch) != sha:
-            dispatch(branch)  # Also recover a prior tag push whose follow-up dispatch failed.
-        return
-    with tempfile.TemporaryDirectory() as tmp:
-        base = Path(tmp) / "base"
-        run("git", "worktree", "add", "--quiet", "--detach", base, f"{sha}^1")
-        try:
-            require(generate(base) == version, "The approved version differs from the release plan.")
-            require(run("git", "write-tree", cwd=base) == run("git", "rev-parse", f"{sha}^{{tree}}"),
-                    "The tested merge differs from the exact generated release tree.")
-        finally:
-            run("git", "worktree", "remove", "--force", base)
-    # No force update. A competing push cannot move an existing version tag.
-    run("git", "push", "--no-follow-tags", "origin", f"{sha}:refs/tags/{tag}")
-    print(f"Tagged {sha} as {tag} after release PR #{pr['number']} and native CI.")
+        changed = set(run("git", "diff", "--name-only", f"{sha}^1", sha).splitlines())
+        require(changed <= set(RELEASE_FILES), "The tagged merge contains changes outside the release files.")
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "base"
+            run("git", "worktree", "add", "--quiet", "--detach", base, f"{sha}^1")
+            try:
+                require(generate(base) == version, "The approved version differs from the release plan.")
+                require(run("git", "write-tree", cwd=base) == run("git", "rev-parse", f"{sha}^{{tree}}"),
+                        "The tested merge differs from the exact generated release tree.")
+            finally:
+                run("git", "worktree", "remove", "--force", base)
+        # No force update. A competing push cannot move an existing version tag.
+        run("git", "push", "--no-follow-tags", "origin", f"{sha}:refs/tags/{tag}")
+        print(f"Tagged {sha} as {tag} after release PR #{pr['number']} and native CI.")
+    dispatch_missing_release(tag)
     if tip(branch) != sha:
         dispatch(branch)  # A newer main CI might have run before this tag existed.
 
