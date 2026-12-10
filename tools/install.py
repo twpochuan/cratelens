@@ -101,6 +101,10 @@ def install(tag, base, parent):
 
 def main():
     env = os.environ.copy()
+    strict = env.get("CL_STRICT_WAIVERS", "false")
+    if strict not in ("false", "true"):
+        print("strict-waivers must be 'true' or 'false'", file=sys.stderr)
+        return 3
     tag = release_tag(env.get("CL_TAG"), env.get("CL_ACTION_REF"))
     binary, manifest = install(tag, env.get("CL_DIST"), env["RUNNER_TEMP"])
     workspace = Path(env["CL_WORKDIR"]).resolve()
@@ -134,9 +138,18 @@ def main():
         for option in ["base", "config"]:
             if value := env.get("CL_" + option.upper()):
                 args += ["--" + option, value]
+        if base_sha := env.get("CL_BASE_SHA"):
+            args.extend(["--base-sha", base_sha])
+        if strict == "true":
+            args.append("--strict-waivers")
+        for name in re.split(r"[,\n]", env.get("CL_SCENARIO", "")):
+            if name.strip():
+                args.extend(["--scenario", name.strip()])
         reports = binary / "reports"
         args += ["--report-dir", reports]
     elif command == "diff" and env.get("CL_BASE") and env.get("CL_HEAD"):
+        if base_sha := env.get("CL_BASE_SHA"):
+            env["CRATELENS_BASE_SHA"] = base_sha
         args = [cli, "diff", env["CL_BASE"], env["CL_HEAD"]]
     else:
         raise ValueError("Select check or provide base and head reports for diff")

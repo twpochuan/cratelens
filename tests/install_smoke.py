@@ -36,7 +36,13 @@ def verify_damage(damaged, name):
 def prepare():
     for folder in [Path("crates"), Path("target"), Path(".git")]:
         assert not folder.exists(), f"clean installation found product checkout or build files: {folder}"
-    fixture(Path("consumer"))
+    project = Path("consumer")
+    fixture(project)
+    subprocess.run(["git", "init", "--quiet"], cwd=project, check=True)
+    subprocess.run(["git", "add", "."], cwd=project, check=True)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "--quiet", "-m", "Create consumer fixture"], cwd=project, check=True)
+    base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=project, encoding="ascii").strip()
     dist = Path("distribution").resolve()
     archives = [p for p in dist.iterdir() if p.name.endswith((".tar.gz", ".zip"))]
     assert len(archives) == 1, archives
@@ -50,6 +56,7 @@ def prepare():
     (damaged / archive.name).write_bytes(archive.read_bytes() + b"damage")
     verify_damage(damaged, archive.name)
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+        out.write(f"base-sha={base_sha}\n")
         out.write(f"url={dist.as_uri()}\ncorrupt={damaged.as_uri()}\n")
         out.write(f"tag={archive.name.split('-')[1]}\n")
         out.write("toolchain=" + (Path("kit") / "pinned-toolchain").read_text().strip() + "\n")
@@ -116,7 +123,9 @@ def relocate(installed):
     assert p.returncode == 2 and data["execution"]["compiler"]["commit"] != meta["rustc_commit"], data
     assert "toolchain_mismatch" in {g["code"] for g in data["coverage"]["gaps"]}
     # Give the composite action an actual gate failure after the clean install and relocation.
-    (project / "cratelens.toml").write_text('version=1\n[[rules.forbid]]\nfrom="old_msrv::caller"\nto=["old_msrv::core::alive"]\n')
+    (project / "cratelens.toml").write_text(
+        'version=1\n[scenarios.dev]\nprofile="dev"\n[scenarios.release]\nprofile="release"\n'
+        '[scenarios.omitted]\nprofile="dev"\n[[rules.forbid]]\nfrom="old_msrv::caller"\nto=["old_msrv::core::alive"]\n')
     (project / "src/lib.rs").write_text("pub mod core { pub fn alive() {} }\npub fn caller() { core::alive(); }\n")
     print("Verified native identity, loader, toolchain override, mismatch and relocation:", meta)
 
@@ -124,5 +133,9 @@ def relocate(installed):
 if __name__ == "__main__":
     if sys.argv[1:] == ["prepare"]:
         prepare()
+    elif sys.argv[1:] == ["scenarios"]:
+        report = json.loads((Path(os.environ["REPORT_DIR"]) / "cratelens.json").read_bytes())
+        assert report["verdict"] == "VIOLATION" and set(report["scenarios"]) == {"dev", "release"}
+        assert report["comparison"]["base_sha"] == os.environ["BASE_SHA"]
     else:
         relocate(Path(sys.argv[1]).resolve())

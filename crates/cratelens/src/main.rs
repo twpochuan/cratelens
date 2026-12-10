@@ -21,7 +21,7 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "Usage: cratelens check [--config FILE] [--base REPORT] [--report-dir DIR] [--scenario NAME] [--profile NAME] [--target TRIPLE]
+const USAGE: &str = "Usage: cratelens check [--config FILE] [--base REPORT] [--base-sha SHA] [--report-dir DIR] [--scenario NAME] [--profile NAME] [--target TRIPLE]
                        [--features LIST] [--no-default-features | --all-features] [--strict-waivers] [--format text|json|markdown|sarif]
        cratelens diff BASE.json HEAD.json [--format markdown|json]\n       cratelens init [--strict-direct-deps]\n       cratelens doctor [--probe SOURCE]";
 

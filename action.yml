@@ -17,6 +17,15 @@ inputs:
   base:
     description: Base JSON for diff or check --base.
     required: false
+  base-sha:
+    description: Expected Git commit of the base report for check or diff.
+    required: false
+  strict-waivers:
+    description: Pass true to check with strict waivers, or false for normal waiver handling.
+    default: 'false'
+  scenario:
+    description: One or more configured scenarios for check, separated by commas or newlines.
+    required: false
   head:
     description: Head JSON for offline diff.
     required: false
@@ -52,9 +61,23 @@ runs:
         CL_WORKDIR: ${{ inputs.working-directory }}
         CL_COMMAND: ${{ inputs.command }}
         CL_BASE: ${{ inputs.base }}
+        CL_BASE_SHA: ${{ inputs.base-sha }}
+        CL_STRICT_WAIVERS: ${{ inputs.strict-waivers }}
+        CL_SCENARIO: ${{ inputs.scenario }}
         CL_HEAD: ${{ inputs.head }}
         CL_CONFIG: ${{ inputs.config }}
         CL_FORMAT: ${{ inputs.format }}
         CL_TOOLCHAIN: ${{ inputs.toolchain }}
         CL_DIST: ${{ inputs.distribution-url }}
-      run: python "$GITHUB_ACTION_PATH/tools/install.py"
+      run: |
+        interpreters=(python3 python)
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          interpreters=(python python3)
+        fi
+        for interpreter in "${interpreters[@]}"; do
+          if command -v "$interpreter" >/dev/null && "$interpreter" -c 'import sys; sys.exit(sys.version_info < (3, 9))'; then
+            exec "$interpreter" "$GITHUB_ACTION_PATH/tools/install.py"
+          fi
+        done
+        echo "CrateLens requires Python 3.9 or later on PATH." >&2
+        exit 1

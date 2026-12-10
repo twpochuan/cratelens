@@ -68,6 +68,7 @@ class PromotionTests(unittest.TestCase):
         self.gh_calls = []
         self.open_prs = []
         self.pr_edits = []
+        self.release_pages = [[]]
         self.enterContext(patch.dict(os.environ, {
             "GITHUB_REPOSITORY": REPOSITORY, "CI_RUN": "42", "CI_ATTEMPT": "2",
             "DEFAULT_BRANCH": "main", "CI_SHA": self.base,
@@ -84,6 +85,9 @@ class PromotionTests(unittest.TestCase):
         self.enterContext(patch.object(self.promotion, "run", offline_run))
 
     def api(self, endpoint, *args):
+        if endpoint == "releases?per_page=100":
+            self.assertEqual(args, ("--paginate", "--slurp"))
+            return self.release_pages
         if endpoint == "actions/runs/42/attempts/2/jobs?per_page=100":
             return [{"jobs": self.jobs}]
         if endpoint == f"commits/{os.environ['CI_SHA']}/pulls?per_page=100":
@@ -132,8 +136,48 @@ class PromotionTests(unittest.TestCase):
         sha = self.create_release_merge()
         self.promotion.main()
         self.assertEqual(self.tag_target(), sha)
+        call = ("workflow", "run", "release.yml", "--ref", f"v{VERSION}")
+        self.assertEqual(self.gh_calls, [call])
+        self.release_pages = [[{"tag_name": "v0.1.0", "draft": False}],
+                              [{"tag_name": f"v{VERSION}", "draft": False}]]
         self.promotion.main()
         self.assertEqual(self.tag_target(), sha)
+        self.assertEqual(self.gh_calls, [call])
+
+    def test_failed_dispatch_is_retried_on_the_original_tag(self):
+        sha = self.create_release_merge()
+        real_run = self.promotion.run
+        call = ("gh", "workflow", "run", "release.yml", "--ref", f"v{VERSION}")
+
+        def unavailable(*args, **kwargs):
+            if args == call:
+                raise subprocess.CalledProcessError(1, args)
+            return real_run(*args, **kwargs)
+
+        with patch.object(self.promotion, "run", unavailable), self.assertRaises(subprocess.CalledProcessError):
+            self.promotion.main()
+        self.assertEqual(self.tag_target(), sha)
+        self.promotion.main()
+        self.assertEqual(self.tag_target(), sha)
+        self.assertEqual(self.gh_calls, [call[1:]])
+
+    def test_existing_draft_requires_review_without_dispatch(self):
+        sha = self.create_release_merge()
+        git(self.remote, "update-ref", TAG, sha)
+        self.release_pages = [[{"tag_name": f"v{VERSION}", "draft": True}]]
+        with self.assertRaisesRegex(RuntimeError, "existing draft release"):
+            self.promotion.main()
+        self.assertEqual(self.gh_calls, [])
+        self.assertEqual(self.tag_target(), sha)
+
+    def test_release_lookup_error_stops_dispatch_without_moving_the_tag(self):
+        sha = self.create_release_merge()
+        git(self.remote, "update-ref", TAG, sha)
+        with patch.object(self.promotion, "api", side_effect=subprocess.CalledProcessError(1, "gh api")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.promotion.tag_merge(self.prs[0], sha, "main")
+        self.assertEqual(self.tag_target(), sha)
+        self.assertEqual(self.gh_calls, [])
 
     def test_squash_merge_tags_tested_commit_instead_of_pr_head(self):
         sha = self.create_release_merge(squash=True)
@@ -165,6 +209,14 @@ class PromotionTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "immutable tag"):
             self.promotion.main()
         self.assertEqual(self.tag_target(), self.base)
+        self.assertEqual(self.gh_calls, [])
+
+    def test_preexisting_tag_does_not_authorize_extra_merge_content(self):
+        sha = self.create_release_merge(alter_tree=True)
+        git(self.remote, "update-ref", TAG, sha)
+        with self.assertRaisesRegex(RuntimeError, "outside the release files"):
+            self.promotion.main()
+        self.assertEqual(self.gh_calls, [])
 
     def test_missing_native_job_prevents_tag(self):
         self.create_release_merge()

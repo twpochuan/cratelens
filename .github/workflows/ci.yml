@@ -4,6 +4,11 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    outputs:
+      checksums-id:
+        description: Immutable checksum artifact used for all four native smoke tests.
+        value: ${{ jobs.checksums.outputs.artifact-id }}
 
 permissions:
   contents: read
@@ -168,32 +173,25 @@ jobs:
     name: Assemble checksums
     needs: native
     runs-on: ubuntu-22.04
+    outputs:
+      artifact-id: ${{ steps.sums.outputs.artifact-id }}
     steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
           pattern: candidate-*
           path: candidates
       - name: Check the four archive digests
-        shell: python
-        run: |
-          from pathlib import Path
-          import hashlib
-          import re
-          rows = []
-          for sums in sorted(Path("candidates").glob("*/SHA256SUMS")):
-              digest, name = sums.read_text().split()
-              assert hashlib.sha256((sums.parent / name).read_bytes()).hexdigest() == digest
-              rows.append(f"{digest}  {name}\n")
-          expected = {"aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc"}
-          selected = [re.fullmatch(r"[0-9a-f]{64}  cratelens-(v[0-9]+\.[0-9]+\.[0-9]+)-(.*)\.(tar\.gz|zip)\n", row) for row in rows]
-          assert len(selected) == 4 and all(selected)
-          assert len({m[1] for m in selected}) == 1 and {m[2] for m in selected} == expected
-          assert all(m[3] == ("zip" if "windows" in m[2] else "tar.gz") for m in selected)
-          Path("SHA256SUMS").write_text("".join(rows), encoding="ascii")
-      - uses: actions/upload-artifact@v4
+        run: python tools/release.py checksums
+      - id: sums
+        uses: actions/upload-artifact@v4
         with:
           name: native-checksums
           path: SHA256SUMS
+          if-no-files-found: error
           overwrite: true
 
   installed:
@@ -212,16 +210,26 @@ jobs:
           READY: ${{ needs.native.result == 'success' && needs.checksums.result == 'success' }}
         shell: bash
         run: test "$READY" = true
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
+      - name: Locate a preinstalled Python for fixture commands
+        shell: bash
+        run: |
+          candidates=(python3 python)
+          if [[ "$RUNNER_OS" == Windows ]]; then candidates=(python python3); fi
+          for candidate in "${candidates[@]}"; do
+            if "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 9))'; then
+              echo "SMOKE_PYTHON=$candidate" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          exit 1
       - uses: actions/download-artifact@v4
         with:
           name: candidate-${{ matrix.host }}
           path: distribution
       - uses: actions/download-artifact@v4
         with:
-          name: native-checksums
+          artifact-ids: ${{ needs.checksums.outputs.artifact-id }}
+          merge-multiple: true
           path: distribution
       - uses: actions/download-artifact@v4
         with:
@@ -229,7 +237,8 @@ jobs:
           path: kit
       - name: Prepare an older-MSRV consumer and damaged archive
         id: fixture
-        run: python kit/tests/install_smoke.py prepare
+        shell: bash
+        run: '"$SMOKE_PYTHON" kit/tests/install_smoke.py prepare'
       - name: Exercise composite download, verification and check
         id: installed
         uses: ./kit
@@ -244,7 +253,7 @@ jobs:
           BIN_DIR: ${{ steps.installed.outputs.bin }}
           REPORT_DIR: ${{ steps.installed.outputs.report-dir }}
         shell: bash
-        run: python kit/tests/install_smoke.py "$BIN_DIR"
+        run: '"$SMOKE_PYTHON" kit/tests/install_smoke.py "$BIN_DIR"'
       - name: Exercise composite offline diff
         uses: ./kit
         with:
@@ -254,6 +263,18 @@ jobs:
           working-directory: consumer
           base: before.json
           head: after.json
+          base-sha: ${{ steps.fixture.outputs.base-sha }}
+      - name: Refuse a mismatched comparison base
+        id: stale
+        continue-on-error: true
+        uses: ./kit
+        with:
+          distribution-url: ${{ steps.fixture.outputs.url }}
+          command: diff
+          working-directory: consumer
+          base: before.json
+          head: after.json
+          base-sha: '0000000000000000000000000000000000000000'
       - name: Exercise composite verdict propagation
         id: violation
         continue-on-error: true
@@ -263,6 +284,18 @@ jobs:
           distribution-url: ${{ steps.fixture.outputs.url }}
           toolchain: ${{ steps.fixture.outputs.toolchain }}
           working-directory: consumer
+          strict-waivers: 'true'
+          base: before.json
+          base-sha: ${{ steps.fixture.outputs.base-sha }}
+          scenario: |
+            release
+            dev
+      - name: Confirm the selected scenarios and base from the Action report
+        shell: bash
+        env:
+          REPORT_DIR: ${{ steps.violation.outputs.report-dir }}
+          BASE_SHA: ${{ steps.fixture.outputs.base-sha }}
+        run: '"$SMOKE_PYTHON" kit/tests/install_smoke.py scenarios'
       - name: Reject altered download
         id: corrupt
         continue-on-error: true
@@ -276,6 +309,11 @@ jobs:
         env:
           GATE: ${{ steps.violation.outcome }}
           EXIT: ${{ steps.violation.outputs.exit-code }}
+          STALE: ${{ steps.stale.outcome }}
+          STALE_EXIT: ${{ steps.stale.outputs.exit-code }}
           CORRUPT: ${{ steps.corrupt.outcome }}
           CORRUPT_BIN: ${{ steps.corrupt.outputs.bin }}
-        run: test "$GATE" = failure && test "$EXIT" = 1 && test "$CORRUPT" = failure && test -z "$CORRUPT_BIN"
+        run: |
+          [[ "$GATE" == failure && "$EXIT" == 1 ]]
+          [[ "$STALE" == failure && "$STALE_EXIT" == 3 ]]
+          [[ "$CORRUPT" == failure && -z "$CORRUPT_BIN" ]]
