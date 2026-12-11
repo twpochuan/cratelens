@@ -14,6 +14,14 @@ pub fn guard(valid: bool) {
     debug_assert!(valid);
 }
 
+#[cfg(feature = "shadow")]
+#[macro_use(named)]
+extern crate attributes;
+
+#[cfg(feature = "shadow")]
+#[named]
+pub fn imported() {}
+
 #[cfg(all(feature = "shadow", not(test)))]
 pub mod shadow {
     use attributes::test;

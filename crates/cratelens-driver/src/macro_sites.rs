@@ -106,22 +106,30 @@ fn test_attribute_imports(tcx: TyCtxt<'_>) -> Vec<(Symbol, Option<Span>)> {
                 .res
                 .present_items()
                 .find_map(|res| res.opt_def_id())
-                .map(|def| (def, scope)),
+                .map(|def| (def, scope, None)),
             hir::ItemKind::ExternCrate(..)
-                if hir::find_attr!(tcx.hir_attrs(item.hir_id()), MacroUse { .. }) =>
+                if let Some(arguments) = hir::find_attr!(tcx, item.hir_id(), MacroUse { arguments, .. } => arguments) =>
             {
+                let selected = match arguments {
+                    hir::attrs::MacroUseArgs::UseAll => None,
+                    hir::attrs::MacroUseArgs::UseSpecific(names) => Some(names.as_slice()),
+                };
                 tcx.extern_mod_stmt_cnum(item.owner_id.def_id)
-                    .map(|krate| (krate.as_def_id(), None))
+                    .map(|krate| (krate.as_def_id(), None, selected))
             }
             _ => None,
         };
-        if let Some((module, scope)) = glob {
+        if let Some((module, scope, selected)) = glob {
             let children = match module.as_local() {
                 Some(local) => tcx.module_children_local(local),
                 None => tcx.module_children(module),
             };
             for child in children {
-                consider(child.ident.name, child.res.opt_def_id(), scope);
+                if selected
+                    .is_none_or(|names| names.iter().any(|name| name.name == child.ident.name))
+                {
+                    consider(child.ident.name, child.res.opt_def_id(), scope);
+                }
             }
         }
     }

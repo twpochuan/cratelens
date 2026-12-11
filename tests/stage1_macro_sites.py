@@ -48,8 +48,8 @@ to = ["core::macros::debug_assert", "core::panicking::panic"]
             assert generated == {(name, "src/lib.rs", 14, 5)
                                  for name in ("core::macros::debug_assert", "core::panicking::panic")}, report
 
-        # The custom #[test] keeps two bodies and rewrites one name. The inner module
-        # still uses the built-in attribute, which strips its test in production.
+        # Only the module importing the custom #[test] keeps its two production bodies.
+        # Its child and the crate root with selective #[macro_use(named)] use the built-in.
         partial = check(2, "--features", "shadow")
         gap, = partial["coverage"]["gaps"]
         assert partial["verdict"] == "INCOMPLETE" and gap["code"] == "driver_io_error", partial
