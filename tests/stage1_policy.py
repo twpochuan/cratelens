@@ -230,11 +230,41 @@ def waiver_counts(top):
     assert (ws / "cratelens.toml").read_bytes() == before
 
 
+def local_macro_waiver(top):
+    ws = top / "local-macro-waiver"
+    package(ws, "macro-waiver")
+    fixture = (ROOT / "tests/corpus/local_assert.rs").read_text(encoding="utf-8")
+    policy = ('version=1\n[[rules.forbid]]\nid="no-panic"\nfrom="macro_waiver::check"\n'
+              'to=["core::panicking::panic"]\n')
+    for builtin in ("assert", "debug_assert"):
+        source = fixture.replace("assert!", f"{builtin}!")
+        write(ws, "cratelens.toml", policy)
+        write(ws, "src/lib.rs", source.replace("ensure!(b);", "let _ = b;"))
+        draft = run([CLI, "init"], ws)
+        waiver, = tomllib.loads(draft)["waivers"]
+        assert waiver["count"] == 1, waiver
+
+        write(ws, "src/lib.rs", source)
+        command = [CLI, "check", "--format", "json", "--strict-waivers"]
+        raw = json.loads(run(command, ws, 1))
+        write(ws, "cratelens.toml", draft)
+        strict = json.loads(run(command, ws, 1))
+        count, = strict["waiver_counts"]
+        assert (count["observed"], count["allowed"], count["open"]) == (2, 1, 1), count
+        for report, expected in ((raw, [8, 9]), (strict, [9])):
+            assert report["verdict"] == "VIOLATION" and not report["coverage"]["gaps"], report
+            sites = [(f["location"], f["origin"], f["target"]) for f in report["findings"]]
+            assert sites == [({"file": "src/lib.rs", "line": line, "column": 5},
+                              "core::macros::builtin::assert", "core::panicking::panic")
+                             for line in expected], sites
+
+
 def main():
     if "RUSTUP_TOOLCHAIN" not in os.environ:
         os.environ["RUSTUP_TOOLCHAIN"] = run(["rustup", "show", "active-toolchain"], ROOT).split()[0]
     with tempfile.TemporaryDirectory(prefix="cratelens policy ") as tmp:
-        for suite in (init_inventory, structural_draft, local_module_draft, resolved_and_patched, file_limits, waiver_counts):
+        for suite in (init_inventory, structural_draft, local_module_draft, resolved_and_patched,
+                      file_limits, waiver_counts, local_macro_waiver):
             suite(Path(tmp))
     print("Verified manifest inventory, selected sources, measured file limits, waiver counts and clean init stdout.")
 
