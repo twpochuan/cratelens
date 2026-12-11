@@ -3,11 +3,13 @@ use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::ty::TyCtxt;
+use rustc_span::kw;
 use serde::Serialize;
 
 #[derive(Serialize, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) struct Declaration {
     pub candidate: bool,
+    pub derived_in: Option<String>,
     pub exposed_by: Option<String>,
     pub owner_type: Option<(String, String)>,
     pub roots: Vec<&'static str>,
@@ -21,7 +23,6 @@ pub(crate) fn declaration(tcx: TyCtxt<'_>, id: DefId) -> Option<Declaration> {
         kind,
         DefKind::Fn
             | DefKind::AssocFn
-            | DefKind::Const { .. }
             | DefKind::Static { .. }
             | DefKind::TyAlias
             | DefKind::Trait
@@ -32,7 +33,10 @@ pub(crate) fn declaration(tcx: TyCtxt<'_>, id: DefId) -> Option<Declaration> {
             | DefKind::AssocConst { .. }
             | DefKind::AssocTy
             | DefKind::Macro(..)
-    );
+    ) || (matches!(kind, DefKind::Const { .. })
+        && tcx
+            .opt_item_name(id)
+            .is_some_and(|name| name != kw::Underscore));
     let mut roots = Vec::new();
     if tcx.entry_fn(()).is_some_and(|(entry, _)| entry == id) {
         roots.push("entry");
@@ -85,18 +89,16 @@ pub(crate) fn declaration(tcx: TyCtxt<'_>, id: DefId) -> Option<Declaration> {
     let trait_member = tcx
         .opt_associated_item(id)
         .and_then(|a| a.trait_item_def_id())
-        .map(|declared| {
-            // External code or compiler-inserted trait calls can invoke a foreign trait implementation.
-            if !declared.is_local() {
-                roots.push("potential-external-trait-dispatch");
-            }
-            (
-                format!("{:?}", tcx.stable_crate_id(declared.krate)),
-                definition_path(tcx, declared),
-            )
-        });
+        .map(symbol);
+    // A derive can emit implementation-local helpers even on code paths that omit their use.
+    let derived_in = tcx.opt_parent(id).filter(|&parent| {
+        matches!(tcx.def_kind(parent), DefKind::AssocFn | DefKind::Fn)
+            && tcx.def_span(parent).in_derive_expansion()
+            && tcx.def_span(id).in_derive_expansion()
+    });
     Some(Declaration {
         candidate,
+        derived_in: derived_in.map(|parent| definition_path(tcx, parent)),
         roots,
         trait_member,
         owner_type: owner_type.map(symbol),

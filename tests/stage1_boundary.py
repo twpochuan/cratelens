@@ -25,7 +25,10 @@ def proxy(role, args):
         event(role=role, args=args)
         return subprocess.call(args)
     if role == "selected-rustc":
-        return subprocess.call([os.environ["BOUNDARY_NATIVE_RUSTC"], "--cfg", "chosen_by_compiler", *args])
+        if args == ["--print", "cfg"]:
+            event(role="compiler-cfg-probe")
+        flags = ["--cfg", "altered"] if os.environ.get("BOUNDARY_ALTER_CFG") else []
+        return subprocess.call([os.environ["BOUNDARY_NATIVE_RUSTC"], *flags, *args])
     if role == "cargo-proxy":
         result = subprocess.run([os.environ["BOUNDARY_CARGO"], *args], stdout=subprocess.PIPE)
         if "check" in args:
@@ -255,17 +258,25 @@ def run(cli: Path):
 
         (workspace / "withheld" / "src" / "lib.rs").write_text("pub fn healthy() {}\n")
         (workspace / "app" / "src" / "lib.rs").write_text(
-            "pub fn selected() { #[cfg(chosen_by_compiler)] external::blocked(); }\n"
+            "pub fn selected() { #[cfg(altered)] external::blocked(); }\n"
         )
         frontend = temp / ("selected-rustc" + EXE)
         copy_or_link(shim, frontend)
         config = workspace / ".cargo" / "config.toml"
         config.write_text("[build]\nrustc = " + json.dumps(str(frontend)) + "\n", encoding="utf-8")
-        custom = {**env, "BOUNDARY_NATIVE_RUSTC": env["RUSTC"]}
+        custom = {**env, "BOUNDARY_NATIVE_RUSTC": str(original / "bin" / ("rustc" + EXE))}
         del custom["RUSTC"]
-        assert "chosen_by_compiler" in command([frontend, "--print", "cfg"], workspace, custom).splitlines()
+        check(instrumented, workspace, custom, 0)
+        assert sum(row["role"] == "compiler-cfg-probe" for row in records(log)) == 1
+        different_root = {**custom, "BOUNDARY_NATIVE_RUSTC": env["RUSTC"]}
+        output = check(instrumented, workspace, different_root, 2)
+        assert "toolchain_mismatch" in output and "sysroot" in output, output
+        # Cargo alone supplies this setting; a probe launched in the parent's environment misses it.
+        with config.open("a", encoding="utf-8") as cfg:
+            cfg.write('[env]\nBOUNDARY_ALTER_CFG = "1"\n')
+        assert "altered" not in command([frontend, "--print", "cfg"], workspace, custom).splitlines()
         output = check(instrumented, workspace, custom, 2)
-        assert "toolchain_mismatch" in output, output
+        assert "toolchain_mismatch" in output and "cfg set" in output, output
         config.unlink()
 
         driver_shim.unlink()

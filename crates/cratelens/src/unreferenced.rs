@@ -18,6 +18,7 @@ pub(crate) struct Rule {
     pub id: String,
     pub from: String,
     pub roots: Vec<String>,
+    pub include_tests: bool,
     severity: Level,
     reason: String,
 }
@@ -28,6 +29,7 @@ impl Default for Rule {
             id: "unreferenced".into(),
             from: "**".into(),
             roots: vec![],
+            include_tests: true,
             severity: Level::Warning,
             reason: String::new(),
         }
@@ -91,13 +93,17 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
     let mut entries = BTreeMap::<Node<'_>, BTreeSet<String>>::new();
     let mut public_surface = Vec::new();
     let mut declarations = Vec::new();
-    for r in refs {
+    let selected = refs.iter().filter(|r| rule.include_tests || !r.test_unit);
+    let workspace_units: BTreeSet<_> = selected.clone().map(|r| r.unit.as_str()).collect();
+    for r in selected {
         let target = (r.target_unit.as_str(), r.target.as_str());
         let source = (r.unit.as_str(), r.source.as_str());
         if let Some(d) = &r.usage {
             declarations.push((target, r, d.candidate));
             for reason in &d.roots {
-                if reason != "publishable-api" || r.publishable_api {
+                if (reason != "publishable-api" || r.publishable_api)
+                    && (reason != "test" || rule.include_tests)
+                {
                     entries.entry(target).or_default().insert(reason.clone());
                 }
             }
@@ -112,14 +118,29 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
             if let Some((unit, name)) = &d.owner_type {
                 graph.entry(target).or_default().insert((unit, name));
             }
+            if let Some(method) = &d.derived_in {
+                graph.entry((target.0, method)).or_default().insert(target);
+            }
             if let Some(name) = &d.exposed_by {
                 exposed.entry((target.0, name)).or_default().insert(target);
             }
             if let Some((unit, name)) = &d.trait_member {
-                // Generic and trait-object dispatch can select any observed implementation.
                 let member = (unit.as_str(), name.as_str());
-                graph.entry(member).or_default().insert(target);
-                graph.entry(target).or_default().insert(member);
+                if workspace_units.contains(member.0) {
+                    // A workspace trait can dispatch to any of its observed implementations.
+                    graph.entry(member).or_default().insert(target);
+                    graph.entry(target).or_default().insert(member);
+                } else if let Some((unit, name)) = &d.owner_type
+                    && workspace_units.contains(unit.as_str())
+                {
+                    // A reachable receiver can be passed to an external trait, even implicitly.
+                    graph.entry((unit, name)).or_default().insert(target);
+                } else {
+                    entries
+                        .entry(target)
+                        .or_default()
+                        .insert("potential-external-trait-dispatch".into());
+                }
             }
         } else if r.kind == "usage_export" {
             exposed
@@ -243,6 +264,66 @@ mod tests {
             target: target.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn foreign_dispatch_depends_on_the_reachable_workspace_receiver() {
+        let rule = Rule::default();
+        let mut refs = vec![
+            declaration("app", "app::main", true),
+            declaration("domain", "domain::Live", false),
+            declaration("domain", "domain::Dead", false),
+            call("app", "app::main", "domain", "domain::Live"),
+        ];
+        for (method, owner) in [
+            ("app::live_impl", Some(("domain", "domain::Live"))),
+            ("app::dead_impl", Some(("domain", "domain::Dead"))),
+            ("app::foreign_impl", Some(("std", "std::Foreign"))),
+            ("app::non_adt_impl", None),
+        ] {
+            let mut implementation = declaration("app", method, false);
+            let d = implementation.usage.as_mut().unwrap();
+            d.owner_type = owner.map(|(u, n)| (u.into(), n.into()));
+            d.trait_member = Some(("std".into(), "std::Trait::dispatch".into()));
+            refs.push(implementation);
+        }
+        let observed = observe(&rule, &refs);
+        let dead: BTreeSet<_> = observed
+            .findings(&rule, &observed.reached)
+            .into_iter()
+            .map(|f| f.target)
+            .collect();
+        assert_eq!(
+            dead,
+            BTreeSet::from(["app::dead_impl".into(), "domain::Dead".into()])
+        );
+        for method in ["app::foreign_impl", "app::non_adt_impl"] {
+            assert!(observed.roots[method].contains("potential-external-trait-dispatch"));
+        }
+        assert!(!observed.roots.contains_key("app::live_impl"));
+    }
+
+    #[test]
+    fn test_units_contribute_neither_candidates_nor_edges_when_excluded() {
+        let mut test = declaration("tests", "tests::case", false);
+        test.usage.as_mut().unwrap().roots.push("test".into());
+        test.test_unit = true;
+        let mut test_call = call("tests", "tests::case", "app", "app::used_by_test");
+        test_call.test_unit = true;
+        let refs = [
+            declaration("app", "app::used_by_test", false),
+            test,
+            test_call,
+        ];
+        let rule: Rule = toml::from_str("").unwrap();
+        let with_tests = observe(&rule, &refs);
+        assert!(with_tests.findings(&rule, &with_tests.reached).is_empty());
+        let rule: Rule = toml::from_str("include_tests = false").unwrap();
+        let production = observe(&rule, &refs);
+        let findings = production.findings(&rule, &production.reached);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].target, "app::used_by_test");
+        assert!(production.roots.is_empty());
     }
 
     #[test]

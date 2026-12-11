@@ -16,7 +16,7 @@ members = ["crates/cratelens", "crates/cratelens-driver"]
 exclude = ["patch-source"]
 resolver = "3"
 '''
-PACKAGE = '[package]\nname = "{}"\nversion = "0.1.0"\nedition = "2024"\n'
+PACKAGE = '[package]\nname = "{}"\nversion = "0.1.0"\nedition = "2024"\npublish = false\n'
 
 ALLOWED_PATHS = """pub mod workspace_paths {
     pub fn normalize(p: &std::path::Path) {
@@ -44,10 +44,22 @@ PURE_MODULES = {
     "render": "pure-render",
 }
 
+CLEAN_MAIN = """fn main() {
+    cratelens::judge::accepts();
+    cratelens::boundaries::accepts();
+    cratelens::waivers::accepts();
+    cratelens::report::render::render();
+    cratelens::workspace_paths::normalize(std::path::Path::new("."));
+    cratelens::launcher::spawn();
+    cratelens::launcher::driver();
+}
+"""
+
 
 def mutating_cli():
     lines = [
         "pub fn entry() {}",
+        "pub fn never_called() {} // expect unreferenced",
         "pub mod check { pub fn run() {} }",
         "pub mod cargo_scan { pub fn run() {} }",
         "pub mod launcher { pub fn run() {} }",
@@ -98,8 +110,9 @@ def fixture(ws, policy):
     write(ws, DRIVER_CRATE / "Cargo.toml", PACKAGE.format("cratelens-driver"))
     write(ws, DRIVER_CRATE / "build.rs", "fn main() {}\n")
     write(ws, CLI_LIB, CLEAN_CLI)
-    write(ws, DRIVER_LIB, ALLOWED_PATHS + "pub fn entry() {}\n")
-    write(ws, CLI_MAIN, "fn main() {}\n" + "// filler\n" * 149)
+    write(ws, DRIVER_LIB, ALLOWED_PATHS +
+          'pub fn entry() { workspace_paths::normalize(std::path::Path::new(".")); }\n')
+    write(ws, CLI_MAIN, CLEAN_MAIN + "// filler\n" * (150 - len(CLEAN_MAIN.splitlines())))
     write(ws, GENERAL_LIMIT, "// filler\n" * 450)
     subprocess.run(["git", "init", "--quiet"], cwd=ws, check=True)
     subprocess.run(["git", "add", "--", "."], cwd=ws, check=True)

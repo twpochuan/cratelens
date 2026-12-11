@@ -79,6 +79,38 @@ def qualify(ws):
     assert not usage_findings(partial), partial["findings"]
 
 
+def derive_and_test_usage(ws):
+    policy = ws / "cratelens.toml"
+    gating = 'version = 1\n[[rules.unreferenced]]\nseverity = "error"\n'
+    for setting in ("", "include_tests = true\n"):
+        policy.write_text(gating + setting, encoding="utf-8")
+        result = check(ws, 0)
+        assert result["verdict"] == "PASS" and not usage_findings(result), result
+
+    policy.write_text(gating + "include_tests = false\n", encoding="utf-8")
+    unused = usage_findings(check(ws, 1))
+    assert unused.keys() == {f"derive_usage::{name}" for name in
+                             ("unit_test_only", "helper_only", "integration_only")}, unused
+
+    main = ws / "src/main.rs"
+    calls = "".join(f"    derive_usage::{name}();\n" for name in
+                    ("unit_test_only", "helper_only", "integration_only"))
+    main.write_text(main.read_text(encoding="utf-8").replace("fn main() {\n", "fn main() {\n" + calls),
+                    encoding="utf-8")
+    assert not usage_findings(check(ws, 0))
+
+    with (ws / "src/lib.rs").open("a", encoding="utf-8") as source:
+        source.write("\n#[derive(Debug, Clone, Serialize, Deserialize)]\n"
+                     "pub struct Dead { pub unused: u32 }\n"
+                     "pub const UNUSED_LIMIT: usize = 1;\n")
+    main.write_text(main.read_text(encoding="utf-8").replace(
+        "fn main() {", "fn main() {\n    const UNUSED_NESTED: usize = 2;"), encoding="utf-8")
+    dead = usage_findings(check(ws, 1))
+    assert {"derive_usage::Dead", "derive_usage::UNUSED_LIMIT",
+            "derive_usage::main::UNUSED_NESTED"} <= dead.keys(), dead
+    assert all(f["severity"] == "error" for f in dead.values())
+
+
 def main():
     os.environ.setdefault("RUSTUP_TOOLCHAIN", subprocess.check_output(
         ["rustup", "show", "active-toolchain"], cwd=ROOT, encoding="utf-8").split()[0])
@@ -86,6 +118,14 @@ def main():
         ws = Path(tmp) / "workspace"
         shutil.copytree(ROOT / "tests/corpus/usage", ws, ignore=shutil.ignore_patterns("target"))
         qualify(ws)
+    with tempfile.TemporaryDirectory(prefix="cratelens derive usage ") as tmp:
+        ws = Path(tmp) / "consumer"
+        shutil.copytree(ROOT / "tests/corpus/derive-usage", ws)
+        # Reuse the exact derive toolchain already fetched for the product build.
+        shutil.copyfile(ROOT / "Cargo.lock", ws / "Cargo.lock")
+        subprocess.run(["cargo", "metadata", "--offline", "--format-version=1"], cwd=ws,
+                       stdout=subprocess.DEVNULL, check=True)
+        derive_and_test_usage(ws)
     with tempfile.TemporaryDirectory(prefix="cratelens const body ") as tmp:
         ws = Path(tmp)
         (ws / "src").mkdir()

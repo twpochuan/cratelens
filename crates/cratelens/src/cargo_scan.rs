@@ -3,6 +3,7 @@ mod cache;
 mod facts;
 mod invocation;
 mod metadata;
+mod unit;
 use crate::{launcher::Toolchain, selection::Selection};
 use build::{build, clear_workspace_products, packages};
 use facts::Scan;

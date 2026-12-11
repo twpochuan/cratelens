@@ -1,5 +1,10 @@
 version = 1
 
+[[rules.unreferenced]]
+from = "**"
+include_tests = false
+severity = "error"
+
 [[rules.forbid]]
 id = "pure-judge"
 from = "cratelens::judge::**"
@@ -80,10 +85,11 @@ severity = "error"
 "cargo_scan::build" = ["cargo_scan::invocation", "launcher"]
 "cargo_scan::cache" = ["launcher", "selection"]
 "cargo_scan::cache::tests" = ["cargo_scan::cache", "cargo_scan::invocation"]
-"cargo_scan::facts" = ["cargo_scan::build", "judge"]
-"cargo_scan::facts::tests" = ["cargo_scan::facts"]
+"cargo_scan::facts" = ["cargo_scan::build", "cargo_scan::unit"]
 "cargo_scan::invocation" = ["selection"]
 "cargo_scan::metadata" = ["cargo_scan::invocation"]
+"cargo_scan::unit" = ["judge", "launcher"]
+"cargo_scan::unit::tests" = ["cargo_scan::invocation", "cargo_scan::unit"]
 "check" = ["check::analysis", "check::options", "diff", "init", "report::render", "snapshot"]
 "check::analysis" = ["boundaries", "cargo_scan", "policy::health", "policy_checks"]
 "check::options" = ["report", "selection"]
@@ -126,9 +132,10 @@ severity = "error"
 "cargo_scan::cache" = []
 "cargo_scan::cache::tests" = []
 "cargo_scan::facts" = []
-"cargo_scan::facts::tests" = []
 "cargo_scan::invocation" = []
 "cargo_scan::metadata" = []
+"cargo_scan::unit" = []
+"cargo_scan::unit::tests" = []
 "check" = []
 "check::analysis" = []
 "check::options" = []
