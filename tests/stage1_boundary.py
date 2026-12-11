@@ -102,11 +102,16 @@ def standalone_toolchain(directory, original, host):
     binary.mkdir(parents=True)
     rustlib.mkdir(parents=True)
     for name in ["rustc", "rustdoc"]:
-        copy_or_link(original / "bin" / (name + EXE), binary / (name + EXE))
+        shutil.copy2(original / "bin" / (name + EXE), binary / (name + EXE))
     for subdir in ("bin", "lib"):
         for file in (original / subdir).iterdir():
             if file.is_file() and (file.suffix in (".dll", ".dylib") or ".so" in file.suffixes):
-                copy_or_link(file, directory / subdir / file.name)
+                # rustc can locate its sysroot from the loaded driver library.
+                # Give that library a distinct file identity in each root.
+                if "rustc_driver" in file.name:
+                    shutil.copy2(file, directory / subdir / file.name)
+                else:
+                    copy_or_link(file, directory / subdir / file.name)
     # The standard library and platform linker are required for Cargo. Keep their existing
     # layout while excluding the unrelated component registries in lib/rustlib itself.
     target_lib = original / "lib" / "rustlib" / host
@@ -264,8 +269,10 @@ def run(cli: Path):
         copy_or_link(shim, frontend)
         config = workspace / ".cargo" / "config.toml"
         config.write_text("[build]\nrustc = " + json.dumps(str(frontend)) + "\n", encoding="utf-8")
-        custom = {**env, "BOUNDARY_NATIVE_RUSTC": str(original / "bin" / ("rustc" + EXE))}
+        custom = {**env, "BOUNDARY_NATIVE_RUSTC": str(original / "bin" / ("rustc" + EXE)),
+                  "PATH": str(original / "bin") + os.pathsep + env["PATH"]}
         del custom["RUSTC"]
+        assert Path(command(["rustc", "--print", "sysroot"], workspace, custom).strip()).samefile(original)
         check(instrumented, workspace, custom, 0)
         assert sum(row["role"] == "compiler-cfg-probe" for row in records(log)) == 1
         different_root = {**custom, "BOUNDARY_NATIVE_RUSTC": env["RUSTC"]}
