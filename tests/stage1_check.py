@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 
 from stage1_boundary import run as run_boundary
+from stage1_derive_unsafe import run as run_derive_unsafe
+from stage1_macro_sites import check_macro_sites
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -134,6 +136,8 @@ def main():
         if direct(Path(first)) != direct(Path(second)):
             raise AssertionError("the same direct references differed after moving the workspace")
     run_boundary(CLI)
+    check_macro_sites(CLI)
+    run_derive_unsafe(CLI)
     print("Stage 1 direct references, Cargo selection, evidence gaps, and native identity passed.")
 
 

@@ -42,7 +42,15 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
                     .of_trait
                     .is_some_and(|h| h.safety.is_unsafe()) =>
             {
-                self.marker(item.hir_id(), item.span, "unsafe")
+                // The built-in Clone derive emits a hidden unsafe TrivialClone impl for copies.
+                let id = item.owner_id.to_def_id();
+                let derived_trivial_clone = self.tcx.is_builtin_derived(id)
+                    && self
+                        .tcx
+                        .is_lang_item(self.tcx.impl_trait_id(id), hir::LangItem::TrivialClone);
+                if !derived_trivial_clone {
+                    self.marker(item.hir_id(), item.span, "unsafe")
+                }
             }
             _ => {}
         }
