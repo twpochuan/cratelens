@@ -306,9 +306,9 @@ impl<'tcx> Collector<'_, 'tcx> {
             return;
         }
         let span = path.segments.last().map_or(path.span, |s| s.ident.span);
-        // A built-in macro can give a generated segment a root-context span in
-        // its definition. The HIR node at the same byte range retains the callsite.
-        let span = if span.ctxt().is_root() && self.tcx.sess.source_map().is_imported(span) {
+        // A generated segment can point into the macro definition, even for
+        // local macros. The HIR node at the same byte range retains the call site.
+        let span = if span.ctxt().is_root() {
             let node = self.tcx.hir_span_with_body(id);
             if node.source_equal(span) && !node.ctxt().is_root() {
                 node

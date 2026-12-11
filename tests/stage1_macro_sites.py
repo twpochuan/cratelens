@@ -54,3 +54,16 @@ to = ["core::macros::debug_assert", "core::panicking::panic"]
         gap, = partial["coverage"]["gaps"]
         assert partial["verdict"] == "INCOMPLETE" and gap["code"] == "driver_io_error", partial
         assert "macro_sites [lib]" in gap["detail"] and ": 2 direct references" in gap["detail"], gap
+
+        policy.write_text("version = 1\n", encoding="utf-8")
+        for case in ("consumed_test", "shadowed_outer"):
+            shutil.copyfile(ws / "cases" / f"{case}.rs", ws / "src/lib.rs")
+            report = check(2, "--features", "shadow")
+            gap, = report["coverage"]["gaps"]
+            assert report["verdict"] == "INCOMPLETE" and gap["code"] == "driver_io_error", (case, report)
+            assert "macro_sites [lib]" in gap["detail"] and ": 1 direct references" in gap["detail"], (case, gap)
+
+        for case in ("disabled_crate", "disabled_item"):
+            shutil.copyfile(ws / "cases" / f"{case}.rs", ws / "src/lib.rs")
+            report = check(0)
+            assert report["verdict"] == "PASS" and not report["coverage"]["gaps"], (case, report)
