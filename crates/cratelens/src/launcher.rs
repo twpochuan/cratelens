@@ -1,9 +1,10 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Output};
 
 #[cfg(target_os = "windows")]
 const LOADER_PATH: (&str, &str) = ("PATH", "bin");
@@ -13,7 +14,11 @@ const LOADER_PATH: (&str, &str) = ("DYLD_LIBRARY_PATH", "lib");
 const LOADER_PATH: (&str, &str) = ("LD_LIBRARY_PATH", "lib");
 
 fn output_text(command: &mut Command, operation: &str) -> Result<String, String> {
-    let output = command.output().map_err(|e| format!("{operation}: {e}"))?;
+    checked_output(command.output(), operation)
+}
+
+fn checked_output(output: io::Result<Output>, operation: &str) -> Result<String, String> {
+    let output = output.map_err(|e| format!("{operation}: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
@@ -62,10 +67,7 @@ impl Toolchain {
         })
     }
 
-    pub(crate) fn target_cfg(
-        &self,
-        target: &str,
-    ) -> Result<std::collections::BTreeSet<String>, String> {
+    pub(crate) fn target_cfg(&self, target: &str) -> Result<BTreeSet<String>, String> {
         let output = output_text(
             Command::new(native_compiler(&self.sysroot))
                 .args(["--print", "cfg", "--target", target]),
@@ -109,130 +111,103 @@ fn driver_command(sysroot: &Path) -> Result<Command, String> {
     Ok(command)
 }
 
-fn executable(name: &Path) -> Option<PathBuf> {
-    if name.file_name().is_none_or(|part| part != name.as_os_str()) {
-        return Some(name.to_owned());
-    }
-    env::split_paths(&env::var_os("PATH")?).find_map(|dir| {
-        let candidate = dir.join(name);
-        #[cfg(windows)]
-        let candidate = if candidate.extension().is_none() {
-            candidate.with_extension("exe")
-        } else {
-            candidate
-        };
-        candidate.is_file().then_some(candidate)
-    })
-}
-
 fn native_compiler(sysroot: &Path) -> PathBuf {
     sysroot
         .join("bin")
         .join(format!("rustc{}", env::consts::EXE_SUFFIX))
 }
 
-// Image builders can turn rustup's hard links into separate regular files.
-fn same_executable(left: &Path, right: &Path) -> io::Result<bool> {
-    if same_file::is_same_file(left, right)? {
-        return Ok(true);
-    }
-    let mut left = fs::File::open(left)?;
-    let mut right = fs::File::open(right)?;
-    let mut remaining = left.metadata()?.len();
-    if remaining != right.metadata()?.len() {
-        return Ok(false);
-    }
-    let (mut a, mut b) = ([0; 16384], [0; 16384]);
-    while remaining > 0 {
-        let size = remaining.min(a.len() as u64) as usize;
-        left.read_exact(&mut a[..size])?;
-        right.read_exact(&mut b[..size])?;
-        if a[..size] != b[..size] {
-            return Ok(false);
+// Opening a regular file does not establish that the OS can execute it. Keep
+// searching on the same lookup failures as PATH execution. A started compiler
+// owns its result, including a nonzero exit status.
+fn compiler_version(name: &Path) -> Result<(PathBuf, String), String> {
+    let search = name.file_name() == Some(name.as_os_str());
+    let candidates = if search {
+        let path = env::var_os("PATH").ok_or("no PATH for the Cargo compiler")?;
+        env::split_paths(&path).map(|dir| dir.join(name)).collect()
+    } else {
+        vec![name.to_owned()]
+    };
+    for candidate in candidates {
+        #[cfg(windows)]
+        let candidate = if candidate.extension().is_none() {
+            candidate.with_extension("exe")
+        } else {
+            candidate
+        };
+        if search && !candidate.is_file() {
+            continue;
         }
-        remaining -= size as u64;
+        let path = std::path::absolute(candidate).map_err(|e| format!("locate compiler: {e}"))?;
+        let result = Command::new(&path).arg("-vV").output();
+        if search
+            && let Err(e) = &result
+            && matches!(
+                e.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+            )
+        {
+            continue;
+        }
+        let version = checked_output(result, &format!("probe {} -vV", path.display()))?;
+        return Ok((path, version));
     }
-    Ok(true)
+    Err(format!(
+        "cannot find an executable Cargo compiler named {}",
+        name.display()
+    ))
 }
 
-// Homebrew wraps each rustup entry point separately. Match its complete two-line
-// launcher and literal paths before treating the inner executable as a proxy.
-fn homebrew_launcher(script: &Path, name: &str) -> Option<(String, PathBuf)> {
-    let script = crate::workspace_paths::canonical(script).ok()?;
-    if script.metadata().ok()?.len() > 4096 {
-        return None;
-    }
-    let target = script
-        .parent()?
-        .parent()?
-        .join("libexec")
-        .join("bin")
-        .join(name);
-    let literal_path = |s: &str| {
-        Path::new(s).is_absolute()
-            && !s
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '"' | '$' | '\\' | '`'))
+// Run the probes inside Cargo's wrapper environment. Keep argv[0]: multicall
+// frontends can select the tool according to the name used to invoke them.
+fn probe_compiler(compiler: &Path, marker: &Path) -> Result<(), String> {
+    let (actual, version) = compiler_version(compiler)?;
+    let name = actual
+        .to_str()
+        .ok_or("compiler path must be valid Unicode")?;
+    let query = |path: &Path, args: &[&str]| {
+        output_text(
+            Command::new(path).args(args),
+            &format!("probe {} {}", path.display(), args.join(" ")),
+        )
     };
-    let contents = fs::read_to_string(script).ok()?;
-    let (settings, destination) = contents
-        .strip_prefix("#!/bin/bash\nRUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS=\"")?
-        .strip_suffix("\"  \"$@\"\n")?
-        .split_once("\" exec \"")?;
-    if !literal_path(settings)
-        || !literal_path(destination)
-        || Path::new(destination).file_name()? != name
-        || !same_file::is_same_file(destination, &target).ok()?
-    {
-        return None;
-    }
-    Some((settings.to_owned(), target))
-}
-
-// Only admit a rustc proxy if it is rustup itself and selects this same compiler.
-pub(crate) fn rustup_proxy(sysroot: &Path) -> Result<PathBuf, String> {
-    let rustup = executable(Path::new("rustup")).ok_or("rustup absent from PATH")?;
-    let proxy = executable(Path::new("rustc")).ok_or("rustc absent from PATH")?;
-    let matched = match homebrew_launcher(&rustup, "rustup") {
-        Some((settings, inner)) => {
-            homebrew_launcher(&proxy, "rustc").is_some_and(|(other, compiler)| {
-                settings == other && same_file::is_same_file(compiler, &inner).unwrap_or(false)
-            })
-        }
-        None => same_executable(&proxy, &rustup).unwrap_or(false),
-    };
-    if !matched {
+    let commit = version_field(&version, "commit-hash: ")?;
+    let host = version_field(&version, "host: ")?;
+    let expected = env::var("CRATELENS_COMPILER_ID").map_err(|e| e.to_string())?;
+    if format!("{commit} {host}") != expected {
         return Err(format!(
-            "{} differs from {}",
-            proxy.display(),
-            rustup.display()
+            "Cargo compiler reports {commit} {host}, expected {expected}"
         ));
     }
-    let selected = output_text(
-        Command::new(&rustup).args(["which", "rustc"]),
-        "locate rustup compiler",
-    )?;
-    if !same_file::is_same_file(&selected, native_compiler(sysroot)).unwrap_or(false) {
+    let sysroot = env::var_os("CRATELENS_SYSROOT")
+        .map(PathBuf::from)
+        .ok_or("missing analysis sysroot")?;
+    let root = query(&actual, &["--print", "sysroot"])?;
+    let canonical = |path: &Path| {
+        crate::workspace_paths::canonical(path)
+            .map_err(|e| format!("resolve compiler sysroot {}: {e}", path.display()))
+    };
+    if !Path::new(&root).is_absolute() || canonical(Path::new(&root))? != canonical(&sysroot)? {
         return Err(format!(
-            "rustup at {} selected {selected}",
-            rustup.display()
+            "Cargo compiler reports sysroot {root}, expected {}",
+            sysroot.display()
         ));
     }
-    Ok(proxy)
-}
-
-// Other frontends may inject flags. Replaying their original Cargo arguments
-// would analyze a different program.
-fn cargo_compiler_is_native(compiler: &Path, sysroot: &Path) -> bool {
-    let Some(actual) = executable(compiler) else {
-        return false;
+    let cfg = |path: &Path| -> Result<BTreeSet<String>, String> {
+        Ok(query(path, &["--print", "cfg"])?
+            .lines()
+            .map(str::to_owned)
+            .collect())
     };
-    same_file::is_same_file(&actual, native_compiler(sysroot)).unwrap_or(false)
-        || env::var_os("CRATELENS_RUSTUP_PROXY").is_some_and(|proxy| {
-            let expected_name = format!("rustc{}", env::consts::EXE_SUFFIX);
-            actual.file_name() == Some(expected_name.as_ref())
-                && same_file::is_same_file(&actual, proxy).unwrap_or(false)
-        })
+    if cfg(&actual)? != cfg(&native_compiler(&sysroot))? {
+        return Err(format!(
+            "{} reports a different cfg set from the native compiler",
+            actual.display()
+        ));
+    }
+    fs::write(marker, name).map_err(|e| format!("record selected compiler: {e}"))?;
+    println!("{version}");
+    Ok(())
 }
 
 pub(crate) fn wrap(args: &[OsString]) -> ExitCode {
@@ -240,6 +215,17 @@ pub(crate) fn wrap(args: &[OsString]) -> ExitCode {
         eprintln!("missing Cargo compiler argument");
         return ExitCode::from(2);
     };
+    if let Some(file) = env::var_os("CRATELENS_COMPILER_PROBE")
+        && matches!(flags, [flag] if flag == "-vV")
+    {
+        return match probe_compiler(Path::new(compiler), Path::new(&file)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::from(2)
+            }
+        };
+    }
     let compiler_query = flags.iter().any(|flag| {
         let flag = flag.to_string_lossy();
         matches!(
@@ -254,15 +240,10 @@ pub(crate) fn wrap(args: &[OsString]) -> ExitCode {
             eprintln!("missing analysis sysroot");
             return ExitCode::from(2);
         };
-        if !cargo_compiler_is_native(Path::new(compiler), Path::new(&sysroot)) {
-            let actual = executable(Path::new(compiler)).unwrap_or_else(|| compiler.into());
-            let proof = env::var_os("CRATELENS_PROXY_DIAGNOSTIC").unwrap_or_default();
+        if env::var_os("CRATELENS_VERIFIED_COMPILER").as_ref() != Some(compiler) {
             eprintln!(
-                "cratelens toolchain_mismatch: Cargo selected {} ({}), expected {}. {}",
-                Path::new(compiler).display(),
-                actual.display(),
-                native_compiler(Path::new(&sysroot)).display(),
-                proof.to_string_lossy()
+                "cratelens toolchain_mismatch: Cargo selected an unverified compiler: {}",
+                Path::new(compiler).display()
             );
             return ExitCode::from(2);
         }

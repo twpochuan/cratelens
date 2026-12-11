@@ -101,13 +101,56 @@ pub(super) struct Build {
     pub(super) finished: Option<bool>,
 }
 
+fn verified_compiler(
+    root: &Path,
+    tc: &Toolchain,
+    run: &RunDir,
+    wrapper: &Path,
+) -> Result<PathBuf, Error> {
+    // Stable Cargo resolves build.rustc, including inherited configuration and relative paths.
+    // A dry run on an empty private target directory asks the wrapper for -vV without building.
+    let probe = run.0.join("selected-compiler");
+    let scratch = run.0.join("compiler-probe");
+    let output = cargo()
+        .current_dir(root)
+        .args(["clean", "--dry-run", "--locked", "--target-dir"])
+        .arg(&scratch)
+        .env("CARGO_BUILD_BUILD_DIR", &scratch)
+        .env("CARGO_CACHE_RUSTC_INFO", "0")
+        .env("RUSTC_WORKSPACE_WRAPPER", wrapper)
+        .env("CRATELENS_WRAPPING", "1")
+        .env(
+            "CRATELENS_COMPILER_ID",
+            format!("{} {}", tc.commit, tc.host),
+        )
+        .env("CRATELENS_SYSROOT", &tc.sysroot)
+        .env("CRATELENS_COMPILER_PROBE", &probe)
+        .output()
+        .map_err(|e| Error::Incomplete(format!("toolchain_mismatch: probe Cargo compiler: {e}")))?;
+    if !output.status.success() {
+        return Err(Error::Incomplete(format!(
+            "toolchain_mismatch: probe Cargo compiler: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    std::fs::read_to_string(probe)
+        .map(PathBuf::from)
+        .map_err(|e| {
+            Error::Incomplete(format!(
+                "toolchain_mismatch: Cargo did not identify its compiler: {e}"
+            ))
+        })
+}
+
 fn check_command(
     root: &Path,
     s: &Selection,
     tc: &Toolchain,
     output: &Path,
     facts: &Path,
-) -> Result<Command, Error> {
+    wrapper: &Path,
+    compiler: &Path,
+) -> Command {
     let mut command = cargo();
     command
         .current_dir(root)
@@ -127,32 +170,19 @@ fn check_command(
         .arg(output)
         .env("CARGO_TARGET_DIR", output)
         .env("CARGO_BUILD_BUILD_DIR", output)
-        .env(
-            "RUSTC_WORKSPACE_WRAPPER",
-            env::current_exe()
-                .map_err(|e| Error::Incomplete(format!("driver_io_error: locate launcher: {e}")))?,
-        )
+        .env("RUSTC_WORKSPACE_WRAPPER", wrapper)
+        // Pin the exact frontend that passed the probes for this scan, including bare PATH selections.
+        .env("RUSTC", compiler)
+        .env("CRATELENS_VERIFIED_COMPILER", compiler)
+        .env_remove("CRATELENS_COMPILER_PROBE")
         .env("CRATELENS_WRAPPING", "1")
         .env("CRATELENS_SYSROOT", &tc.sysroot)
         .env("CRATELENS_WORKSPACE_ROOT", root)
         .env("CRATELENS_FACTS_DIR", facts)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    command.env_remove("CRATELENS_RUSTUP_PROXY");
-    command.env_remove("CRATELENS_PROXY_DIAGNOSTIC");
-    match crate::launcher::rustup_proxy(&tc.sysroot) {
-        Ok(proxy) => {
-            command.env("CRATELENS_RUSTUP_PROXY", &proxy).env(
-                "CRATELENS_PROXY_DIAGNOSTIC",
-                format!("verified proxy {}", proxy.display()),
-            );
-        }
-        Err(detail) => {
-            command.env("CRATELENS_PROXY_DIAGNOSTIC", detail);
-        }
-    }
     feature_args(&mut command, s);
-    Ok(command)
+    command
 }
 
 struct CargoResult {
@@ -220,15 +250,28 @@ pub(super) fn build(
     run: &RunDir,
     build_dir: &Path,
 ) -> Result<Build, Error> {
-    let command = || check_command(root, s, tc, build_dir, &run.0.join("facts"));
+    let wrapper = env::current_exe()
+        .map_err(|e| Error::Incomplete(format!("driver_io_error: locate launcher: {e}")))?;
+    let compiler = verified_compiler(root, tc, run, &wrapper)?;
+    let command = || {
+        check_command(
+            root,
+            s,
+            tc,
+            build_dir,
+            &run.0.join("facts"),
+            &wrapper,
+            &compiler,
+        )
+    };
     // Let Cargo resolve its configured lock (including inherited or included config) read-only.
-    let mut locked = command()?;
+    let mut locked = command();
     locked.arg("--locked");
     let mut outcome = collect(locked)?;
     if outcome.missing_lock() {
         // Cargo distinguishes absent locks from existing locks that need updating. Only
         // the absent case may resolve a new graph, using an entirely private lockfile.
-        let mut isolated = command()?;
+        let mut isolated = command();
         isolated.env("CARGO_RESOLVER_LOCKFILE_PATH", run.0.join("Cargo.lock"));
         outcome = collect(isolated)?;
     }

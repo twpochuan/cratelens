@@ -78,6 +78,7 @@ def main():
         repository = reports(ROOT, profile, destination, os.environ.get("GITHUB_STEP_SUMMARY"),
                              bootstrap_driver=True)
         decision = verify(repository, "PASS", 0)
+        assert not any(f["rule"] == "limits.file_lines" for f in decision["findings"])
         assert decision["execution"]["configuration"]["profile"] == profile
         if sha := os.environ.get("GITHUB_SHA"):
             assert decision["execution"]["checked_sha"] == sha, decision["execution"]["checked_sha"]

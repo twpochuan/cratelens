@@ -46,39 +46,36 @@ reason = "Use the approved entry point."
     check(ws, "--config", policy.name, status=0, verdict="PASS")
     # Cargo also accepts the rustup-managed compiler by its bare executable name.
     check(ws, status=0, verdict="PASS", env={**os.environ, "RUSTC": "rustc"})
-    # Hosted images may install the proxy as a copy and keep rustup elsewhere on PATH.
+    # Hosted images may copy the compiler frontend into another directory on PATH.
     proxy_dir = root / "copied compiler"
     proxy_dir.mkdir()
     suffix = ".exe" if os.name == "nt" else ""
     proxy = proxy_dir / ("rustc" + suffix)
-    rustup = Path(shutil.which("rustup")).resolve()
-    with rustup.open("rb") as f:
-        if f.read(2) == b"#!":
-            rustup = rustup.parent.parent / "libexec/bin/rustup"
-    shutil.copy2(rustup, proxy_dir / ("rustup" + suffix))
-    shutil.copy2(rustup, proxy)
-    assert not proxy.samefile(rustup)
+    system_rustc = Path(shutil.which("rustc")).absolute()
+    shutil.copy2(system_rustc, proxy)
+    assert not proxy.samefile(system_rustc)
     def proxy_env(directory):
         return {**os.environ, "PATH": str(directory) + os.pathsep + os.environ["PATH"], "RUSTC": "rustc"}
     check(ws, status=0, verdict="PASS", env=proxy_env(proxy_dir))
     if os.name != "nt":
-        keg = root / "packaged rustup"
-        bins, inner = keg / "bin", keg / "libexec/bin"
-        bins.mkdir(parents=True)
-        inner.mkdir(parents=True)
-        shutil.copy2(rustup, inner / "rustup")
-        (inner / "rustc").symlink_to("rustup")
-        def wrapper(name, extra=""):
-            path = bins / name
-            path.write_text(
-                f'#!/bin/bash\nRUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS="{root}/settings.toml" '
-                f'exec "{inner / name}" {extra} "$@"\n', encoding="utf-8")
-            path.chmod(0o755)
-        wrapper("rustup")
-        wrapper("rustc")
-        check(ws, status=0, verdict="PASS", env=proxy_env(bins))
-        wrapper("rustc", "--cfg altered")
-        output = check(ws, status=2, verdict="INCOMPLETE", env=proxy_env(bins))
+        shims = root / "compiler shims"
+        shims.mkdir()
+        forwarding = shims / "rustc"
+        forwarding.write_text('#!/bin/sh\nexec "$TEST_RUSTC" "$@"\n', encoding="utf-8")
+        forwarding.chmod(0o755)
+        scoped = {**proxy_env(shims), "TEST_RUSTC": str(system_rustc)}
+        check(ws, status=0, verdict="PASS", env=scoped)
+        # execvp skips regular files that cannot execute and continues searching PATH.
+        shadow = root / "ineligible compiler"
+        shadow.mkdir()
+        (shadow / "my-rustc").write_text("not executable\n", encoding="utf-8")
+        (shadow / "my-rustc").chmod(0o644)
+        (shims / "my-rustc").symlink_to(forwarding)
+        named = {**scoped, "RUSTC": "my-rustc", "PATH": str(shadow) + os.pathsep + scoped["PATH"]}
+        subprocess.run(["my-rustc", "-vV"], cwd=ws, env=named, check=True, capture_output=True)
+        check(ws, status=0, verdict="PASS", env=named)
+        forwarding.write_text('#!/bin/sh\nexec "$TEST_RUSTC" --cfg altered "$@"\n', encoding="utf-8")
+        output = check(ws, status=2, verdict="INCOMPLETE", env=scoped)
         assert "toolchain_mismatch" in "\n".join(output), output
     policy.write_text(template.replace("SCOPE", "restricted"), encoding="utf-8")
     result = check(ws, status=1, verdict="VIOLATION")

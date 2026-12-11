@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 #[derive(Clone, Default, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Declaration {
     pub candidate: bool,
+    pub derived_in: Option<String>,
     pub exposed_by: Option<String>,
     pub owner_type: Option<(String, String)>,
     pub roots: Vec<String>,
@@ -18,6 +19,8 @@ pub(crate) struct Reference {
     pub api_owner: Option<String>,
     #[serde(skip)]
     pub publishable_api: bool,
+    #[serde(skip)]
+    pub test_unit: bool,
     pub source: String,
     pub source_module: String,
     pub target: String,

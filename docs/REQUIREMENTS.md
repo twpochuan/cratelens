@@ -18,7 +18,7 @@ A maintainer commits a declarative `cratelens.toml`. CI analyzes a fixed candida
 
 The project owns its requirements, exceptions and review permissions. CrateLens reads policy, gathers facts and produces a verdict. The hosting platform identifies the merge candidate, protects the policy file and decides whether users can merge.
 
-The source checkout, public build dependencies and documented toolchain suffice to build, test, package and use the product. Private project management is separate. Governance documents, credentials, approvals and receipts stay out of product commits, CI requirements and release archives. [Repository conventions](../AGENTS.md).
+The source checkout, public build dependencies and documented toolchain suffice to build, test, package and use the product. GitHub pull requests carry changes through native CI and self-checks. Private records, credentials and local checkout paths stay out of product commits and release archives. [Repository conventions](../AGENTS.md).
 
 All project documentation, source identifiers, comments, examples, fixtures, diagnostics and commit messages use English. Public files use repository-relative paths and portable, generic examples.
 
@@ -89,6 +89,8 @@ Use Cargo's ordinary cache for reusable builds. A Cargo freshness hit may skip t
 
 The analysis child uses an isolated `CARGO_TARGET_DIR` such as `target/cratelens`. Resolve or clear inherited `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` settings in that child before installing the workspace wrapper. Preserve the caller's environment and keep third-party dependency builds outside the driver.
 
+Verify Cargo's selected compiler once per scan in its configured environment. Its commit, host, canonical sysroot and native `--print cfg` set must match the selected toolchain. Compiler frontends must forward compilation arguments faithfully.
+
 ## 4. Policy semantics
 
 | Rule | Meaning |
@@ -135,6 +137,8 @@ Cover public function and method inputs and results, nested type arguments, publ
 For each leak, print the public item and exposure site, forbidden type and original definition. A compilation error cannot count as proof that the expected leak was detected.
 
 `unreferenced` starts from entry points, tests, exported symbols, publicly reachable APIs of publishable crates and explicit project roots. An internal crate marked `publish = false` can expose unused workspace-only `pub` items. Print the root and scenario assumptions. A possible missing user or uncovered required unit prevents a definitive absence finding.
+
+Each rule accepts `include_tests` (default `true`). Set it to `false` to exclude test compilation units and test roots from that rule. Unit and integration tests can then neither keep production items reachable nor appear as candidates themselves. Anonymous `const _` declarations are excluded from candidates; named constants remain eligible. A foreign trait implementation on a local type follows the type's reachability, including derive-generated methods and their helpers. Implementations with an unknown or external receiver remain conservative roots.
 
 ### Manifest and physical lines
 

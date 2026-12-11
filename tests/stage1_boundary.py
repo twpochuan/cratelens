@@ -25,7 +25,10 @@ def proxy(role, args):
         event(role=role, args=args)
         return subprocess.call(args)
     if role == "selected-rustc":
-        return subprocess.call([os.environ["BOUNDARY_NATIVE_RUSTC"], "--cfg", "chosen_by_compiler", *args])
+        if args == ["--print", "cfg"]:
+            event(role="compiler-cfg-probe")
+        flags = ["--cfg", "altered"] if os.environ.get("BOUNDARY_ALTER_CFG") else []
+        return subprocess.call([os.environ["BOUNDARY_NATIVE_RUSTC"], *flags, *args])
     if role == "cargo-proxy":
         result = subprocess.run([os.environ["BOUNDARY_CARGO"], *args], stdout=subprocess.PIPE)
         if "check" in args:
@@ -99,11 +102,16 @@ def standalone_toolchain(directory, original, host):
     binary.mkdir(parents=True)
     rustlib.mkdir(parents=True)
     for name in ["rustc", "rustdoc"]:
-        copy_or_link(original / "bin" / (name + EXE), binary / (name + EXE))
+        shutil.copy2(original / "bin" / (name + EXE), binary / (name + EXE))
     for subdir in ("bin", "lib"):
         for file in (original / subdir).iterdir():
             if file.is_file() and (file.suffix in (".dll", ".dylib") or ".so" in file.suffixes):
-                copy_or_link(file, directory / subdir / file.name)
+                # rustc can locate its sysroot from the loaded driver library.
+                # Give that library a distinct file identity in each root.
+                if "rustc_driver" in file.name:
+                    shutil.copy2(file, directory / subdir / file.name)
+                else:
+                    copy_or_link(file, directory / subdir / file.name)
     # The standard library and platform linker are required for Cargo. Keep their existing
     # layout while excluding the unrelated component registries in lib/rustlib itself.
     target_lib = original / "lib" / "rustlib" / host
@@ -255,17 +263,27 @@ def run(cli: Path):
 
         (workspace / "withheld" / "src" / "lib.rs").write_text("pub fn healthy() {}\n")
         (workspace / "app" / "src" / "lib.rs").write_text(
-            "pub fn selected() { #[cfg(chosen_by_compiler)] external::blocked(); }\n"
+            "pub fn selected() { #[cfg(altered)] external::blocked(); }\n"
         )
         frontend = temp / ("selected-rustc" + EXE)
         copy_or_link(shim, frontend)
         config = workspace / ".cargo" / "config.toml"
         config.write_text("[build]\nrustc = " + json.dumps(str(frontend)) + "\n", encoding="utf-8")
-        custom = {**env, "BOUNDARY_NATIVE_RUSTC": env["RUSTC"]}
+        custom = {**env, "BOUNDARY_NATIVE_RUSTC": str(original / "bin" / ("rustc" + EXE)),
+                  "PATH": str(original / "bin") + os.pathsep + env["PATH"]}
         del custom["RUSTC"]
-        assert "chosen_by_compiler" in command([frontend, "--print", "cfg"], workspace, custom).splitlines()
+        assert Path(command(["rustc", "--print", "sysroot"], workspace, custom).strip()).samefile(original)
+        check(instrumented, workspace, custom, 0)
+        assert sum(row["role"] == "compiler-cfg-probe" for row in records(log)) == 1
+        different_root = {**custom, "BOUNDARY_NATIVE_RUSTC": env["RUSTC"]}
+        output = check(instrumented, workspace, different_root, 2)
+        assert "toolchain_mismatch" in output and "sysroot" in output, output
+        # Cargo alone supplies this setting; a probe launched in the parent's environment misses it.
+        with config.open("a", encoding="utf-8") as cfg:
+            cfg.write('[env]\nBOUNDARY_ALTER_CFG = "1"\n')
+        assert "altered" not in command([frontend, "--print", "cfg"], workspace, custom).splitlines()
         output = check(instrumented, workspace, custom, 2)
-        assert "toolchain_mismatch" in output, output
+        assert "toolchain_mismatch" in output and "cfg set" in output, output
         config.unlink()
 
         driver_shim.unlink()

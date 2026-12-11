@@ -1,7 +1,7 @@
 # Repository language and project management
 
-Use English for all CrateLens development content. This includes file and directory names, identifiers, code comments, documentation, configuration examples, fixtures, diagnostics, pull requests, and commit messages. Apply the same language rule to the development records in the private management project. Preserve the syntax of programming languages, mathematical notation, and external protocol identifiers.
+Use English for file and directory names, identifiers, code comments, documentation, configuration examples, fixtures, diagnostics, pull requests, and commit messages. Preserve the syntax of programming languages, mathematical notation, and external protocol identifiers.
 
-Manage CrateLens delivery with Keelume in a separate private project and Git repository. Create and commit its plans, work packages, reviews, evidence, receipts, and handoffs there. Identify the product revision in a private record by its Git commit. Keep private identifiers, checkout paths, credentials, and links to those records out of product commits and release archives.
+Deliver changes through GitHub pull requests to the protected default branch. Require four-platform native CI and the repository's CrateLens self-checks under both dev and release profiles with strict waivers. The owner approves public releases by reviewing and merging the version pull request.
 
-Commit product requirements, source, public tests, CI definitions, and release documentation here. A contributor or runner must be able to build, check, and package the selected product revision using a normal checkout and its declared public dependencies. CI and releases must work independently of any Keelume checkout, executable, hook, or approval record. The repository ignores `.keelume/` and `.keelume-local/` to avoid accidentally staging local management data.
+Keep private identifiers, local checkout paths, credentials, and private management records out of product commits and release archives. Contributors and runners must be able to build, check, and package the product from a normal checkout using its declared public dependencies.

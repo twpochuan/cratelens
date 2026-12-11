@@ -1,7 +1,7 @@
 use rustc_ast::{Attribute, CRATE_NODE_ID, Expr, MacCall};
 use rustc_expand::config::StripUnconfigured;
 use rustc_interface::interface::Config;
-use rustc_lint::{EarlyContext, EarlyLintPass, LintContext};
+use rustc_lint::{EarlyContext, EarlyLintPass, LintContext, LintPass, LintVec};
 use rustc_span::{BytePos, Span, sym};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -43,7 +43,15 @@ struct Calls {
     disabled: Vec<bool>,
 }
 
-rustc_session::impl_lint_pass!(Calls => []);
+impl LintPass for Calls {
+    fn name(&self) -> &'static str {
+        "Calls"
+    }
+
+    fn get_lints(&self) -> LintVec {
+        Vec::new()
+    }
+}
 
 impl EarlyLintPass for Calls {
     fn check_attributes(&mut self, cx: &EarlyContext<'_>, attrs: &[Attribute]) {
