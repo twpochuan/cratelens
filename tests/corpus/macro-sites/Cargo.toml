@@ -1,0 +1,11 @@
+[package]
+name = "macro-sites"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+active = []
+shadow = ["dep:attributes"]
+
+[dependencies]
+attributes = { path = "attributes", optional = true }
