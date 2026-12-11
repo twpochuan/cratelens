@@ -116,7 +116,7 @@ fn verified_compiler(
         .args(["clean", "--dry-run", "--locked", "--target-dir"])
         .arg(&scratch)
         .env("CARGO_BUILD_BUILD_DIR", &scratch)
-        .env("RUSTC_CACHE_RUSTC_INFO", "0")
+        .env("CARGO_CACHE_RUSTC_INFO", "0")
         .env("RUSTC_WORKSPACE_WRAPPER", wrapper)
         .env("CRATELENS_WRAPPING", "1")
         .env(
