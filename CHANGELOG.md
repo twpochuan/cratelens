@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- ` fix: correct production reachability and verify compiler frontends ` (`21c64ff08902`)
+
 ## 0.1.0
 
 - ` Define the standalone CI-first architecture checker ` (`e67253aa4859`)
