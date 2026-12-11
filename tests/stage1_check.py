@@ -65,6 +65,15 @@ reason = "Use the approved entry point."
         forwarding.chmod(0o755)
         scoped = {**proxy_env(shims), "TEST_RUSTC": str(system_rustc)}
         check(ws, status=0, verdict="PASS", env=scoped)
+        # execvp skips regular files that cannot execute and continues searching PATH.
+        shadow = root / "ineligible compiler"
+        shadow.mkdir()
+        (shadow / "my-rustc").write_text("not executable\n", encoding="utf-8")
+        (shadow / "my-rustc").chmod(0o644)
+        (shims / "my-rustc").symlink_to(forwarding)
+        named = {**scoped, "RUSTC": "my-rustc", "PATH": str(shadow) + os.pathsep + scoped["PATH"]}
+        subprocess.run(["my-rustc", "-vV"], cwd=ws, env=named, check=True, capture_output=True)
+        check(ws, status=0, verdict="PASS", env=named)
         forwarding.write_text('#!/bin/sh\nexec "$TEST_RUSTC" --cfg altered "$@"\n', encoding="utf-8")
         output = check(ws, status=2, verdict="INCOMPLETE", env=scoped)
         assert "toolchain_mismatch" in "\n".join(output), output

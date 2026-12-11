@@ -126,10 +126,10 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
             }
             if let Some((unit, name)) = &d.trait_member {
                 let member = (unit.as_str(), name.as_str());
-                if workspace_units.contains(member.0) {
-                    // A workspace trait can dispatch to any of its observed implementations.
+                graph.entry(target).or_default().insert(member);
+                if member.0 == target.0 {
+                    // A trait declared in the implementation's crate can dispatch locally.
                     graph.entry(member).or_default().insert(target);
-                    graph.entry(target).or_default().insert(member);
                 } else if let Some((unit, name)) = &d.owner_type
                     && workspace_units.contains(unit.as_str())
                 {
@@ -273,6 +273,7 @@ mod tests {
             declaration("app", "app::main", true),
             declaration("domain", "domain::Live", false),
             declaration("domain", "domain::Dead", false),
+            declaration("contracts", "contracts::Trait::dispatch", false),
             call("app", "app::main", "domain", "domain::Live"),
         ];
         for (method, owner) in [
@@ -284,7 +285,7 @@ mod tests {
             let mut implementation = declaration("app", method, false);
             let d = implementation.usage.as_mut().unwrap();
             d.owner_type = owner.map(|(u, n)| (u.into(), n.into()));
-            d.trait_member = Some(("std".into(), "std::Trait::dispatch".into()));
+            d.trait_member = Some(("contracts".into(), "contracts::Trait::dispatch".into()));
             refs.push(implementation);
         }
         let observed = observe(&rule, &refs);

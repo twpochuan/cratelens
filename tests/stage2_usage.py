@@ -97,16 +97,21 @@ def derive_and_test_usage(ws):
                     ("unit_test_only", "helper_only", "integration_only"))
     main.write_text(main.read_text(encoding="utf-8").replace("fn main() {\n", "fn main() {\n" + calls),
                     encoding="utf-8")
-    assert not usage_findings(check(ws, 0))
+    live = check(ws, 0)
+    assert not usage_findings(live)
+    roots = live["execution"]["usage_roots"]["unreferenced"]
+    assert any(name.endswith("::from") and "potential-external-trait-dispatch" in reasons
+               for name, reasons in roots.items()), roots
 
     with (ws / "src/lib.rs").open("a", encoding="utf-8") as source:
         source.write("\n#[derive(Debug, Clone, Serialize, Deserialize)]\n"
                      "pub struct Dead { pub unused: u32 }\n"
                      "pub const UNUSED_LIMIT: usize = 1;\n")
     main.write_text(main.read_text(encoding="utf-8").replace(
-        "fn main() {", "fn main() {\n    const UNUSED_NESTED: usize = 2;"), encoding="utf-8")
+        "fn main() {", "fn main() {\n    const UNUSED_NESTED: usize = 2;")
+        + "\nstruct DeadReceiver;\nimpl Inspect for DeadReceiver { fn inspect(&self) {} }\n", encoding="utf-8")
     dead = usage_findings(check(ws, 1))
-    assert {"derive_usage::Dead", "derive_usage::UNUSED_LIMIT",
+    assert {"derive_usage::Dead", "derive_usage::DeadReceiver", "derive_usage::UNUSED_LIMIT",
             "derive_usage::main::UNUSED_NESTED"} <= dead.keys(), dead
     assert all(f["severity"] == "error" for f in dead.values())
 

@@ -5,6 +5,10 @@ pub struct Used {
     pub value: usize,
 }
 
+pub trait Inspect {
+    fn inspect(&self);
+}
+
 pub fn unit_test_only() {}
 pub fn helper_only() {}
 pub fn integration_only() {}

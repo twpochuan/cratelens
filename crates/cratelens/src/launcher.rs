@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::fs::{self, DirBuilder};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Output};
 
 #[cfg(target_os = "windows")]
 const LOADER_PATH: (&str, &str) = ("PATH", "bin");
@@ -14,7 +14,11 @@ const LOADER_PATH: (&str, &str) = ("DYLD_LIBRARY_PATH", "lib");
 const LOADER_PATH: (&str, &str) = ("LD_LIBRARY_PATH", "lib");
 
 fn output_text(command: &mut Command, operation: &str) -> Result<String, String> {
-    let output = command.output().map_err(|e| format!("{operation}: {e}"))?;
+    checked_output(command.output(), operation)
+}
+
+fn checked_output(output: io::Result<Output>, operation: &str) -> Result<String, String> {
+    let output = output.map_err(|e| format!("{operation}: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
@@ -107,36 +111,57 @@ fn driver_command(sysroot: &Path) -> Result<Command, String> {
     Ok(command)
 }
 
-fn executable(name: &Path) -> Option<PathBuf> {
-    if name.file_name().is_none_or(|part| part != name.as_os_str()) {
-        return Some(name.to_owned());
-    }
-    env::split_paths(&env::var_os("PATH")?).find_map(|dir| {
-        let candidate = dir.join(name);
-        #[cfg(windows)]
-        let candidate = if candidate.extension().is_none() {
-            candidate.with_extension("exe")
-        } else {
-            candidate
-        };
-        candidate.is_file().then_some(candidate)
-    })
-}
-
 fn native_compiler(sysroot: &Path) -> PathBuf {
     sysroot
         .join("bin")
         .join(format!("rustc{}", env::consts::EXE_SUFFIX))
 }
 
-fn resolved_compiler(compiler: &Path) -> Option<PathBuf> {
-    executable(compiler).and_then(|path| std::path::absolute(path).ok())
+// Opening a regular file does not establish that the OS can execute it. Keep
+// searching on the same lookup failures as PATH execution. A started compiler
+// owns its result, including a nonzero exit status.
+fn compiler_version(name: &Path) -> Result<(PathBuf, String), String> {
+    let search = name.file_name() == Some(name.as_os_str());
+    let candidates = if search {
+        let path = env::var_os("PATH").ok_or("no PATH for the Cargo compiler")?;
+        env::split_paths(&path).map(|dir| dir.join(name)).collect()
+    } else {
+        vec![name.to_owned()]
+    };
+    for candidate in candidates {
+        #[cfg(windows)]
+        let candidate = if candidate.extension().is_none() {
+            candidate.with_extension("exe")
+        } else {
+            candidate
+        };
+        if search && !candidate.is_file() {
+            continue;
+        }
+        let path = std::path::absolute(candidate).map_err(|e| format!("locate compiler: {e}"))?;
+        let result = Command::new(&path).arg("-vV").output();
+        if search
+            && let Err(e) = &result
+            && matches!(
+                e.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+            )
+        {
+            continue;
+        }
+        let version = checked_output(result, &format!("probe {} -vV", path.display()))?;
+        return Ok((path, version));
+    }
+    Err(format!(
+        "cannot find an executable Cargo compiler named {}",
+        name.display()
+    ))
 }
 
 // Run the probes inside Cargo's wrapper environment. Keep argv[0]: multicall
 // frontends can select the tool according to the name used to invoke them.
 fn probe_compiler(compiler: &Path, marker: &Path) -> Result<(), String> {
-    let actual = resolved_compiler(compiler).ok_or("cannot locate Cargo's selected compiler")?;
+    let (actual, version) = compiler_version(compiler)?;
     let name = actual
         .to_str()
         .ok_or("compiler path must be valid Unicode")?;
@@ -146,7 +171,6 @@ fn probe_compiler(compiler: &Path, marker: &Path) -> Result<(), String> {
             &format!("probe {} {}", path.display(), args.join(" ")),
         )
     };
-    let version = query(&actual, &["-vV"])?;
     let commit = version_field(&version, "commit-hash: ")?;
     let host = version_field(&version, "host: ")?;
     let expected = env::var("CRATELENS_COMPILER_ID").map_err(|e| e.to_string())?;
@@ -216,9 +240,7 @@ pub(crate) fn wrap(args: &[OsString]) -> ExitCode {
             eprintln!("missing analysis sysroot");
             return ExitCode::from(2);
         };
-        let selected = resolved_compiler(Path::new(compiler));
-        let verified = env::var_os("CRATELENS_VERIFIED_COMPILER").map(PathBuf::from);
-        if selected.is_none() || selected != verified {
+        if env::var_os("CRATELENS_VERIFIED_COMPILER").as_ref() != Some(compiler) {
             eprintln!(
                 "cratelens toolchain_mismatch: Cargo selected an unverified compiler: {}",
                 Path::new(compiler).display()

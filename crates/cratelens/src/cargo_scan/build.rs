@@ -171,6 +171,8 @@ fn check_command(
         .env("CARGO_TARGET_DIR", output)
         .env("CARGO_BUILD_BUILD_DIR", output)
         .env("RUSTC_WORKSPACE_WRAPPER", wrapper)
+        // Pin the exact frontend that passed the probes for this scan, including bare PATH selections.
+        .env("RUSTC", compiler)
         .env("CRATELENS_VERIFIED_COMPILER", compiler)
         .env_remove("CRATELENS_COMPILER_PROBE")
         .env("CRATELENS_WRAPPING", "1")
