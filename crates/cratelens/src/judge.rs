@@ -29,6 +29,7 @@ pub(crate) struct Reference {
     pub file: String,
     pub line: usize,
     pub column: usize,
+    pub occurrence: (u64, usize),
     #[serde(default)]
     pub target_module: String,
     #[serde(default)]
@@ -127,6 +128,7 @@ pub(crate) fn direct(rules: &[Rule], refs: &[Reference]) -> Vec<Finding> {
                     via: r.via.clone(),
                     severity: Severity::Error,
                     location: Some(r.location()),
+                    occurrence: r.occurrence,
                     ..Default::default()
                 });
             }

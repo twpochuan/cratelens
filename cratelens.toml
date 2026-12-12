@@ -169,7 +169,7 @@ severity = "error"
 
 [modules.cratelens_driver.allow_internal]
 "" = ["workspace"]
-"facts" = ["usage", "workspace_paths"]
+"facts" = ["macro_sites", "usage", "workspace_paths"]
 "facts::api" = ["facts"]
 "facts::bindings" = ["facts"]
 "facts::visit" = ["facts::api", "facts::bindings"]
@@ -177,7 +177,7 @@ severity = "error"
 "macro_sites" = []
 "symbols" = []
 "usage" = ["symbols"]
-"workspace" = ["facts", "inputs", "macro_sites"]
+"workspace" = ["facts", "inputs"]
 "workspace_paths" = []
 
 [modules.cratelens_driver.allow_external]

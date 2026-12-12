@@ -233,30 +233,58 @@ def waiver_counts(top):
 def local_macro_waiver(top):
     ws = top / "local-macro-waiver"
     package(ws, "macro-waiver")
-    fixture = (ROOT / "tests/corpus/local_assert.rs").read_text(encoding="utf-8")
-    policy = ('version=1\n[[rules.forbid]]\nid="no-panic"\nfrom="macro_waiver::check"\n'
-              'to=["core::panicking::panic"]\n')
-    for builtin in ("assert", "debug_assert"):
-        source = fixture.replace("assert!", f"{builtin}!")
-        write(ws, "cratelens.toml", policy)
-        write(ws, "src/lib.rs", source.replace("ensure!(b);", "let _ = b;"))
-        draft = run([CLI, "init"], ws)
-        waiver, = tomllib.loads(draft)["waivers"]
-        assert waiver["count"] == 1, waiver
+    fixtures = ROOT / "tests/corpus"
+    assertions = (fixtures / "local_assert.rs").read_text(encoding="utf-8")
+    batch = (fixtures / "local_batch.rs").read_text(encoding="utf-8")
+    panic = "core::panicking::panic"
+    origin = "core::macros::builtin::assert"
+    for source, name, line, target, macro in [
+        (batch, "batch", 18, "macro_waiver::infra::write", "macro_waiver::batch"),
+        (assertions, "ensure", 8, panic, origin),
+        (assertions.replace("assert!", "debug_assert!"), "ensure", 8, panic, origin),
+    ]:
+        calls = f"{name}!(a);\n    {name}!(b);"
+        one = source.replace(calls, f"{name}!(a);")
+        two = source.replace(calls, f"{name}!(a, b);")
 
-        write(ws, "src/lib.rs", source)
-        command = [CLI, "check", "--format", "json", "--strict-waivers"]
-        raw = json.loads(run(command, ws, 1))
-        write(ws, "cratelens.toml", draft)
-        strict = json.loads(run(command, ws, 1))
-        count, = strict["waiver_counts"]
-        assert (count["observed"], count["allowed"], count["open"]) == (2, 1, 1), count
-        for report, expected in ((raw, [8, 9]), (strict, [9])):
-            assert report["verdict"] == "VIOLATION" and not report["coverage"]["gaps"], report
+        def verify(code, policy, counts, locations):
+            write(ws, "cratelens.toml", policy)
+            write(ws, "src/lib.rs", code)
+            command = [CLI, "check", "--format", "json", "--strict-waivers"]
+            report = json.loads(run(command, ws, int(bool(locations))))
+            assert report["verdict"] == ("VIOLATION" if locations else "PASS"), report
+            assert not report["coverage"]["gaps"], report
+            count, = report["waiver_counts"]
+            assert (count["observed"], count["allowed"], count["open"]) == counts, report
+            assert count["key"] == {"source": "macro_waiver::check", "target": target,
+                                    "kind": "call", "origin": macro}, count
             sites = [(f["location"], f["origin"], f["target"]) for f in report["findings"]]
-            assert sites == [({"file": "src/lib.rs", "line": line, "column": 5},
-                              "core::macros::builtin::assert", "core::panicking::panic")
-                             for line in expected], sites
+            assert sites == [({"file": "src/lib.rs", "line": line, "column": column}, macro, target)
+                             for line, column in locations], sites
+
+        for rule in [f'[[rules.forbid]]\nfrom="macro_waiver::check"\nto=["{target}"]',
+                     f'[[rules.gateway]]\ntargets=["{target}"]\nonly_from=[]']:
+            policy = f'version=1\n{rule}\nid="block"\n'
+            write(ws, "cratelens.toml", policy)
+            write(ws, "src/lib.rs", one)
+            draft = run([CLI, "init"], ws)
+            waiver, = tomllib.loads(draft)["waivers"]
+            assert waiver["count"] == 1, waiver
+            verify(one, draft, (1, 1, 0), [])
+            verify(source, policy, (2, 0, 2), [(line, 5), (line + 1, 5)])
+            verify(source, draft, (2, 1, 1), [(line + 1, 5)])
+            verify(two, policy, (2, 0, 2), [(line, 5), (line, 5)])
+            verify(two, draft, (2, 1, 1), [(line, 5)])
+            if name == "batch":
+                moved = "\n" + source.replace(calls, "batch!(b); batch!(a);")
+                verify(moved, draft, (2, 1, 1), [(line + 1, 16)])
+                # Each branch exists in one unit. The shared site in the repetition counts once.
+                split = source.replace(calls, "batch!(split);")
+                verify(split, draft, (2, 1, 1), [(line, 5)])
+                guarded = source.replace(calls, "batch!(guarded: all(), test, not(test));")
+                verify(guarded, draft, (3, 1, 2), [(line, 5), (line, 5)])
+                conditional = source.replace(calls, "batch!(conditional: all());")
+                verify(conditional, draft, (1, 1, 0), [])
 
 
 def main():

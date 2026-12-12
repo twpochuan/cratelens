@@ -15,11 +15,18 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
     }
 
     fn visit_id(&mut self, id: HirId) {
-        if !matches!(self.tcx.hir_node(id), Node::Synthetic) {
-            let span = self.tcx.hir_span_with_body(id);
-            if !span.ctxt().is_root() {
-                self.macros(id, span);
+        if matches!(self.tcx.hir_node(id), Node::Synthetic) {
+            return;
+        }
+        // A repeated nested invocation may share a span with another expansion.
+        // Visit each expansion once regardless of how many HIR nodes it emitted.
+        let mut span = self.tcx.hir_span_with_body(id);
+        while !span.ctxt().is_root() && self.macros_seen.insert(span.ctxt().outer_expn()) {
+            let expansion = span.ctxt().outer_expn_data();
+            if let Some(target) = expansion.macro_def_id {
+                self.record(id, target, expansion.call_site, "macro", Vec::new());
             }
+            span = expansion.call_site;
         }
     }
 

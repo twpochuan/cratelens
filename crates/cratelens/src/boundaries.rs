@@ -28,6 +28,7 @@ fn hit(id: &str, reason: &str, r: &Reference) -> Finding {
         origin: r.origin.clone(),
         reason: reason.into(),
         location: Some(r.location()),
+        occurrence: r.occurrence,
         ..Finding::default()
     }
 }

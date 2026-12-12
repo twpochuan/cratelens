@@ -19,6 +19,7 @@ pub(super) struct Unit {
     compiler_id: String,
     host: String,
     pub(super) unattributed_references: usize,
+    pub(super) unmatched_macro: Option<(String, usize, usize)>,
     pub(super) refs: Vec<Reference>,
 }
 
@@ -159,6 +160,7 @@ mod tests {
             compiler_id: "test".into(),
             host: "test".into(),
             unattributed_references: 0,
+            unmatched_macro: None,
             refs: vec![],
         };
         assert!(trusted_inputs(&unit, &root, &build).is_err());

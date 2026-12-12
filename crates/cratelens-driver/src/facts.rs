@@ -4,8 +4,8 @@ use rustc_hir::def::{DefKind, Res};
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::{self as hir, ExprKind, HirId, ItemKind, Node, QPath, UseKind};
 use rustc_middle::ty::{self, TyCtxt, TypeckResults};
-use rustc_span::hygiene::ExpnKind;
-use rustc_span::{FileName, Span, Symbol, kw};
+use rustc_span::hygiene::{ExpnId, ExpnKind};
+use rustc_span::{Span, Symbol, kw};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
@@ -45,12 +45,13 @@ pub(crate) struct Reference {
     usage: Option<crate::usage::Declaration>,
     #[serde(skip_serializing_if = "Option::is_none")]
     api_owner: Option<String>,
+    occurrence: (u64, usize),
 }
 
 pub(crate) struct Collector<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     paths: &'a mut WorkspacePaths,
-    macros_seen: HashSet<(DefId, Span)>,
+    macros_seen: HashSet<ExpnId>,
     indexed_modules: HashSet<LocalDefId>,
     prelude_bindings: HashMap<(Symbol, DefId), String>,
     block_imports: HashMap<HirId, Vec<hir::ItemId>>,
@@ -227,6 +228,23 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         id.owner.to_def_id()
     }
 
+    // A repeated template can generate identical references. Rank them within
+    // this unit so a second observation in lib/test contributes no extra copies.
+    pub(crate) fn finish(&mut self) -> Vec<Span> {
+        let missing = crate::macro_sites::reconcile(
+            self.tcx,
+            std::mem::take(&mut self.macros_seen),
+            |id, def, span| self.record(id, def, span, "macro", Vec::new()),
+        );
+        self.references.sort();
+        for group in self.references.chunk_by_mut(|a, b| a == b) {
+            for (rank, r) in group.iter_mut().enumerate() {
+                r.occurrence.1 = rank;
+            }
+        }
+        missing
+    }
+
     fn record(
         &mut self,
         id: HirId,
@@ -239,15 +257,12 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             .macro_backtrace()
             .find_map(|exp| exp.macro_def_id)
             .map_or_else(|| "source".to_owned(), |def| definition_path(self.tcx, def));
+        let template = crate::macro_sites::template(self.tcx, id, span);
         let Some(span) = source_site(span) else {
             return;
         };
-        let loc = self.tcx.sess.source_map().lookup_char_pos(span.lo());
-        let file = match &loc.file.name {
-            FileName::Real(name) => name.local_path().and_then(|p| self.paths.relative(p)),
-            _ => None,
-        };
-        let Some(file) = file else {
+        let Some((file, line, column)) = self.paths.location(self.tcx.sess.source_map(), span)
+        else {
             self.unattributed += 1;
             return;
         };
@@ -288,6 +303,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         via.sort();
         via.dedup();
         self.references.push(Reference {
+            occurrence: (template, 0),
             source: definition_path(self.tcx, self.source_owner(id)),
             source_module: definition_path(self.tcx, self.tcx.parent_module(id).to_def_id()),
             target,
@@ -310,8 +326,8 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             via,
             kind,
             file,
-            line: loc.line,
-            column: loc.col.0 + 1,
+            line,
+            column,
         });
     }
 
@@ -348,20 +364,6 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         if self.references.len() != before && matches!(kind, "unsafe" | "ffi") {
             self.references.last_mut().unwrap().target = format!("@{kind}");
         }
-    }
-
-    fn macros(&mut self, id: HirId, span: Span) {
-        for expansion in span.macro_backtrace() {
-            if let Some(target) = expansion.macro_def_id
-                && self.macros_seen.insert((target, expansion.call_site))
-            {
-                self.record(id, target, expansion.call_site, "macro", Vec::new());
-            }
-        }
-    }
-
-    pub(crate) fn macro_call_sites(&self) -> impl Iterator<Item = Span> + '_ {
-        self.macros_seen.iter().map(|(_, site)| *site)
     }
 
     fn record_resolved(

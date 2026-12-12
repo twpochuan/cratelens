@@ -54,16 +54,110 @@ to = ["core::macros::debug_assert", "core::panicking::panic"]
         gap, = partial["coverage"]["gaps"]
         assert partial["verdict"] == "INCOMPLETE" and gap["code"] == "driver_io_error", partial
         assert "macro_sites [lib]" in gap["detail"] and ": 2 direct references" in gap["detail"], gap
+        assert any(f["rule"] == "no-assert-eq" for f in partial["findings"]), partial
 
         policy.write_text("version = 1\n", encoding="utf-8")
-        for case in ("consumed_test", "shadowed_outer"):
-            shutil.copyfile(ws / "cases" / f"{case}.rs", ws / "src/lib.rs")
+        source = ws / "src/lib.rs"
+
+        def retained(case, code):
+            source.write_text(code, encoding="utf-8")
             report = check(2, "--features", "shadow")
             gap, = report["coverage"]["gaps"]
             assert report["verdict"] == "INCOMPLETE" and gap["code"] == "driver_io_error", (case, report)
             assert "macro_sites [lib]" in gap["detail"] and ": 1 direct references" in gap["detail"], (case, gap)
 
-        for case in ("disabled_crate", "disabled_item"):
-            shutil.copyfile(ws / "cases" / f"{case}.rs", ws / "src/lib.rs")
-            report = check(0)
+        for case in ("consumed_test", "shadowed_outer"):
+            retained(case, (ws / "cases" / f"{case}.rs").read_text(encoding="utf-8"))
+
+        for case in ("disabled_crate", "disabled_item", "stripped"):
+            shutil.copyfile(ws / "cases" / f"{case}.rs", source)
+            report = check(0, "--features", "shadow")
             assert report["verdict"] == "PASS" and not report["coverage"]["gaps"], (case, report)
+
+        def forbid(target):
+            policy.write_text('version=1\n[[rules.forbid]]\nid="block"\nfrom="**"\n'
+                              f'to=["macro_sites::{target}"]\n', encoding="utf-8")
+
+        ancestor = (ws / "cases/ancestor.rs").read_text(encoding="utf-8")
+        forbid("empty")
+        retained("ancestor", ancestor)
+        retained("rebuilt", ancestor.replace("::unmark", "::unmark(rebuild)"))
+        retained("control", ancestor.replace("#[attributes::unmark]", "").replace("#[test]", ""))
+        retained("wrapped", """macro_rules! empty { () => {}; }
+macro_rules! identity { ($i:item) => { const _: () = (); $i }; }
+#[cfg(not(test))]
+#[attributes::wrap]
+pub fn run() { empty!(); }
+""")
+
+        # The inner calls have source locations even when only the outer call leaves HIR.
+        source.write_text("""macro_rules! empty { () => {}; }
+pub fn run() {
+    let _ = concat!("x", env!("CARGO_PKG_NAME"));
+    let _ = vec![{ empty!(); 1 }];
+    let _ = vec![{ fn nested() { empty!(); } nested(); 1 }];
+}
+""", encoding="utf-8")
+        with policy.open("a", encoding="utf-8") as config:
+            config.write('[[rules.gateway]]\nid="env"\ntargets=["core::macros::builtin::env"]\nonly_from=[]\n')
+        report = check(1)
+        assert report["verdict"] == "VIOLATION" and not report["coverage"]["gaps"], report
+        assert [(f["target"], f["kind"], f["source"], f["location"]) for f in report["findings"]] == [
+            (target, "macro", owner, {"file": "src/lib.rs", "line": line, "column": column})
+            for target, owner, line, column in [
+                ("core::macros::builtin::env", "macro_sites::run", 3, 26),
+                ("macro_sites::empty", "macro_sites::run", 4, 20),
+                ("macro_sites::empty", "macro_sites::run::nested", 5, 34),
+            ]
+        ], report
+
+        forbid("infra::write")
+        for call, origin in [("crate::infra::write()", "source"), ("emit!()", "macro_sites::emit")]:
+            source.write_text(ancestor.replace("empty!()", call), encoding="utf-8")
+            report = check(1, "--features", "shadow")
+            assert report["verdict"] == "VIOLATION" and not report["coverage"]["gaps"], report
+            finding, = report["findings"]
+            assert (finding["target"], finding["origin"]) == ("macro_sites::infra::write", origin), finding
+
+        # An empty expansion in the library cannot hide or waive debt in the test unit.
+        source.write_text("""pub mod infra { pub fn write() {} }
+macro_rules! trace { () => {}; }
+#[cfg(not(test))]
+pub fn production() { trace!(); }
+#[cfg(test)]
+pub fn confirmed() { infra::write(); }
+""", encoding="utf-8")
+        mixed = check(2)
+        gap, = mixed["coverage"]["gaps"]
+        assert mixed["verdict"] == "INCOMPLETE" and gap["code"] == "driver_io_error", mixed
+        assert "macro_sites [lib]" in gap["detail"] and "src/lib.rs:4:" in gap["detail"], gap
+        finding, = mixed["findings"]
+        assert finding["source"] == "macro_sites::confirmed", finding
+        assert not command([cli, "init"], ws, env, 2)
+
+        # A missing expansion is a gap for each active unit, even for documentation.
+        for target, prefix, declaration, attr in [
+            ("docstr", 'macro_rules! docstr { () => { "forbidden" }; }\n', "#", "unsafe(export_name = docstr!())"),
+            ("visible", "", "#!", 'doc = include_str!("../Cargo.toml")'),
+            ("visible", "", "#", 'doc = include_str!("../Cargo.toml")'),
+        ]:
+            forbid(target)
+            for attributes, active in [
+                (f"{declaration}[{attr}]", True),
+                (f"{declaration}[cfg_attr(all(), {attr})]", True),
+                (f"{declaration}[cfg_attr(any(), {attr})]", False),
+                # rustc expands earlier crate attributes before a false cfg, but strips
+                # the complete item before expanding any of its attribute values.
+                (f"{declaration}[cfg_attr(all(), {attr})]\n{declaration}[cfg(any())]", declaration == "#!"),
+            ]:
+                source.write_text(prefix + attributes + '\npub extern "C" fn visible() {}\n', encoding="utf-8")
+                report = check(2 if active else 0)
+                gaps = report["coverage"]["gaps"]
+                if active:
+                    assert report["verdict"] == "INCOMPLETE" and len(gaps) == 2, report
+                    name = "docstr!" if target == "docstr" else "include_str!"
+                    site = f"src/lib.rs:{1 + len(prefix.splitlines())}:{1 + attributes.index(name)}"
+                    assert all(g["code"] == "driver_io_error" and ": 1 direct references" in g["detail"]
+                               and site in g["detail"] for g in gaps), gaps
+                else:
+                    assert report["verdict"] == "PASS" and not gaps, report

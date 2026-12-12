@@ -1,5 +1,4 @@
 use crate::facts::{Collector, Reference};
-use crate::macro_sites::MacroSites;
 use crate::workspace_paths::{WorkspacePaths, canonical};
 use rustc_driver::{Callbacks, Compilation};
 use rustc_hir::def_id::LOCAL_CRATE;
@@ -27,6 +26,7 @@ struct Unit {
     host: &'static str,
     refs: Vec<Reference>,
     unattributed_references: usize,
+    unmatched_macro: Option<(String, usize, usize)>,
 }
 
 fn effective_cfg(tcx: TyCtxt<'_>) -> String {
@@ -47,7 +47,6 @@ fn effective_cfg(tcx: TyCtxt<'_>) -> String {
 
 struct Capture {
     reads: crate::inputs::Inputs,
-    macro_sites: MacroSites,
     paths: WorkspacePaths,
     package_dir: PathBuf,
     explicit_target: bool,
@@ -56,7 +55,6 @@ struct Capture {
 
 impl Callbacks for Capture {
     fn config(&mut self, config: &mut rustc_interface::interface::Config) {
-        self.macro_sites.observe(config);
         self.reads.install(config);
     }
     fn after_analysis<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
@@ -66,10 +64,7 @@ impl Callbacks for Capture {
         let mut collector = Collector::new(tcx, &mut self.paths);
         collector.root_module();
         tcx.hir_walk_toplevel_module(&mut collector);
-        let missing_macros = self
-            .macro_sites
-            .unmatched(tcx, collector.macro_call_sites());
-        collector.references.sort();
+        let missing_macros = collector.finish();
         self.unit = Some(Unit {
             reads: Default::default(),
             package_dir: self.package_dir.clone(),
@@ -84,7 +79,11 @@ impl Callbacks for Capture {
             compiler_id: env!("CRATELENS_RUSTC_COMMIT"),
             host: env!("CRATELENS_RUSTC_HOST"),
             refs: collector.references,
-            unattributed_references: collector.unattributed + missing_macros,
+            unattributed_references: collector.unattributed + missing_macros.len(),
+            unmatched_macro: missing_macros
+                .into_iter()
+                .filter_map(|span| self.paths.location(tcx.sess.source_map(), span))
+                .min(),
         });
         Compilation::Continue
     }
@@ -148,7 +147,6 @@ pub(crate) fn compile(rustc: &str, arguments: &[String]) -> ExitCode {
     };
     let mut capture = Capture {
         reads: Default::default(),
-        macro_sites: MacroSites::default(),
         paths,
         package_dir,
         explicit_target: arguments

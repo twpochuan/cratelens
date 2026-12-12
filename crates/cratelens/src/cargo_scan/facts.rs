@@ -200,8 +200,16 @@ pub(super) fn reconcile(
                     .or_default()
                     .insert(unit.cfg_digest);
                 if unit.unattributed_references != 0 {
+                    let example = unit
+                        .unmatched_macro
+                        .as_ref()
+                        .and_then(|(file, line, column)| {
+                            let path = crate::workspace_paths::reported(file)?;
+                            Some(format!(" (macro at {path}:{line}:{column})"))
+                        })
+                        .unwrap_or_default();
                     scan.gaps.push(format!(
-                        "driver_io_error: {label}: {} direct references could not be resolved or attributed to a workspace location",
+                        "driver_io_error: {label}: {} direct references could not be resolved or attributed to a workspace location{example}",
                         unit.unattributed_references
                     ));
                 }
