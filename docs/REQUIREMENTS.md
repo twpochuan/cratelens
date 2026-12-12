@@ -210,7 +210,7 @@ allow_external = { input = [], client = ["my_store", "my_store::error"] }
 
 `[[waivers]]` limit a finding under a named rule and scenario to evidence keys and their accepted counts. For reference rules the key includes source definition, destination definition, kind and origin. Source line and machine-specific paths are display fields. A new occurrence above the allowance or a different key stays open. Cycle waivers cover the underlying violating edges even if a different shortest cycle is displayed.
 
-Count distinct static references even when one macro invocation generates several at the same displayed location. Observing the same reference again in a test build or executing it repeatedly in a loop does not increase its count.
+Count distinct static references even when one macro invocation generates several at the same displayed location. Observing the same reference again in a test build or executing it repeatedly in a loop does not increase its count. If conflicting conditional expansion evidence prevents reliable matching across units, report `INCOMPLETE` and withhold the waiver draft.
 
 `init` can draft waivers for observed debt. A partial analysis cannot silently exempt missing evidence. In a complete evaluation, report missing rule targets as `rule_target_absent` and ineffective, universally permissive rules as `vacuous_rule`. A waiver whose allowance can be removed or reduced produces `unused_allow`, a warning unless `--strict-waivers` is selected. Platform-inapplicable waivers retain their applicability status.
 

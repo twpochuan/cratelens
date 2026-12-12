@@ -286,6 +286,20 @@ def local_macro_waiver(top):
                 conditional = source.replace(calls, "batch!(conditional: all());")
                 verify(conditional, draft, (1, 1, 0), [])
 
+                # Opposite cfg_attr branches can leave different repetitions
+                # at an identical site. Never certify a count-one waiver here.
+                guards = """($($a:meta = $b:meta),+) => {{
+                    $(#[cfg_attr(test, cfg($a))]
+                      #[cfg_attr(not(test), cfg($b))]
+                      crate::infra::write(1);)+
+                }};"""
+                ambiguous = one.replace("macro_rules! batch {", "macro_rules! batch {\n" + guards)
+                write(ws, "src/lib.rs", ambiguous.replace("batch!(a)", "batch!(all() = any(), any() = all())"))
+                result = json.loads(run([CLI, "check", "--format", "json", "--strict-waivers"], ws, 2))
+                gap, = result["coverage"]["gaps"]
+                assert gap["code"] == "driver_io_error" and "conditional macro" in gap["detail"], result
+                assert not run([CLI, "init"], ws, 2)
+
 
 def main():
     if "RUSTUP_TOOLCHAIN" not in os.environ:

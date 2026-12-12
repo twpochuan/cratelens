@@ -7,7 +7,7 @@ use rustc_middle::ty::{self, TyCtxt, TypeckResults};
 use rustc_span::hygiene::{ExpnId, ExpnKind};
 use rustc_span::{Span, Symbol, kw};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod api;
 mod bindings;
@@ -58,6 +58,7 @@ pub(crate) struct Collector<'a, 'tcx> {
     imports: HashMap<(LocalDefId, Symbol, DefId), Vec<LocalDefId>>,
     pub(crate) references: Vec<Reference>,
     pub(crate) unattributed: usize,
+    pub(crate) conditional_sites: BTreeMap<u64, BTreeSet<u64>>,
 }
 
 impl<'a, 'tcx> Collector<'a, 'tcx> {
@@ -131,6 +132,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             block_imports: HashMap::new(),
             imports: HashMap::new(),
             unattributed: 0,
+            conditional_sites: BTreeMap::new(),
         }
     }
 
@@ -257,7 +259,8 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             .macro_backtrace()
             .find_map(|exp| exp.macro_def_id)
             .map_or_else(|| "source".to_owned(), |def| definition_path(self.tcx, def));
-        let template = crate::macro_sites::template(self.tcx, id, span);
+        let template =
+            crate::macro_sites::template(self.tcx, id, span, &mut self.conditional_sites);
         let Some(span) = source_site(span) else {
             return;
         };

@@ -2,7 +2,7 @@ use rustc_hir::{self as hir, HirId, def_id::DefId};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::hygiene::{ExpnData, MacroKind};
 use rustc_span::{DUMMY_SP, ExpnId, ExpnKind, LocalExpnId, Span, Symbol};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 // The pinned compiler assigns dense, append-only local expansion IDs but has no
@@ -83,7 +83,12 @@ fn enclosing_body(tcx: TyCtxt<'_>, span: Span) -> Option<HirId> {
 
 // Distinct cfg branches can share an outer call site. Identify the template
 // spans on the way out, using file offsets rather than session-global IDs.
-pub(crate) fn template(tcx: TyCtxt<'_>, id: HirId, mut span: Span) -> u64 {
+pub(crate) fn template(
+    tcx: TyCtxt<'_>,
+    id: HirId,
+    mut span: Span,
+    conditional_sites: &mut BTreeMap<u64, BTreeSet<u64>>,
+) -> u64 {
     if span.ctxt().is_root() {
         return 0;
     }
@@ -96,6 +101,7 @@ pub(crate) fn template(tcx: TyCtxt<'_>, id: HirId, mut span: Span) -> u64 {
         }
         span = span.ctxt().outer_expn_data().call_site;
     }
+    let mut optional = None;
     // Repetitions can substitute different cfg predicates at the same span.
     // Hash rustc's spelling, not its session-local spans and symbol IDs.
     // Optional cfg_attr output can vary even when the same call survives.
@@ -110,11 +116,31 @@ pub(crate) fn template(tcx: TyCtxt<'_>, id: HirId, mut span: Span) -> u64 {
                         .span_to_snippet(*attr)
                         .is_ok_and(|text| !text.starts_with('#'))
                 {
+                    // An optional predicate may be absent in another unit.
+                    // Preserve positive evidence separately so conflicting
+                    // substitutions cannot be silently treated as one.
+                    if attr.from_expansion() {
+                        let witness = optional.get_or_insert_with(DefaultHasher::new);
+                        let loc = map.lookup_byte_offset(attr.lo());
+                        (loc.pos, cfg.to_string()).hash(witness);
+                        if span.contains(cfg.span()) {
+                            (cfg.span().lo() - span.lo()).hash(witness);
+                        }
+                    }
                     continue;
                 }
                 cfg.to_string().hash(&mut hash);
             }
         }
     }
-    hash.finish()
+    let template = hash.finish();
+    if let Some(optional) = optional {
+        let loc = map.lookup_byte_offset(span.lo());
+        (&loc.sf.name, loc.pos).hash(&mut hash);
+        conditional_sites
+            .entry(hash.finish())
+            .or_default()
+            .insert(optional.finish());
+    }
+    template
 }

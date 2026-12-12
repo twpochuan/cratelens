@@ -6,6 +6,7 @@ use rustc_interface::interface::Compiler;
 use rustc_middle::ty::TyCtxt;
 use rustc_span::{SourceFileHash, SourceFileHashAlgorithm};
 use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
@@ -14,7 +15,7 @@ use std::process::{Command, ExitCode};
 
 #[derive(Serialize)]
 struct Unit {
-    reads: std::collections::BTreeMap<PathBuf, String>,
+    reads: BTreeMap<PathBuf, String>,
     package_dir: PathBuf,
     src: PathBuf,
     crate_name: String,
@@ -25,6 +26,7 @@ struct Unit {
     compiler_id: &'static str,
     host: &'static str,
     refs: Vec<Reference>,
+    conditional_sites: BTreeMap<u64, BTreeSet<u64>>,
     unattributed_references: usize,
     unmatched_macro: Option<(String, usize, usize)>,
 }
@@ -79,6 +81,7 @@ impl Callbacks for Capture {
             compiler_id: env!("CRATELENS_RUSTC_COMMIT"),
             host: env!("CRATELENS_RUSTC_HOST"),
             refs: collector.references,
+            conditional_sites: collector.conditional_sites,
             unattributed_references: collector.unattributed + missing_macros.len(),
             unmatched_macro: missing_macros
                 .into_iter()
