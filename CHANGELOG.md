@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.2
+
+- ` fix: attribute active macro references and exclude the built-in Clone marker ` (`e394d0567a03`)
+- ` fix: preserve macro coverage and count local assertion sites separately ` (`a8d7092a9f09`)
+- ` fix: preserve macro occurrence counts and active coverage ` (`52ccf894514b`)
+- ` fix: retain nested workspace macros and distinguish substituted calls ` (`cdf335d6f876`)
+- ` fix: count callbacks and check workspace derives (conditional macro repetitions can still undercount violations) ` (`43ba30e1700c`)
+
 ## 0.1.1
 
 - ` fix: correct production reachability and verify compiler frontends ` (`21c64ff08902`)
