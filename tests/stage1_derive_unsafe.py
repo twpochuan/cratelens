@@ -1,4 +1,4 @@
-"""Distinguish the built-in Clone marker impl from user-authored unsafe operations."""
+"""Check unsafe operations and macro coverage in compiler and user derives."""
 
 import json
 from pathlib import Path
@@ -64,3 +64,45 @@ pub fn derive_clone(_: TokenStream) -> TokenStream {
             ("read_value!(ptr)", "consumer::read_value"),
             ("#[derive(custom_derive::Clone)]", "custom_derive::Clone"),
         }, observed
+        derive_coverage(cli, ws, custom)
+
+
+def derive_coverage(cli, ws, custom):
+    manifest = (ws / "Cargo.toml").read_text() + "\n[workspace]\n"
+    write(ws, "cratelens.toml", """version = 1
+[[rules.forbid]]
+id = "direct"
+from = "**"
+to = ["core::macros::builtin::env"]
+[[rules.gateway]]
+id = "gate"
+only_from = []
+targets = ["core::macros::builtin::env"]
+""")
+    for expr, expected in [('env!("CARGO_PKG_NAME")', "consumer"),
+                           ('concat!("app:", env!("CARGO_PKG_NAME"))', "app:consumer")]:
+        write(custom, "src/lib.rs", """use proc_macro::TokenStream;
+#[proc_macro_derive(Version)]
+pub fn version(_: TokenStream) -> TokenStream {
+    r#"impl App { pub const NAME: &'static str = EXPR; }"#.parse().unwrap()
+}
+""".replace("EXPR", expr))
+        write(ws, "src/lib.rs", '#[derive(custom_derive::Version)]\npub struct App;\n'
+              f'#[test] fn name() {{ assert_eq!(App::NAME, "{expected}"); }}\n')
+        write(ws, "Cargo.toml", manifest + 'members = ["custom-derive"]\n')
+        assert "1 passed" in run_command(["cargo", "test", "--offline", "--quiet", "--lib"], ws)
+        if expected == "consumer":
+            direct = check(cli, ws, 1)
+            assert {f["rule"] for f in direct["findings"]} == {"direct", "gate"}, direct
+            expected_findings = direct["findings"]
+        else:
+            # The derive rebuilds tokens with equal spans. No reliable inner owner survives.
+            nested = json.loads(run_command([cli, "check", "--format", "json"], ws, 2))
+            gaps = nested["coverage"]["gaps"]
+            assert nested["verdict"] == "INCOMPLETE" and len(gaps) == 2, nested
+            assert all(g["code"] == "driver_io_error" and "src/lib.rs:1:10" in g["detail"] for g in gaps), gaps
+            assert not run_command([cli, "init"], ws, 2)
+            expected_findings = []
+        write(ws, "Cargo.toml", manifest + 'exclude = ["custom-derive"]\n')
+        external = check(cli, ws, 1 if expected_findings else 0)
+        assert external["findings"] == expected_findings, external
