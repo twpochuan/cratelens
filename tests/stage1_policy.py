@@ -323,8 +323,15 @@ macro_rules! batch {
 pub fn check() { batch!(test => 1, not(test) => 2); }
 """
     single = ident.replace("        #[cfg(test)] { infra::$f(2); }\n", "")
+
+    def callback(code, fragment):
+        return (code.replace("$f:ident", f"$f:{fragment}").replace("infra::$f", "$f")
+                .replace("batch!(write)", "batch!(infra::write)"))
+
     for one, two, origin, site in [
         (single, ident, "source", (8, 25)),
+        (callback(single, "expr"), callback(ident, "expr"), "source", (8, 32)),
+        (callback(single, "path"), callback(ident, "path"), "source", (8, 32)),
         (single.replace("::$f", "::write"), ident.replace("::$f", "::write"), "macro_waiver::batch", (8, 18)),
         (optional.replace(", not(test) => 2", ""), optional, "macro_waiver::batch", (8, 18)),
     ]:

@@ -48,7 +48,9 @@ pub(crate) fn reconcile(
             let parent = span.ctxt().outer_expn_data();
             let tracked = match parent.kind {
                 ExpnKind::Macro(MacroKind::Attr, _) => true,
-                ExpnKind::Macro(MacroKind::Bang, _) => parent.macro_def_id.is_some_and(&member),
+                ExpnKind::Macro(MacroKind::Bang | MacroKind::Derive, _) => {
+                    parent.macro_def_id.is_some_and(&member)
+                }
                 _ => false,
             };
             if !tracked {

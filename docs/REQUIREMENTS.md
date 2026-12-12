@@ -212,6 +212,8 @@ allow_external = { input = [], client = ["my_store", "my_store::error"] }
 
 Count distinct static references even when one macro invocation generates several at the same displayed location. Observing the same reference again in a test build or executing it repeatedly in a loop does not increase its count. If conflicting conditional expansion evidence prevents reliable matching across units, report `INCOMPLETE` and withhold the waiver draft.
 
+**Known limitation in 0.1.2.** A conditional repetition can leave different calls in different units with indistinguishable template and top-level argument spans. For example, `cfg_attr` can discard the distinguishing predicate while `write($n + 1)` retains the same outer expression span. Without conflicting evidence, the count and `init` draft can be too low and an existing waiver can hide a violation. Use distinct call sites and check the count without waivers first.
+
 `init` can draft waivers for observed debt. A partial analysis cannot silently exempt missing evidence. In a complete evaluation, report missing rule targets as `rule_target_absent` and ineffective, universally permissive rules as `vacuous_rule`. A waiver whose allowance can be removed or reduced produces `unused_allow`, a warning unless `--strict-waivers` is selected. Platform-inapplicable waivers retain their applicability status.
 
 ## 5. Reports and pull requests
