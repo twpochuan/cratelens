@@ -1,7 +1,7 @@
 use crate::judge::Reference;
 use crate::launcher::Toolchain;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,9 @@ pub(super) struct Unit {
     pub(super) target_triple: Option<String>,
     compiler_id: String,
     host: String,
+    pub(super) conditional_sites: BTreeMap<u64, BTreeSet<u64>>,
     pub(super) unattributed_references: usize,
+    pub(super) unmatched_macro: Option<(String, usize, usize)>,
     pub(super) refs: Vec<Reference>,
 }
 
@@ -158,7 +160,9 @@ mod tests {
             target_triple: None,
             compiler_id: "test".into(),
             host: "test".into(),
+            conditional_sites: BTreeMap::new(),
             unattributed_references: 0,
+            unmatched_macro: None,
             refs: vec![],
         };
         assert!(trusted_inputs(&unit, &root, &build).is_err());

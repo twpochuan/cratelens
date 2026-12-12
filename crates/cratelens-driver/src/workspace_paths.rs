@@ -1,3 +1,4 @@
+use rustc_span::{FileName, Span, source_map::SourceMap};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,20 @@ impl WorkspacePaths {
         })
     }
 
-    pub(crate) fn relative(&mut self, source: &Path) -> Option<String> {
+    pub(crate) fn location(
+        &mut self,
+        map: &SourceMap,
+        span: Span,
+    ) -> Option<(String, usize, usize)> {
+        let loc = map.lookup_char_pos(span.lo());
+        let FileName::Real(name) = &loc.file.name else {
+            return None;
+        };
+        let file = self.relative(name.local_path()?)?;
+        Some((file, loc.line, loc.col.0 + 1))
+    }
+
+    fn relative(&mut self, source: &Path) -> Option<String> {
         if let Some(cached) = self.relative.get(source) {
             return cached.clone();
         }

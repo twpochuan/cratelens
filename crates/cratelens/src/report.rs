@@ -53,6 +53,9 @@ pub(crate) struct Finding {
     pub allowed_from: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<Hop>,
+    // Internal identity for deduplication across units, never a waiver key.
+    #[serde(skip)]
+    pub occurrence: (u64, usize),
 }
 
 #[derive(Clone, Default, Debug, PartialEq)]

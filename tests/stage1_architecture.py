@@ -150,13 +150,17 @@ def qualification(ws):
         source.write_text(alternate)
         moved = check(ws, body, 0)
         assert not any(f["kind"] == "cycle" for f in moved["findings"]), moved
-        source.write_text(alternate.replace("crate::d::leaf();", "crate::d::leaf(); crate::d::leaf();"))
-        expanded = check(ws, body, 1)
-        excess = [w for w in expanded["waiver_counts"] if w["open"]]
-        assert len(excess) == 1 and excess[0]["key"]["source"] == "app::a", expanded
-        assert (excess[0]["key"]["target"], excess[0]["open"]) == ("app::d", 1), expanded
-        cycle = next(f for f in expanded["findings"] if f["kind"] == "cycle")
-        assert [h["source"] for h in cycle["hops"]] == ["app::a", "app::d"], cycle
+        for calls in (
+            "crate::d::leaf(); crate::d::leaf();",
+            "macro_rules! twice { () => {{ crate::d::leaf(); crate::d::leaf(); }} } twice!();",
+        ):
+            source.write_text(alternate.replace("crate::d::leaf();", calls))
+            expanded = check(ws, body, 1)
+            excess, = [w for w in expanded["waiver_counts"] if w["open"]]
+            assert (excess["key"]["source"], excess["key"]["target"]) == ("app::a", "app::d"), expanded
+            assert (excess["observed"], excess["allowed"], excess["open"]) == (2, 1, 1), expanded
+            cycle = next(f for f in expanded["findings"] if f["kind"] == "cycle")
+            assert [h["source"] for h in cycle["hops"]] == ["app::a", "app::d"], cycle
     finally:
         source.write_text(original)
 

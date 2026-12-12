@@ -8,7 +8,8 @@ struct Node {
     name: String,
     unit: String,
 }
-type Edges = BTreeMap<Node, BTreeMap<Node, BTreeSet<(Location, String, String, String)>>>;
+type EdgeSite = (Location, String, String, String, (u64, usize));
+type Edges = BTreeMap<Node, BTreeMap<Node, BTreeSet<EdgeSite>>>;
 type Links = BTreeMap<Node, BTreeSet<Node>>;
 
 // Iterative Kosaraju avoids recursion through deep module graphs. Only cyclic
@@ -150,6 +151,7 @@ pub(super) fn cycles(
                 r.kind.clone(),
                 r.source.clone(),
                 r.target.clone(),
+                r.occurrence,
             ));
         forward.entry(to.clone()).or_default();
         forward.entry(from.clone()).or_default().insert(to.clone());
