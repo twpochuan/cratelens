@@ -178,6 +178,10 @@ fn check_command(
         .env("CRATELENS_WRAPPING", "1")
         .env("CRATELENS_SYSROOT", &tc.sysroot)
         .env("CRATELENS_WORKSPACE_ROOT", root)
+        .env(
+            "CRATELENS_MEMBER_SOURCES",
+            facts.with_file_name("members.json"),
+        )
         .env("CRATELENS_FACTS_DIR", facts)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

@@ -232,7 +232,7 @@ def waiver_counts(top):
 
 def local_macro_waiver(top):
     ws = top / "local-macro-waiver"
-    package(ws, "macro-waiver")
+    package(ws, "macro-waiver", "[features]\nextra=[]\n")
     fixtures = ROOT / "tests/corpus"
     assertions = (fixtures / "local_assert.rs").read_text(encoding="utf-8")
     batch = (fixtures / "local_batch.rs").read_text(encoding="utf-8")
@@ -247,7 +247,7 @@ def local_macro_waiver(top):
         one = source.replace(calls, f"{name}!(a);")
         two = source.replace(calls, f"{name}!(a, b);")
 
-        def verify(code, policy, counts, locations):
+        def verify(code, policy, counts, locations, expected_origin=macro):
             write(ws, "cratelens.toml", policy)
             write(ws, "src/lib.rs", code)
             command = [CLI, "check", "--format", "json", "--strict-waivers"]
@@ -257,9 +257,9 @@ def local_macro_waiver(top):
             count, = report["waiver_counts"]
             assert (count["observed"], count["allowed"], count["open"]) == counts, report
             assert count["key"] == {"source": "macro_waiver::check", "target": target,
-                                    "kind": "call", "origin": macro}, count
+                                    "kind": "call", "origin": expected_origin}, count
             sites = [(f["location"], f["origin"], f["target"]) for f in report["findings"]]
-            assert sites == [({"file": "src/lib.rs", "line": line, "column": column}, macro, target)
+            assert sites == [({"file": "src/lib.rs", "line": line, "column": column}, expected_origin, target)
                              for line, column in locations], sites
 
         for rule in [f'[[rules.forbid]]\nfrom="macro_waiver::check"\nto=["{target}"]',
@@ -299,6 +299,62 @@ def local_macro_waiver(top):
                 gap, = result["coverage"]["gaps"]
                 assert gap["code"] == "driver_io_error" and "conditional macro" in gap["detail"], result
                 assert not run([CLI, "init"], ws, 2)
+                substituted_calls(ws, policy, verify)
+
+
+def substituted_calls(ws, policy, verify):
+    ident = """pub mod infra { pub fn write(_: u8) {} }
+macro_rules! batch {
+    ($f:ident) => {{
+        #[cfg(not(test))] { infra::$f(1); }
+        #[cfg(test)] { infra::$f(2); }
+    }};
+}
+pub fn check() { batch!(write); }
+"""
+    # Neither surviving repetition retains a positive cfg_attr witness.
+    optional = """pub mod infra { pub fn write(_: u8) {} }
+macro_rules! batch {
+    ($($exclude:meta => $n:expr),+) => {{
+        $(#[cfg_attr($exclude, cfg(feature = "extra"))]
+        infra::write($n);)+
+    }};
+}
+pub fn check() { batch!(test => 1, not(test) => 2); }
+"""
+    single = ident.replace("        #[cfg(test)] { infra::$f(2); }\n", "")
+    for one, two, origin, site in [
+        (single, ident, "source", (8, 25)),
+        (single.replace("::$f", "::write"), ident.replace("::$f", "::write"), "macro_waiver::batch", (8, 18)),
+        (optional.replace(", not(test) => 2", ""), optional, "macro_waiver::batch", (8, 18)),
+    ]:
+        write(ws, "src/lib.rs", one)
+        write(ws, "cratelens.toml", policy)
+        draft = run([CLI, "init"], ws)
+        verify(one, draft, (1, 1, 0), [], origin)
+        if origin == "source":
+            # The exact same substitution observed by both units counts once.
+            verify(one.replace("#[cfg(not(test))]", ""), draft, (1, 1, 0), [], origin)
+        verify(two, policy, (2, 0, 2), [site, site], origin)
+        waiver, = tomllib.loads(run([CLI, "init"], ws))["waivers"]
+        assert waiver["count"] == 2, waiver
+        verify(two, draft, (2, 1, 1), [site], origin)
+
+    # Swapping arguments by configuration does not create a second call.
+    shared = """pub mod infra { pub fn write(_: u8) {} }
+macro_rules! batch {
+    ($a:expr, $b:expr) => { infra::write(#[cfg(not(test))] $a, #[cfg(test)] $b) };
+}
+pub fn check() { batch!(1, 2); }
+"""
+    verify(shared, policy, (1, 0, 1), [(5, 18)], "macro_waiver::batch")
+
+    method = ident.replace("pub fn write(_: u8) {}", "pub struct X; impl X { pub fn write(&self, _: u8) {} }")
+    write(ws, "src/lib.rs", method.replace("infra::$f", "infra::X.$f"))
+    write(ws, "cratelens.toml", policy.replace("infra::write", "infra::**"))
+    report = json.loads(run([CLI, "check", "--format", "json"], ws, 1))
+    count, = [c for c in report["waiver_counts"] if c["key"]["kind"] == "method"]
+    assert count["observed"] == 2, report
 
 
 def main():
