@@ -50,6 +50,7 @@ fn effective_cfg(tcx: TyCtxt<'_>) -> String {
 struct Capture {
     reads: crate::inputs::Inputs,
     paths: WorkspacePaths,
+    members: BTreeSet<PathBuf>,
     package_dir: PathBuf,
     explicit_target: bool,
     unit: Option<Unit>,
@@ -66,7 +67,29 @@ impl Callbacks for Capture {
         let mut collector = Collector::new(tcx, &mut self.paths);
         collector.root_module();
         tcx.hir_walk_toplevel_module(&mut collector);
-        let missing_macros = collector.finish();
+        let missing_macros = collector.finish(|def| {
+            if def.is_local() {
+                return true;
+            }
+            let root = tcx.def_span(def.krate.as_def_id());
+            if root.is_dummy() {
+                return false;
+            }
+            let map = tcx.sess.source_map();
+            let file = map.lookup_source_file(root.lo());
+            let rustc_span::FileName::Real(name) = &file.name else {
+                return false;
+            };
+            if let Some(path) = name.local_path() {
+                return canonical(path).is_ok_and(|p| self.members.contains(&p));
+            }
+            // Imported metadata may retain only the remapped crate root.
+            let scope = rustc_span::RemapPathScopeComponents::DIAGNOSTICS;
+            self.members.iter().any(|path| {
+                let mapped = map.path_mapping().to_real_filename(map.working_dir(), path);
+                mapped.embeddable_name(scope).1 == name.embeddable_name(scope).1
+            })
+        });
         self.unit = Some(Unit {
             reads: Default::default(),
             package_dir: self.package_dir.clone(),
@@ -135,13 +158,16 @@ pub(crate) fn compile(rustc: &str, arguments: &[String]) -> ExitCode {
         };
     }
     let inputs = (|| -> io::Result<_> {
+        let members = env::var_os("CRATELENS_MEMBER_SOURCES")
+            .ok_or_else(|| io::Error::other("missing workspace member sources"))?;
         Ok((
             WorkspacePaths::new(&directory("CRATELENS_WORKSPACE_ROOT")?)?,
             directory("CARGO_MANIFEST_DIR")?,
             directory("CRATELENS_FACTS_DIR")?,
+            serde_json::from_slice(&fs::read(members)?)?,
         ))
     })();
-    let (paths, package_dir, facts_dir) = match inputs {
+    let (paths, package_dir, facts_dir, members) = match inputs {
         Ok(inputs) => inputs,
         Err(error) => {
             eprintln!("could not open workspace fact inputs: {error}");
@@ -149,6 +175,7 @@ pub(crate) fn compile(rustc: &str, arguments: &[String]) -> ExitCode {
         }
     };
     let mut capture = Capture {
+        members,
         reads: Default::default(),
         paths,
         package_dir,

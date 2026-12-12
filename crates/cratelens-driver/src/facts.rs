@@ -232,10 +232,11 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
 
     // A repeated template can generate identical references. Rank them within
     // this unit so a second observation in lib/test contributes no extra copies.
-    pub(crate) fn finish(&mut self) -> Vec<Span> {
+    pub(crate) fn finish(&mut self, member: impl Fn(DefId) -> bool) -> Vec<Span> {
         let missing = crate::macro_sites::reconcile(
             self.tcx,
             std::mem::take(&mut self.macros_seen),
+            member,
             |id, def, span| self.record(id, def, span, "macro", Vec::new()),
         );
         self.references.sort();
@@ -259,8 +260,15 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             .macro_backtrace()
             .find_map(|exp| exp.macro_def_id)
             .map_or_else(|| "source".to_owned(), |def| definition_path(self.tcx, def));
+        // A substituted callee keeps its source location and waiver origin.
+        // Its HIR expression identifies the use inside the expansion.
+        let site = if matches!(kind, "call" | "method" | "value") && span.ctxt().is_root() {
+            self.tcx.hir_span_with_body(id)
+        } else {
+            span
+        };
         let template =
-            crate::macro_sites::template(self.tcx, id, span, &mut self.conditional_sites);
+            crate::macro_sites::template(self.tcx, id, site, &mut self.conditional_sites);
         let Some(span) = source_site(span) else {
             return;
         };

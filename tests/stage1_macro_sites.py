@@ -111,6 +111,48 @@ pub fn run() {
             ]
         ], report
 
+        # The eager argument leaves no HIR node, even inside a local wrapper.
+        wrapped = """macro_rules! emit { () => { concat!("v", env!("CARGO_PKG_VERSION")) }; }
+macro_rules! plain { () => { env!("CARGO_PKG_VERSION") }; }
+macro_rules! nested { () => {{ fn inner() { let _ = concat!("v", env!("CARGO_PKG_VERSION")); } inner(); }}; }
+pub fn run() {
+    let _ = concat!("v", env!("CARGO_PKG_VERSION"));
+    let _ = plain!();
+    let _ = emit!();
+    nested!();
+}
+"""
+        env_target = "core::macros::builtin::env"
+        for rule, global_scope in [('[[rules.forbid]]\nfrom="macro_sites::run"\nto=["{}"]', False),
+                                   ('[[rules.gateway]]\nonly_from=[]\ntargets=["{}"]', True)]:
+            def block(target):
+                policy.write_text('version=1\n' + rule.format(target) + '\nid="block"\n', encoding="utf-8")
+
+            block(env_target)
+            source.write_text(wrapped, encoding="utf-8")
+            report = check(1)
+            assert report["verdict"] == "VIOLATION" and not report["coverage"]["gaps"], report
+            expected = [("run", "source", 5, 26), ("run", "macro_sites::plain", 6, 13),
+                        ("run", "macro_sites::emit", 7, 13)]
+            if global_scope:
+                expected.append(("run::inner", "macro_sites::nested", 8, 5))
+            assert [(f["source"], f["target"], f["kind"], f["origin"], f["location"])
+                    for f in report["findings"]] == [
+                ("macro_sites::" + owner, env_target, "macro", origin,
+                 {"file": "src/lib.rs", "line": line, "column": column})
+                for owner, origin, line, column in expected
+            ], report
+
+            block("macro_sites::empty")
+            source.write_text("""macro_rules! empty { () => {}; }
+macro_rules! emit { () => {{ empty!(); 1 }}; }
+pub fn run() -> i32 { emit!() }
+""", encoding="utf-8")
+            report = check(2)
+            gaps = report["coverage"]["gaps"]
+            assert report["verdict"] == "INCOMPLETE" and len(gaps) == 2, report
+            assert all(g["code"] == "driver_io_error" and "src/lib.rs:3:23" in g["detail"] for g in gaps), gaps
+
         forbid("infra::write")
         for call, origin in [("crate::infra::write()", "source"), ("emit!()", "macro_sites::emit")]:
             source.write_text(ancestor.replace("empty!()", call), encoding="utf-8")
@@ -161,3 +203,23 @@ pub fn confirmed() { infra::write(); }
                                and site in g["detail"] for g in gaps), gaps
                 else:
                     assert report["verdict"] == "PASS" and not gaps, report
+
+        # The same imported template is workspace code only while Cargo lists
+        # the defining crate as a member. A path prefix cannot decide this.
+        shared = ws / "shared"
+        (shared / "src").mkdir(parents=True)
+        (shared / "Cargo.toml").write_text('[package]\nname="shared"\nversion="0.1.0"\nedition="2024"\n')
+        (shared / "src/lib.rs").write_text('#[macro_export]\n' + wrapped.splitlines()[0] + '\n')
+        source.write_text("pub fn run() -> &'static str { shared::emit!() }\n")
+        policy.write_text('version=1\n[[rules.gateway]]\nid="env"\nonly_from=[]\n'
+                          f'targets=["{env_target}"]\n')
+        manifest = ws / "Cargo.toml"
+        base = manifest.read_text() + '\n[dependencies.shared]\npath="shared"\n[workspace]\n'
+        manifest.write_text(base + 'members=["shared"]\n')
+        finding, = check(1)["findings"]
+        assert (finding["source"], finding["target"], finding["origin"]) == (
+            "macro_sites::run", env_target, "shared::emit"), finding
+        env["CARGO_ENCODED_RUSTFLAGS"] = f"--remap-path-prefix={ws.resolve()}=/src"
+        assert check(1)["findings"] == [finding]
+        manifest.write_text(base + 'exclude=["shared"]\n')
+        assert check(0)["verdict"] == "PASS"
