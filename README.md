@@ -6,13 +6,13 @@
 
 CrateLens is a compiler-powered architecture analyzer for Rust. It helps you and your agent catch dependencies that turn small changes into large refactors.
 
-Run **`cratelens check`** alongside `cargo test`. Your agent can verify the same architectural rules on every change, including dependencies in files it never touched.
+**Run it locally. CI is optional.** You or your agent can run `cratelens check` alongside `cargo test` to catch dependencies across files before you commit.
 
 [![CI](https://github.com/twpochuan/cratelens/actions/workflows/ci.yml/badge.svg)](https://github.com/twpochuan/cratelens/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/twpochuan/cratelens?label=release&color=blue)](https://github.com/twpochuan/cratelens/releases)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-[Quick start](#quick-start) · [What you can check](#what-you-can-check) · [GitHub Actions](#github-actions) · [Costs and limits](#costs-and-limits) · [Reference](#reference)
+[Run locally](#run-locally) · [What you can check](#what-you-can-check) · [Optional CI](#optional-ci) · [Costs and limits](#costs-and-limits) · [Reference](#reference)
 
 </div>
 
@@ -38,7 +38,7 @@ The same test passes before and after the move. The architecture check changes f
 
 ### Try the cycle check
 
-After [installing CrateLens](#quick-start), save this as `cratelens.toml` at the workspace root. If you already have a configuration, add just the rule.
+After [installing CrateLens](#run-locally), save this as `cratelens.toml` at the workspace root. If you already have a configuration, add just the rule.
 
 ```toml
 version = 1
@@ -105,7 +105,7 @@ Run `cargo test` and `cratelens check --config cratelens.toml`. To break the cyc
 
 ## What you can check
 
-You choose the rules. Any coding agent that can run shell commands can use the results. CrateLens runs locally or in CI and needs no LLM, API key, or cloud service.
+You choose the rules. Any coding agent that can run shell commands can use the results. CrateLens itself needs no LLM, API key, or cloud service.
 
 | When you want to… | CrateLens can… | Rule |
 |---|---|---|
@@ -184,9 +184,11 @@ Run `cratelens check` again. It reports `PASS` (exit 0) with the same rule. The 
 
 </details>
 
-## Quick start
+## Run locally
 
-### Install locally
+Save your edits and check them directly in your workspace. You can install CrateLens, run checks, and compare results from a terminal without committing or pushing code.
+
+### Install CrateLens
 
 CrateLens v0.1.2 uses **Rust 1.97.1**. You'll need [rustup](https://rustup.rs/) and a native linker. Select the compiler for your current terminal as shown below. In PowerShell, replace the last line with `$env:RUSTUP_TOOLCHAIN = "1.97.1"`.
 
@@ -236,9 +238,24 @@ Without a `cratelens.toml`, a complete check reports `OBSERVED`. You can inspect
 
 Run `cratelens init` to print a draft configuration. Review the module list, cycle check, and any waivers (allowances for existing issues). Save the rules you want in `cratelens.toml`, then run `cratelens check --config cratelens.toml`. Naming the file explicitly makes a missing configuration an error.
 
-## GitHub Actions
+### Compare changes on your machine
 
-Once you've committed `cratelens.toml`, save this workflow as `.github/workflows/architecture.yml`. The Action downloads and verifies the release, sets up the matching compiler components, and adds the report to the job summary.
+Save a report before a refactor, then check your edits against it. Both commands work on the same branch, with no commit in between.
+
+```sh
+cratelens check --config cratelens.toml --report-dir target/cratelens-before
+# Edit the code, then run the next command.
+cratelens check --config cratelens.toml --base target/cratelens-before/cratelens.json
+```
+
+The comparison shows which findings appeared or disappeared and whether any rules or waivers changed. You can also compare two saved reports offline with `cratelens diff`.
+
+## Optional CI
+
+If you use GitHub Actions and want the same checks on pull requests, commit `cratelens.toml` and save the workflow below as `.github/workflows/architecture.yml`.
+
+<details>
+<summary>GitHub Actions workflow</summary>
 
 ```yaml
 name: Architecture
@@ -256,7 +273,11 @@ jobs:
           strict-waivers: 'true'
 ```
 
-The [Action](action.yml) uses Bash, Python 3.9+, rustup, and a native linker. In other CI systems, run the CLI directly. The following command writes JSON, Markdown, and SARIF reports in one pass.
+The [Action](action.yml) downloads and verifies the release, sets up the matching compiler components, and adds the report to the job summary. It uses Bash, Python 3.9+, rustup, and a native linker.
+
+</details>
+
+Any CI runner with CrateLens installed can use the same CLI as your terminal. This command writes JSON, Markdown, and SARIF reports in one pass.
 
 ```sh
 cratelens check --config cratelens.toml --strict-waivers --report-dir cratelens-reports
