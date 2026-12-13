@@ -4,14 +4,14 @@ The primary user is the maintainer running CrateLens on their own Rust workspace
 
 ## Costs in a personal workspace
 
-The maintainer chooses build configurations, reviews the policy proposed by `init`, and decides which existing violations warrant waivers. CI needs the matching Rust toolchain and compiler libraries, disk space for an isolated Cargo target directory, and time to analyze the workspace. A prebuilt Action can reduce setup work.
+The maintainer chooses build configurations, reviews the policy proposed by `init`, and decides which existing violations warrant waivers. Local checks need the matching Rust toolchain and compiler libraries, disk space for an isolated Cargo target directory, and time to analyze the workspace. Projects that also run the checks in CI can use the prebuilt Action to reduce setup work.
 
 The following measurements are optional. They help the maintainer decide whether to keep a rule or change how often it runs.
 
 | Question | What to observe |
 |---|---|
-| How much setup does a new workspace need? | Note hands-on time to the first configured CI result, including policy edits, coverage gaps and waivers. |
-| How much time and disk does a check add? | Compare the same revision and runner with and without CrateLens. Note cold and warm elapsed time, peak disk use, and when the last required PR check finishes. A Cargo cache hit saves analysis work only when usable facts are available. |
+| How much setup does a new workspace need? | Note hands-on time to the first configured local result, including policy edits, coverage gaps and waivers. |
+| How much time and disk does a check add? | Compare the same build on the same machine with and without CrateLens. Note cold and warm elapsed time and peak disk use. If using CI, measure the wait for the last required PR check separately. |
 | How much attention does a rule need? | Note the time spent explaining findings, editing policy and renewing waivers. Record a decision once even when it covers several findings. |
 | Is the finding accurate? | Check a disputed finding against its reported source location, resolved target and selected build configuration. A reproducible mistake or missed violation can become a paired corpus case. |
 

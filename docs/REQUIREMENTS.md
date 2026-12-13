@@ -1,12 +1,12 @@
 # CrateLens 0.1.0 requirements
 
-CrateLens is a standalone Rust architecture checker for pull requests. It tells a reviewer which definition a module actually used, where the reference occurred, which rule applies, and how much of the requested build it examined. The same check applies to every contributor.
+CrateLens is a standalone Rust architecture checker. Developers and coding agents can run it locally before committing. It reports which definition a module used, where the reference occurred, which rule applies and how much of the requested build it examined. CI integration is optional.
 
 This document specifies the product. Commands, release artifacts, workflows and acceptance criteria describe planned capabilities. Qualification results and timings require measurements from an implementation. The initial development version is 0.1.0. Public distribution is a later delivery stage.
 
 ## 1. Product boundary
 
-A maintainer commits a declarative `cratelens.toml`. CI analyzes a fixed candidate using the requested Rust toolchain, host, target and features. A required check gates the candidate on the result. Reviewers see policy changes, findings and coverage directly in the pull request.
+Run `cratelens check` in a Rust workspace to inspect the current build. Save rules in `cratelens.toml` and compare a later check with a saved report to see what changed. Neither step needs a Git commit. Projects using CI can share the same rules and show findings, policy changes and coverage in pull requests.
 
 | Question | Evidence |
 |---|---|
@@ -18,11 +18,11 @@ A maintainer commits a declarative `cratelens.toml`. CI analyzes a fixed candida
 
 The project owns its requirements, exceptions and review permissions. CrateLens reads policy, gathers facts and produces a verdict. The hosting platform identifies the merge candidate, protects the policy file and decides whether users can merge.
 
-The source checkout, public build dependencies and documented toolchain suffice to build, test, package and use the product. GitHub pull requests carry changes through native CI and self-checks. Private records, credentials and local checkout paths stay out of product commits and release archives. [Repository conventions](../AGENTS.md).
+The source checkout, public build dependencies and documented toolchain suffice to build, test, package and use the product. CrateLens contributors deliver changes through GitHub pull requests using the checks in section 6. Private records, credentials and local checkout paths stay out of product commits and release archives. [Repository conventions](../AGENTS.md).
 
 All project documentation, source identifiers, comments, examples, fixtures, diagnostics and commit messages use English. Public files use repository-relative paths and portable, generic examples.
 
-Application tests, Clippy, mutation testing, duplicate detection and runtime counters retain their own CI jobs. The architecture gate consumes static structure. It needs no editor hooks, task history, handoff protocol, independent report verifier or checkout of another product. [Interpretation of evidence](THEORY.md) and [cost assessment](ASSESSMENT.md).
+Application tests, Clippy, mutation testing, duplicate detection and runtime counters remain independent checks. CrateLens analyzes static structure. It needs no editor hooks, task history, handoff protocol, independent report verifier or checkout of another product. [Interpretation of evidence](THEORY.md) and [cost assessment](ASSESSMENT.md).
 
 ## 2. Commands and results
 
@@ -36,7 +36,7 @@ cratelens doctor
 
 | Command | Contract |
 |---|---|
-| `check` | Analyze the current checkout. Discover its policy by default. An explicit `--config` makes that file mandatory. Include a PR comparison when given a base report. Text is the default format. |
+| `check` | Analyze the workspace. Discover its policy by default. An explicit `--config` makes that file mandatory. Compare results when given a base report. Text is the default format. |
 | `diff` | Compare two stored JSON reports without a checkout, compiler or cache. Use the same change classification as `check --base`. |
 | `init` | Observe the workspace and print draft TOML with cycle checks and explicit module owners on stdout. Use `--strict-direct-deps` to snapshot dependency declarations. Send diagnostics to stderr. The maintainer chooses what to save. Existing files remain under their control. |
 | `doctor` | Report the selected rustc release and commit, host, target, sysroot, `rustc-dev`, driver compatibility and any missing prerequisite. |
@@ -251,13 +251,17 @@ Resolve shared libraries relative to the selected sysroot at runtime. Distribute
 
 Centralize path handling. Render stable workspace-relative paths with POSIX separators, handle Windows verbatim path prefixes and spaces, and normalize newlines for line counts and logical fingerprints. Content hashes used for read verification still identify the bytes the compiler actually read.
 
-### Planned GitHub workflows
+### GitHub workflows for this repository
 
 | Workflow | Trigger | Required work |
 |---|---|---|
-| `ci.yml` | Every push and PR | Native Linux, Apple Silicon macOS and Windows. Separate stable CLI and driver builds, formatting, Clippy, unit tests, positive and negative compiler corpus, deterministic reports, SARIF validation and self-checks. |
-| Version promotion | Successful native CI on the default branch | Calculate the next version, open or update a release PR, and tag its tested merge under the policy below. |
+| `ci.yml` | Pull requests, pushes to `main`, manual dispatches and release qualification | Require a single `CI result` for the checks selected below. A new PR revision cancels superseded runs on that PR. |
+| Version promotion | Successful CI on the default branch | Check whether a version is due. Only successful native qualification permits updating a release PR or tagging its reviewed merge. |
 | `release.yml` | Explicit dispatch at the verified product tag | Build the four native archives, generate `SHA256SUMS`, unpack and smoke-test each archive on its target, then publish those exact files to GitHub Releases. |
+
+For a PR or a push to `main`, use the complete Git diff. Changes confined to `README.md`, `AGENTS.md` and Markdown under `docs/` run the documentation checks and the standalone README test on Linux. These checks cover local links, heading anchors, code fences, conflict markers and TOML examples. They do not qualify release artifacts. If a version proposal is due after a documentation merge, dispatch full CI on the latest `main` first.
+
+All other changes, empty or unavailable diffs, manual dispatches and release qualification require full CI. Run formatting, Clippy, unit tests, the positive and negative compiler corpus, deterministic report and SARIF validation, native self-checks and clean installation tests. A failed, cancelled or unexpectedly skipped job must block the aggregate result.
 
 For the dual build, run `cargo check -p cratelens --locked` with bootstrap unset. Build `cratelens-driver` with its matched toolchain and a narrowly scoped bootstrap environment. Run the workspace formatting, lint and test jobs with the correct environment per package.
 

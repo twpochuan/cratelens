@@ -1,6 +1,6 @@
 # Interpreting structural findings
 
-A CrateLens verdict answers a question about a particular revision, policy, and set of build configurations. The project defines the boundary it wants to enforce. Cargo describes the package graph, rustc resolves the program that was compiled, and CI decides whether a verdict permits a merge. [Product requirements](REQUIREMENTS.md)
+A CrateLens verdict describes the workspace inputs, policy and build configurations examined by one check. The project defines the boundary it wants to enforce. Cargo describes the package graph and rustc resolves the program that was compiled. Developers and agents can act on the result locally. Projects using CI can also make it a merge requirement. [Product requirements](REQUIREMENTS.md)
 
 ## Declarations, uses, and public exposure
 
