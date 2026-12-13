@@ -225,6 +225,25 @@ class PromotionTests(unittest.TestCase):
             self.promotion.main()
         self.assertFalse(self.tag_target())
 
+    def test_docs_only_never_promotes_and_dispatches_only_for_pending_versions(self):
+        self.jobs = [{"name": "CI result", "conclusion": "success", "steps": [
+            {"name": "Documentation only", "conclusion": "success"}]}]
+        planner = self.repo / "tools/version.py"
+        planner.write_text("import sys\nassert '--apply' not in sys.argv\n")
+        self.promotion.main()
+        self.assertEqual(self.gh_calls, [])
+        planner.write_text(planner.read_text() + "print('0.1.1')\n")
+        self.promotion.main()
+        self.assertEqual(self.gh_calls, [("workflow", "run", "ci.yml", "--ref", "main")])
+        self.assertFalse(self.tag_target())
+        self.assertFalse(self.promotion.tip(self.promotion.RELEASE_BRANCH))
+
+    def test_skipped_documentation_step_does_not_replace_native_checks(self):
+        self.jobs = [{"name": "CI result", "conclusion": "success", "steps": [
+            {"name": "Documentation only", "conclusion": "skipped"}]}]
+        with self.assertRaisesRegex(RuntimeError, "required native host"):
+            self.promotion.main()
+
     def test_ordinary_push_with_version_worthy_change_only_proposes(self):
         self.promotion.main()
         self.assertFalse(self.tag_target())
