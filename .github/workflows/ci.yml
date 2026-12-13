@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -13,9 +14,36 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  scope:
+    name: Documentation and change scope
+    runs-on: ubuntu-22.04
+    outputs:
+      mode: ${{ steps.select.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Select checks from the complete Git diff
+        id: select
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python tools/ci.py select >> "$GITHUB_OUTPUT"
+      - name: Check links, Markdown, TOML and the standalone Rust example
+        run: python tools/check-docs.py --example
+
   format:
     name: Formatting
+    needs: scope
+    if: needs.scope.outputs.mode == 'full'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v6
@@ -24,6 +52,8 @@ jobs:
 
   lint:
     name: Clippy
+    needs: scope
+    if: needs.scope.outputs.mode == 'full'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v6
@@ -37,6 +67,8 @@ jobs:
 
   unit:
     name: Unit tests
+    needs: scope
+    if: needs.scope.outputs.mode == 'full'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v6
@@ -49,8 +81,8 @@ jobs:
 
   native:
     name: Build and qualify / ${{ matrix.host }}
-    needs: [format, lint, unit]
-    if: ${{ !cancelled() }}
+    needs: [scope, format, lint, unit]
+    if: needs.scope.outputs.mode == 'full'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -160,14 +192,6 @@ jobs:
           name: action-qualification-kit
           path: qualification-kit/
           overwrite: true
-      - name: Require independent formatting, lint and unit jobs to pass
-        if: ${{ !cancelled() }}
-        env:
-          RESULTS: ${{ toJSON(needs.*.result) }}
-        run: >
-          python -c "import json, os, sys;
-          r = json.loads(os.environ['RESULTS']); print(r);
-          sys.exit(0 if r == ['success'] * 3 else 1)"
 
   checksums:
     name: Assemble checksums
@@ -197,7 +221,6 @@ jobs:
   installed:
     name: Native / ${{ matrix.host }}
     needs: [native, checksums]
-    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -205,11 +228,6 @@ jobs:
     env:
       EXPECTED_HOST: ${{ matrix.host }}
     steps:
-      - name: Require all native build and qualification jobs
-        env:
-          READY: ${{ needs.native.result == 'success' && needs.checksums.result == 'success' }}
-        shell: bash
-        run: test "$READY" = true
       - name: Locate a preinstalled Python for fixture commands
         shell: bash
         run: |
@@ -317,3 +335,20 @@ jobs:
           [[ "$GATE" == failure && "$EXIT" == 1 ]]
           [[ "$STALE" == failure && "$STALE_EXIT" == 3 ]]
           [[ "$CORRUPT" == failure && -z "$CORRUPT_BIN" ]]
+
+  result:
+    name: CI result
+    if: always()
+    needs: [scope, format, lint, unit, native, checksums, installed]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Require all selected checks
+        env:
+          JOBS: ${{ toJSON(needs) }}
+        run: python3 tools/ci.py result
+      - name: Documentation only
+        if: needs.scope.outputs.mode == 'docs'
+        run: echo "No native artifacts were built." >> "$GITHUB_STEP_SUMMARY"

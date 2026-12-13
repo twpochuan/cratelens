@@ -36,25 +36,31 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def native_checks():
+def qualification():
     batches = api(
         f"actions/runs/{os.environ['CI_RUN']}/attempts/{os.environ['CI_ATTEMPT']}/jobs?per_page=100",
         "--paginate", "--slurp",
     )
-    passed = {job["name"]
+    passed = {job["name"]: job
               for batch in batches for job in batch["jobs"] if job["conclusion"] == "success"}
-    require({f"Native / {host}" for host in NATIVE_HOSTS} <= passed, "The CI attempt lacks a successful job for every required native host.")
+    if any(step["name"] == "Documentation only" and step["conclusion"] == "success"
+           for step in passed.get("CI result", {}).get("steps", [])):
+        return "docs"
+    require({f"Native / {host}" for host in NATIVE_HOSTS} <= passed.keys(), "The CI attempt lacks a successful job for every required native host.")
+    return "full"
 
 
-def generate(worktree):
-    args = [sys.executable, ROOT / "tools" / "version.py", "plan", "--apply"]
+def plan(worktree, *, apply=False):
+    args = [sys.executable, ROOT / "tools" / "version.py", "plan"]
+    if apply:
+        args.append("--apply")
     with (worktree / "Cargo.toml").open("rb") as manifest:
         current = tomllib.load(manifest)["workspace"]["package"]["version"]
     if current.startswith("0.") and os.environ.get("STABLE_RELEASE") == "true":
         args.append("--stable")
     version = run(*args, cwd=worktree)
     require(not version or SEMVER.fullmatch(version), "Unexpected version planner output.")
-    if version:
+    if version and apply:
         run("git", "add", "--", *RELEASE_FILES, cwd=worktree)
     return version
 
@@ -121,7 +127,7 @@ def tag_merge(pr, sha, branch):
             base = Path(tmp) / "base"
             run("git", "worktree", "add", "--quiet", "--detach", base, f"{sha}^1")
             try:
-                require(generate(base) == version, "The approved version differs from the release plan.")
+                require(plan(base, apply=True) == version, "The approved version differs from the release plan.")
                 require(run("git", "write-tree", cwd=base) == run("git", "rev-parse", f"{sha}^{{tree}}"),
                         "The tested merge differs from the exact generated release tree.")
             finally:
@@ -150,7 +156,7 @@ def propose(sha, branch):
         require(old_title.startswith("chore(release): ") and SEMVER.fullmatch(old_title.removeprefix("chore(release): ")),
                 "The reserved release branch contains an unrelated commit.")
         old_parent = check_release_head(old, old_title, sha)
-    version = generate(ROOT)
+    version = plan(ROOT, apply=True)
     if tip(branch) != sha:
         return
     if not version:
@@ -177,7 +183,12 @@ def main():
     sha = os.environ["CI_SHA"]
     branch = os.environ["DEFAULT_BRANCH"]
     require(run("git", "rev-parse", "HEAD") == sha, "Checkout differs from the tested SHA.")
-    native_checks()
+    if qualification() == "docs":
+        # A docs merge can advance main past an outstanding release proposal.
+        # Only a full dispatch on the new revision may refresh the release PR.
+        if tip(branch) == sha and plan(ROOT):
+            dispatch(branch)
+        return
     pr = pull_for_merge(sha, branch)
     if pr:
         tag_merge(pr, sha, branch)
