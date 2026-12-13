@@ -2,368 +2,330 @@
 
 # CrateLens
 
-**Compiler-resolved architecture enforcement for Rust workspaces — locally or in any CI.**
+### Help AI coding agents write maintainable Rust software.
+
+CrateLens is a compiler-powered architecture analyzer for Rust. It helps you and your agent catch dependencies that turn small changes into large refactors.
+
+**Run it locally. CI is optional.** You or your agent can run `cratelens check` alongside `cargo test` to catch dependencies across files before you commit.
 
 [![CI](https://github.com/twpochuan/cratelens/actions/workflows/ci.yml/badge.svg)](https://github.com/twpochuan/cratelens/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/twpochuan/cratelens?label=release&color=blue)](https://github.com/twpochuan/cratelens/releases)
-![Rust 1.97.1](https://img.shields.io/badge/rust-1.97.1-E43717?logo=rust&logoColor=white)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-![macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon-000000?logo=apple&logoColor=white)
-![Linux x86_64 & ARM64](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?logo=linux&logoColor=black)
-![Windows x86_64 MSVC](https://img.shields.io/badge/Windows-x86__64%20MSVC-0078D6?logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNCAxNCI%2BPHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0wIDBoNnY2SDB6TTggMGg2djZIOHpNMCA4aDZ2Nkgwek04IDhoNnY2SDh6Ii8%2BPC9zdmc%2B)
-
-[Why CrateLens](#why-cratelens) · [How It Compares](#how-cratelens-compares) · [Quick Start](#quick-start-local--no-ci-required) · [Use in Any CI](#use-in-any-ci) · [Rules](#what-you-can-enforce) · [Trade-offs](#trade-offs--non-goals) · [CLI Reference](#cli-reference)
+[Run locally](#run-locally) · [What you can check](#what-you-can-check) · [Optional CI](#optional-ci) · [Costs and limits](#costs-and-limits) · [Reference](#reference)
 
 </div>
 
----
+## The tests pass. Can you reuse the exporter without the editor?
 
-## Why CrateLens?
+You ask your agent to add a word count to the footer of each exported note. It reuses the editor's word counter. The preview still matches the exported file, and the test passes.
 
-Rust already gives you strong crate boundaries via `Cargo.toml` and visibility modifiers—until your workspace grows into the gaps those primitives don't cover:
+Later, you want to reuse the exporter in a command-line tool. Now you have to bring along code from the editor or untangle the two first.
 
-- **Intra-crate sprawl:** Rust's scoped visibility (`pub(super)`, `pub(in path)`) can only restrict access to ancestor modules, so a `pub(crate)` item is visible to every sibling in the crate. Without shattering a crate into dozens of micro-crates (and fighting compile times and orphan rules), internal modules quietly drift into cycles and cross-layer calls.
-- **Public API type leaks:** Your `store` crate legitimately uses `rusqlite` internally, yet a `pub type` alias, re-export, or trait associated type accidentally exposes a SQLite type in the public API. (`clippy::disallowed-types` applies crate-wide and would forbid internal use unless you sprinkle `#[allow(...)]` throughout the implementation.)
-- **Type-inferred calls and macro expansions:** Domain code receives an inferred value and calls `db.connect()`, or a `#[derive]` / macro constructs a protected struct—cases where regex and syntax-only AST parsers cannot tell which definition `rustc` actually resolved.
-- **Dead `pub` items across workspace library crates:** Internal library crates (`publish = false`) export `pub` items so sibling crates can call them. Because `rustc` compiles one crate at a time, its `dead_code` lint stays silent when the last cross-crate caller disappears.
-- **Scoped gateways and false greens:** With crate-wide linters like `clippy::disallowed-methods`, permitting one adapter module via `#[allow(...)]` prevents you from using `forbid` globally; meanwhile, skipped `#[cfg]` targets, compile errors in one unit, or a PR quietly weakening a rule can leave checks looking green without fixing the code.
+**The change touched one file. The dependency cycle spans three.** If your agent runs `cratelens check` with the cycle rule below after editing the footer, it gets `VIOLATION` and a source location for each link.
 
-### What CrateLens does differently
+| Location | Dependency | Why it's there |
+|---|---|---|
+| `src/editor.rs:2:20` | `editor → export` | The editor previews the exported text. |
+| `src/export.rs:2:44` | `export → footer` | The exporter appends a footer. |
+| `src/footer.rs:2:41` | `footer → editor` | The new word count closes the loop. |
 
-- **Real `rustc` resolution, declarative TOML.** CrateLens wraps workspace `cargo check` compilations with a matched `rustc` driver (`cratelens-driver`) to inspect expanded HIR, resolved names and inferred methods, types, and effective visibility—no custom Rust lint crates to write or maintain.
-- **Standalone CLI, zero CI lock-in.** It ships as two native executables (`cratelens` + `cratelens-driver`). Run it on your laptop, in a `Makefile` or `justfile`, in Git hooks, or in **any CI** (GitLab CI, Buildkite, Jenkins, CircleCI, self-hosted runners, or optionally GitHub Actions).
-- **Fail-closed coverage.** Compile failures, unmapped modules (`unowned_module`), uncovered `#[cfg]` files, or toolchain mismatches exit `2` (`INCOMPLETE`) instead of silently passing—while preserving confirmed findings from units that did compile.
-- **Honest, policy-first diffs.** `cratelens diff` compares saved JSON reports completely offline, puts **policy, waiver, and coverage changes first**, and refuses to label a removed rule or reduced build coverage as a "code fix".
+Give the finding to your agent with a concrete goal.
 
-### At a glance
+> Move the word counter into a shared module so the footer can use it without importing the editor. Keep the preview and exported text identical. Run `cargo test` and `cratelens check --config cratelens.toml` with the existing rules.
 
-Declare boundaries in `cratelens.toml`—focusing on rules that `Cargo.toml`, `pub(crate)`, `dead_code`, and syntax-only linters struggle to enforce:
+The same test passes before and after the move. The architecture check changes from `VIOLATION` to `PASS`. The exporter can now render the footer without the editor.
+
+### Try the cycle check
+
+After [installing CrateLens](#run-locally), save this as `cratelens.toml` at the workspace root. If you already have a configuration, add just the rule.
 
 ```toml
 version = 1
 
-# 1. Enforce module layering and forbid cycles inside a single crate
-#    (any new unmapped module fails closed with `unowned_module`)
 [[rules.acyclic]]
 id = "module-cycles"
 scope = "module"
-reason = "Keep internal modules acyclic."
+reason = "Keep modules independently reusable."
+```
 
-[modules.my_app]
-allow_internal = { "" = ["api", "domain", "adapter"], api = ["domain"], domain = [], adapter = ["domain"] }
-allow_external = { domain = [], adapter = ["my_store"] }
+Run `cratelens check --config cratelens.toml`. This one rule checks for cycles between modules in the selected build, even inside a single crate. You don't have to predict which modules might form a loop.
 
-# 2. Allow rusqlite inside my_store, but forbid it from leaking through any public API
+<details>
+<summary>Reproduce the example in a small Rust library</summary>
+
+Run `cargo new --lib notes`, then `cd notes`. Save the cycle rule above as `cratelens.toml` and use these four files.
+
+`src/lib.rs`
+
+```rust
+pub mod editor;
+pub mod export;
+mod footer;
+
+#[test]
+fn preview_matches_export() {
+    let text = "Two words";
+    assert_eq!(editor::preview(text), export::render(text));
+    assert_eq!(export::render(text), "Two words\n\nWords: 2");
+}
+```
+
+`src/editor.rs`
+
+```rust
+pub fn preview(text: &str) -> String {
+    crate::export::render(text)
+}
+
+pub(crate) fn word_count(text: &str) -> usize {
+    text.split_whitespace().count()
+}
+```
+
+`src/export.rs`
+
+```rust
+pub fn render(text: &str) -> String {
+    format!("{text}\n\n{}", crate::footer::summary(text))
+}
+```
+
+`src/footer.rs`
+
+```rust
+pub fn summary(text: &str) -> String {
+    format!("Words: {}", crate::editor::word_count(text))
+}
+```
+
+Run `cargo test` and `cratelens check --config cratelens.toml`. To break the cycle, move `word_count` into `src/stats.rs`, add `mod stats;` to `src/lib.rs`, and change the call in `footer.rs` to `crate::stats::word_count(text)`. Run both commands again.
+
+</details>
+
+## What you can check
+
+You choose the rules. Any coding agent that can run shell commands can use the results. CrateLens itself needs no LLM, API key, or cloud service.
+
+| When you want to… | CrateLens can… | Rule |
+|---|---|---|
+| Replace a database without changing its callers | Find database types exposed by public functions, fields, or re-exports. | `public_api_forbid` |
+| Reuse business logic in a different app | Flag direct references to your UI, database, or filesystem from selected modules. | `forbid`, `layers`, `modules` |
+| Handle all process launches in one place | Show which other modules use `std::process::Command` directly. | `gateway` |
+| Keep validation in one place | Flag code that builds a protected struct or enum outside its designated modules. | `construct` |
+| Clean up after a refactor | Find items with no reachable callers, including public functions in internal workspace crates. | `unreferenced` |
+
+By default, `unreferenced` includes tests and reports warnings. Set `include_tests = false` to find production code used only by tests. Anonymous `const _` blocks generated by derives are excluded, and deriving `Debug` or `Deserialize` alone doesn't make an unused type reachable. Review candidates before removing them.
+
+<details>
+<summary>See how CrateLens catches a database type hidden behind a different name</summary>
+
+In the `notes_store` library, the name `LoadError` hides a dependency on `rusqlite`. A screen that checks for SQLite's “no rows” error would need to change if you switched databases.
+
+```rust
+use rusqlite::Error as LoadError;
+
+pub fn load_title(id: i64) -> Result<String, LoadError> {
+    let db = rusqlite::Connection::open("notes.db")?;
+    db.query_row("SELECT title FROM notes WHERE id = ?1", [id], |row| row.get(0))
+}
+```
+
+This `cratelens.toml` lets the library use SQLite internally while keeping its types out of the public API.
+
+```toml
+version = 1
+
 [[rules.public_api_forbid]]
 id = "hide-sqlite"
-crate = "my_store"
-forbid_types = ["rusqlite::**", "libsqlite3_sys::**"]
+crate = "notes_store"
+forbid_types = ["rusqlite::**"]
 include_doc_hidden = true
-reason = "Keep SQLite types private to the storage implementation."
-
-# 3. Restrict process spawning to one adapter module (centralized in TOML; no inline #[allow])
-[[rules.gateway]]
-id = "process-commands"
-targets = ["std::process::Command::**"]
-only_from = ["my_app::adapter::**"]
-reason = "Spawn child processes only inside the process adapter."
-
-# 4. Catch workspace-wide dead `pub` items exported by `publish = false` library crates
-[[rules.unreferenced]]
-id = "internal-usage"
-from = "my_internal::**"
-severity = "warning"
-reason = "Remove or narrow workspace-only public items with no reachable callers."
+reason = "Keep SQLite types out of the UI."
 ```
 
-Run it anywhere:
+`cargo check` succeeds. Run `cratelens check` and you get this finding, even though the function signature only says `LoadError`.
+
+```text
+src/lib.rs:3:31 [hide-sqlite] notes_store::load_title -> rusqlite::error::Error (api) Keep SQLite types out of the UI.
+```
+
+You can catch the leak before writing a single caller. To try it in a scratch directory, run these commands.
 
 ```sh
-cratelens check --config cratelens.toml
+cargo new --lib notes_store
+cd notes_store
+cargo add rusqlite@0.37 --features bundled
 ```
 
-Even if a violation occurs via an inferred method call (`db.connect()`), a `pub use` facade, a private type alias, or a macro expansion, the finding identifies the resolved target, source location, applicable binding chain, and rule `reason`. A blocking violation under complete coverage exits `1` (`VIOLATION`).
+Replace `src/lib.rs` with the Rust snippet in this section and save the rule above as `cratelens.toml`. Run `cratelens check` to see `VIOLATION` (exit 1). Then replace `src/lib.rs` with the following code.
 
----
+```rust
+#[derive(Debug)]
+pub enum LoadError {
+    NotFound,
+    StorageFailure,
+}
 
-## How CrateLens Compares
+pub fn load_title(id: i64) -> Result<String, LoadError> {
+    query_title(id).map_err(|error| match error {
+        rusqlite::Error::QueryReturnedNoRows => LoadError::NotFound,
+        _ => LoadError::StorageFailure,
+    })
+}
 
-CrateLens trades extra compiler setup for real `rustc` semantics. Depending on your project, a lighter or more general tool may be a better fit:
+fn query_title(id: i64) -> rusqlite::Result<String> {
+    let db = rusqlite::Connection::open("notes.db")?;
+    db.query_row("SELECT title FROM notes WHERE id = ?1", [id], |row| row.get(0))
+}
+```
 
-| Tool | Analysis engine | Policy format | Best fit | Key trade-off vs. CrateLens |
-|---|---|---|---|---|
-| **[Cargo Workspaces](https://doc.rust-lang.org/cargo/reference/workspaces.html)** | `rustc` / Cargo | `Cargo.toml` & visibility | Coarse crate boundaries with zero extra tools | Visibility cannot govern sibling module layering/cycles inside a crate, nor stop a facade from re-exporting an internal type |
-| **[Clippy](https://doc.rust-lang.org/clippy/)** | `rustc` | `clippy.toml` & lint attributes | General Rust lints and crate-wide `disallowed-methods` / `disallowed-types` | Crate-wide scope: no per-module `only_from`, module allowlists, cycle checks, or internal-ok / public-API-forbidden rules |
-| **[Dylint](https://github.com/trailofbits/dylint)** | `rustc` lint passes | Custom Rust lint crates (`Cargo.toml` / `dylint.toml`) | Arbitrary custom compiler lints beyond standard architecture rules | Lint framework rather than built-in TOML architecture rules; you write and maintain custom Rust lint crates and their toolchains |
-| **[cargo-deny](https://embarkstudios.github.io/cargo-deny/)** | Cargo dependency graph | `deny.toml` | Supply-chain policy (licenses, advisories, crate bans/wrappers, sources) | Complementary—operates at the Cargo package graph level, not intra-crate module, symbol, or public-API type boundaries |
-| **CrateLens** | `rustc_driver` (HIR / types / visibility) | Declarative `cratelens.toml` | Compiler-accurate module/API/construction boundaries, cross-crate `unreferenced`, fail-closed coverage, policy-first diffs | Requires a matched `cratelens-driver` + `rustc-dev` on one pinned stable Rust version per release |
+Run `cratelens check` again. It reports `PASS` (exit 0) with the same rule. The private helper keeps using SQLite. Callers can handle a missing note through your own `LoadError::NotFound`. You can run both checks without creating a database.
 
-**When to choose something else:** If splitting crates with `Cargo.toml` plus Clippy already covers your boundaries, keep it simple and skip CrateLens. If you need arbitrary programmatic compiler lints, use `Dylint`. Keep `cargo-deny` alongside CrateLens for license, advisory, and supply-chain checks.
+</details>
 
----
+## Run locally
 
-## Quick Start (Local — No CI Required)
+Save your edits and check them directly in your workspace. You can install CrateLens, run checks, and compare results from a terminal without committing or pushing code.
 
-### 1. Prerequisites
+### Install CrateLens
 
-Each CrateLens release targets a single pinned stable Rust toolchain (**Rust 1.97.1**):
-
-- `rustup` with Rust `1.97.1` and its compiler components:
-  ```sh
-  rustup toolchain install 1.97.1 --profile minimal
-  rustup component add --toolchain 1.97.1 rustc-dev llvm-tools-preview
-  ```
-- Your platform's native C/system linker.
-
-### 2. Download and verify the prebuilt archive
-
-Download the archive for your host and `SHA256SUMS` from [GitHub Releases](https://github.com/twpochuan/cratelens/releases), verify the checksum, and keep `cratelens` and `cratelens-driver` side by side:
-
-| Platform | Target triple | Archive |
-|---|---|---|
-| macOS (Apple Silicon only) | `aarch64-apple-darwin` | `cratelens-v0.1.0-aarch64-apple-darwin.tar.gz` |
-| Linux x86_64 (glibc 2.35+) | `x86_64-unknown-linux-gnu` | `cratelens-v0.1.0-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux ARM64 (glibc 2.35+) | `aarch64-unknown-linux-gnu` | `cratelens-v0.1.0-aarch64-unknown-linux-gnu.tar.gz` |
-| Windows x86_64 (MSVC) | `x86_64-pc-windows-msvc` | `cratelens-v0.1.0-x86_64-pc-windows-msvc.zip` |
-
-*Apple Silicon is the only prebuilt macOS target (no Intel Mac archive). Linux archives target the Ubuntu 22.04 / glibc 2.35 baseline.*
-
-**Linux / macOS:**
+CrateLens v0.1.2 uses **Rust 1.97.1**. You'll need [rustup](https://rustup.rs/) and a native linker. Select the compiler for your current terminal as shown below. In PowerShell, replace the last line with `$env:RUSTUP_TOOLCHAIN = "1.97.1"`.
 
 ```sh
-VERSION=v0.1.0
-TARGET=x86_64-unknown-linux-gnu # or aarch64-unknown-linux-gnu / aarch64-apple-darwin
-ARCHIVE="cratelens-${VERSION}-${TARGET}.tar.gz"
-export PATH="$HOME/.local/lib/cratelens:$PATH"
-
-(
-  set -e
-  curl -fsSLO "https://github.com/twpochuan/cratelens/releases/download/${VERSION}/${ARCHIVE}"
-  curl -fsSLO "https://github.com/twpochuan/cratelens/releases/download/${VERSION}/SHA256SUMS"
-  if command -v sha256sum >/dev/null; then
-    digest=$(sha256sum "$ARCHIVE")
-  else
-    digest=$(shasum -a 256 "$ARCHIVE")
-  fi
-  if ! grep -Fxq "${digest%% *}  $ARCHIVE" SHA256SUMS; then
-    echo "Checksum mismatch for $ARCHIVE" >&2
-    exit 1
-  fi
-  mkdir -p "$HOME/.local/lib/cratelens"
-  tar -xzf "$ARCHIVE" -C "$HOME/.local/lib/cratelens"
-)
+rustup toolchain install 1.97.1 --profile minimal
+rustup component add --toolchain 1.97.1 rustc-dev llvm-tools-preview
+export RUSTUP_TOOLCHAIN=1.97.1
 ```
 
-**Windows (PowerShell):**
+Download your [release archive](https://github.com/twpochuan/cratelens/releases/tag/v0.1.2) and [SHA256SUMS](https://github.com/twpochuan/cratelens/releases/download/v0.1.2/SHA256SUMS). Verify the checksum before extracting. Keep `cratelens` and `cratelens-driver` together and add their directory to your `PATH`.
+
+<details>
+<summary>Choose an archive and verify it</summary>
+
+| Platform | Archive |
+|---|---|
+| macOS (Apple Silicon only) | `cratelens-v0.1.2-aarch64-apple-darwin.tar.gz` |
+| Linux x86_64 (glibc 2.35+) | `cratelens-v0.1.2-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux ARM64 (glibc 2.35+) | `cratelens-v0.1.2-aarch64-unknown-linux-gnu.tar.gz` |
+| Windows x86_64 (MSVC) | `cratelens-v0.1.2-x86_64-pc-windows-msvc.zip` |
+
+In the download directory, run the command for your platform. Compare the full digest with the entry for the same filename in `SHA256SUMS`. Stop if they differ.
+
+```sh
+# macOS
+shasum -a 256 cratelens-v0.1.2-aarch64-apple-darwin.tar.gz
+# Linux x86_64 (use aarch64 for ARM64)
+sha256sum cratelens-v0.1.2-x86_64-unknown-linux-gnu.tar.gz
+```
 
 ```powershell
-$ErrorActionPreference = "Stop"
-$Version = "v0.1.0"
-$Archive = "cratelens-$Version-x86_64-pc-windows-msvc.zip"
-Invoke-WebRequest "https://github.com/twpochuan/cratelens/releases/download/$Version/$Archive" -OutFile $Archive
-Invoke-WebRequest "https://github.com/twpochuan/cratelens/releases/download/$Version/SHA256SUMS" -OutFile SHA256SUMS
-$Digest = (Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash.ToLowerInvariant()
-if ((Get-Content -LiteralPath SHA256SUMS) -cnotcontains "$Digest  $Archive") {
-    throw "Checksum mismatch for $Archive"
-}
-Expand-Archive $Archive -DestinationPath "$env:LOCALAPPDATA\cratelens" -Force
-$env:PATH = "$env:LOCALAPPDATA\cratelens;$env:PATH"
+Get-FileHash -Algorithm SHA256 cratelens-v0.1.2-x86_64-pc-windows-msvc.zip
 ```
 
-Each archive contains `cratelens`, `cratelens-driver` (both with `.exe` on Windows), `manifest.json`, and `LICENSE`. You can move the unpacked folder anywhere as long as both binaries stay together.
+</details>
 
-### 3. Run it in your workspace
+### Try it on your project
+
+Run these commands at the root of your Rust workspace.
 
 ```sh
-# 1. Verify toolchain & driver compatibility
-export RUSTUP_TOOLCHAIN=1.97.1
 cratelens doctor
-
-# 2. Generate the starter policy first, then save the successful draft
-draft=$(mktemp)
-cratelens init > "$draft" && mv -i "$draft" cratelens.toml
-
-# 3. Check your workspace
-cratelens check --config cratelens.toml
+cratelens check
 ```
 
-Compare a local branch against a saved baseline without any CI server:
+Without a `cratelens.toml`, a complete check reports `OBSERVED`. You can inspect what was analyzed before choosing any rules.
+
+Run `cratelens init` to print a draft configuration. Review the module list, cycle check, and any waivers (allowances for existing issues). Save the rules you want in `cratelens.toml`, then run `cratelens check --config cratelens.toml`. Naming the file explicitly makes a missing configuration an error.
+
+### Compare changes on your machine
+
+Save a report before a refactor, then check your edits against it. Both commands work on the same branch, with no commit in between.
 
 ```sh
-# Capture a baseline on main, then compare on your branch:
-baseline=$(mktemp)
-cratelens check --config cratelens.toml --format json > "$baseline"
-# ... make edits ...
-cratelens check --config cratelens.toml --base "$baseline" --report-dir ./cratelens-reports
-
-# Or compare two saved JSON reports completely offline (no Cargo or rustc required):
-cratelens diff "$baseline" ./cratelens-reports/cratelens.json --format markdown
+cratelens check --config cratelens.toml --report-dir target/cratelens-before
+# Edit the code, then run the next command.
+cratelens check --config cratelens.toml --base target/cratelens-before/cratelens.json
 ```
 
----
+The comparison shows which findings appeared or disappeared and whether any rules or waivers changed. You can also compare two saved reports offline with `cratelens diff`.
 
-## Use in Any CI
+## Optional CI
 
-CrateLens has **no dependency on GitHub or any specific CI provider**. Any runner that can execute a shell command can gate builds on standard exit codes (`0`/`1`/`2`/`3`) and emit `cratelens.json`, `cratelens.md`, and `cratelens.sarif` from a single analysis pass:
+If you use GitHub Actions and want the same checks on pull requests, commit `cratelens.toml` and save the workflow below as `.github/workflows/architecture.yml`.
 
-### Generic CI (GitLab CI, Buildkite, Jenkins, CircleCI, self-hosted)
-
-```sh
-RUSTUP_TOOLCHAIN=1.97.1 cratelens check \
-  --config cratelens.toml \
-  --strict-waivers \
-  --report-dir cratelens-reports \
-  --format markdown
-```
-
-For merge/pull requests with a saved `base.json` artifact from the target branch:
-
-```sh
-RUSTUP_TOOLCHAIN=1.97.1 cratelens check \
-  --config cratelens.toml \
-  --strict-waivers \
-  --base base.json \
-  --base-sha "$TARGET_BRANCH_SHA" \
-  --report-dir cratelens-reports \
-  --format markdown
-```
-
-- Retain `cratelens-reports/cratelens.json` as the next baseline artifact.
-- Upload `cratelens-reports/cratelens.sarif` to any SARIF 2.1.0 code-scanning tool.
-- Display `cratelens-reports/cratelens.md` in your job summary or MR/PR review.
-
-### GitHub Actions (optional thin wrapper)
-
-If you happen to use GitHub Actions, this repository also ships an optional composite Action that downloads, SHA-256 verifies, and runs the exact same native CLI (analysis requires `rustup` and a native linker; the Action uses Bash and Python 3.9+):
+<details>
+<summary>GitHub Actions workflow</summary>
 
 ```yaml
 name: Architecture
-
-on:
-  pull_request:
-  push:
-    branches: [main]
-
+on: [pull_request]
 permissions:
   contents: read
-
 jobs:
-  cratelens:
+  architecture:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v6
-      - uses: twpochuan/cratelens@v0.1.0
+      - uses: twpochuan/cratelens@v0.1.2
         with:
           config: cratelens.toml
           strict-waivers: 'true'
 ```
 
-For `check`, the Action appends `cratelens.md` to `GITHUB_STEP_SUMMARY` (including read-only fork PRs) and exposes `bin`, `report-dir`, and `exit-code`. An offline `diff` exposes `bin` and `exit-code` and appends its Markdown when that format is selected.
-
-<details>
-<summary>GitHub Action inputs reference</summary>
-
-| Input | Default | Description |
-|---|---|---|
-| `config` | *(discover `cratelens.toml`)* | Path to a required policy file. Deleting a configured file fails the check. |
-| `release` | *(action version)* | Release tag to install (for example `v0.1.0`). |
-| `toolchain` | *(`RUSTUP_TOOLCHAIN`, then archive pin)* | Rustup toolchain for `check`. |
-| `command` | `check` | Run `check` or offline `diff`. |
-| `working-directory` | `.` | Workspace or report directory. |
-| `scenario` | *(all named scenarios)* | Optional scenario name(s) (newline- or comma-separated) to run from `[scenarios.<name>]`. |
-| `strict-waivers` | `false` | Fail (`exit 1`) on unused or oversized waivers when coverage is complete. |
-| `base` | *(none)* | Base JSON report for `check --base` or `diff`. |
-| `base-sha` | *(none)* | Expected Git commit SHA for `base` (also reads `CRATELENS_BASE_SHA`). |
-| `head` | *(none)* | Head JSON report for offline `diff`. |
-| `distribution-url` | *(GitHub Release download URL)* | Optional trusted directory URL serving the archive and `SHA256SUMS`. |
-| `format` | `markdown` | Stdout format (`text`, `json`, `markdown`, or `sarif` for `check`; `markdown` or `json` for `diff`). |
+The [Action](action.yml) downloads and verifies the release, sets up the matching compiler components, and adds the report to the job summary. It uses Bash, Python 3.9+, rustup, and a native linker.
 
 </details>
 
----
-
-## What You Can Enforce
-
-CrateLens policies are declarative TOML (`version = 1`, unknown fields rejected):
-
-| Policy section | What it checks |
-|---|---|
-| `[[rules.forbid]]` | Block direct references from matching sources (`foo::**`) to forbidden symbols, modules, or crates (including `std::**` for `no_std` boundaries). |
-| `[[rules.layers]]` | List `crate`, `owner`, or `module` layers from low to high. A layer may depend on itself and lower layers. |
-| `[modules.<crate>]` | Explicit module ownership (`allow_internal`, `allow_external`, optional `owners`). Unmapped modules report `unowned_module` (`exit 2`). |
-| `[[rules.acyclic]]` | Detect module or owner dependency cycles and report one shortest cycle per SCC with source locations for every hop. |
-| `[[rules.gateway]]` | Restrict sensitive APIs, `@unsafe`, or `@ffi` to listed `only_from` modules (empty `only_from` forbids everywhere). |
-| `[[rules.construct]]` | Restrict struct/enum construction (including update syntax, macros, and derives) to declared producer modules and optional `allowed_traits`. |
-| `[[rules.public_api_forbid]]` | Prevent internal or dependency types from leaking through effective public APIs (signatures, fields, variants, re-exports, trait associated types, optional `include_doc_hidden`). |
-| `[manifest]` | `forbid_patches`, `forbid_build_scripts`, `resolved_sources`, and optional `strict_direct_deps`. |
-| `[limits]` | Physical line limits for Git-tracked files (`warn_file_lines` and per-file `[[limits.files]]` with `warn` or `error`). |
-| `[[rules.unreferenced]]` | Workspace items unreachable from entry points, tests, exported symbols, publishable APIs, and explicit `roots`. Set `severity = "error"` to gate and, from v0.1.1, `include_tests = false` to find production items used only by tests. The defaults are `warning` and `include_tests = true`. |
-| `[scenarios.<name>]` | Named Cargo configurations (`profile`, `target`, `features`, `all_features`, `no_default_features`) evaluated together in one report. |
-| `[[waivers]]` | Count-bound allowances keyed by rule, scenario, and `(source, target, kind, origin)`—surviving line shifts while catching added occurrences. Unused allowances emit `unused_allow` (warning by default, error with `--strict-waivers`). |
-
-Anonymous `const _` blocks generated by derives are excluded from unused-item candidates. Deriving traits such as `Debug` and `serde::Deserialize` on an otherwise unused local type still allows the type to be reported.
-
-See [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) for the full policy specification and examples, and [docs/CORPUS.md](docs/CORPUS.md) for the qualification fixtures.
-
----
-
-## Trade-offs & Non-goals
-
-- **Conditional macro repetitions.** When different builds keep different calls from a repeated macro template, CrateLens can count them as one if compiler spans no longer distinguish the repetitions. This can happen with a literal or a computed argument such as `write($n + 1)`. A count-one waiver can then pass even with `--strict-waivers`. Use separate call sites and verify the unwaived count before accepting a waiver.
-- **Single pinned stable Rust (`1.97.1`) + `rustc-dev`:** Until `rustc_public` stabilizes, linking `librustc_driver` requires matching one exact `rustc` commit. Your own workspace still compiles on standard stable Rust (never `RUSTC_BOOTSTRAP`). Older-MSRV workspaces can run `RUSTUP_TOOLCHAIN=1.97.1 cratelens check ...` as long as they compile on `1.97.1`, or pin an older CrateLens release otherwise. Prebuilt archives are distributed on GitHub Releases rather than `crates.io` so users don't hit `RUSTC_BOOTSTRAP=1` / `rustc-dev` build errors during `cargo install`.
-- **Workspace recompilation cost:** Each run executes `cargo check` on selected workspace units to collect fresh facts and verify SHA-256 hashes of recorded compiler inputs. Cargo may still compile and link build scripts and procedural macros. Dependency artifacts are reused across commits within matching toolchain, target, profile, and compiler-flag slots (capped at **1 GiB** between runs; override with `CRATELENS_CACHE_DIR`). Existing `Cargo.lock` files are read with `--locked` and never modified.
-- **Static HIR boundaries, not runtime soundness:** CrateLens does not compute a whole-program dynamic dispatch call graph (`dyn Trait` / function pointers). `construct` checks syntactic, macro, and derive construction—not raw memory operations such as `std::mem::transmute` (pair it with a `@unsafe` gateway). Cross-OS `#[cfg]` branches require running on each target platform.
-- **Scope:** Built for the maintainer's own Rust workspaces first and shared as open source under Apache-2.0. Prebuilt macOS binaries target Apple Silicon only; other platforms can build from source.
-
----
-
-## CLI Reference
-
-```text
-cratelens check [--config FILE] [--base REPORT] [--base-sha SHA] [--report-dir DIR]
-                [--scenario NAME] [--profile NAME] [--target TRIPLE]
-                [--features LIST] [--no-default-features | --all-features]
-                [--strict-waivers] [--format text|json|markdown|sarif]
-cratelens diff BASE.json HEAD.json [--format markdown|json]
-cratelens init [--strict-direct-deps]
-cratelens doctor [--probe SOURCE]
-```
-
-### Verdicts and exit codes
-
-For `check`, verdict precedence is **`CONFIG_ERROR (3) > INCOMPLETE (2) > VIOLATION (1) > PASS / OBSERVED (0)`**:
-
-| Exit | Verdict | Meaning |
-|---:|---|---|
-| `0` | `PASS` / `OBSERVED` | Coverage is complete with no open blocking findings (`OBSERVED` when running without a policy, `gating: false`). |
-| `1` | `VIOLATION` | Coverage is complete and one or more blocking rules failed beyond their waiver counts. |
-| `2` | `INCOMPLETE` | Evidence is incomplete (`compile_failed`, `toolchain_mismatch`, `unowned_module`, `uncovered_cfg`, or `driver_io_error`). Confirmed findings from trustworthy units are still retained. |
-| `3` | `CONFIG_ERROR` | Missing required policy, invalid TOML/schema, unknown field, contradictory flags, or invalid base report. |
-
-`diff` exits `0` for a completed comparison (even when the recorded head violated policy) and `3` for invalid inputs.
-
----
-
-## Building from Source
-
-The main CLI compiles on stable Rust with no bootstrap flags. Only `cratelens-driver` requires `RUSTC_BOOTSTRAP=1` against the toolchain pinned in `rust-toolchain.toml`:
+Any CI runner with CrateLens installed can use the same CLI as your terminal. This command writes JSON, Markdown, and SARIF reports in one pass.
 
 ```sh
-rustup component add rustc-dev llvm-tools-preview
+cratelens check --config cratelens.toml --strict-waivers --report-dir cratelens-reports
+```
+
+## How it works
+
+CrateLens runs `cargo check` with a matching compiler driver. It uses the definitions, inferred types, and expanded code that `rustc` sees. That's how it follows a renamed error type back to SQLite, identifies an inferred method call, or spots a reference introduced by a macro.
+
+When a check can't cover a required build, it reports `INCOMPLETE` and keeps any confirmed findings. When comparing two reports, it shows changes to rules, waivers, and coverage first so you can tell why a finding disappeared.
+
+### Costs and limits
+
+- **Build time.** Each analysis recompiles selected workspace units. CrateLens reuses dependency builds and caps its cache at 1 GiB between runs. Cargo may execute build scripts and procedural macros.
+- **Toolchain.** The project must compile with the release's pinned compiler. Use `RUSTUP_TOOLCHAIN` or the Action's `toolchain` input to analyze an older project with Rust 1.97.1.
+- **Coverage.** Checks cover the selected builds and rules. Use scenarios for different profiles or features and native runners for OS-specific code. Static analysis cannot follow every runtime call through trait objects or function pointers.
+- **Conditional macro repetitions.** Different builds can retain distinct calls whose compiler spans look identical, even with computed arguments such as `write($n + 1)`. CrateLens can undercount them, so `init` may suggest too small an allowance and a count-one waiver can pass even with `--strict-waivers`. Use separate call sites and verify the unwaived count before accepting a waiver.
+
+## Reference
+
+| Command | Use it to… |
+|---|---|
+| `cratelens doctor` | Check the compiler and driver installation. |
+| `cratelens init` | Print a draft policy for review. |
+| `cratelens check` | Analyze the current workspace against its rules. |
+| `cratelens diff before.json after.json --format markdown` | Compare saved reports offline without Cargo or rustc. |
+
+`check` exits with **0** for `PASS` or `OBSERVED`, **1** for `VIOLATION`, **2** for `INCOMPLETE`, and **3** for `CONFIG_ERROR`. A completed `diff` exits with 0 even if the recorded check failed.
+
+[CLI options](docs/REQUIREMENTS.md#2-commands-and-results) · [Rules and examples](docs/REQUIREMENTS.md#4-policy-semantics) · [Project configuration](cratelens.toml) · [Action inputs and outputs](action.yml) · [Operating costs](docs/ASSESSMENT.md)
+
+<details>
+<summary>Build from source</summary>
+
+From a checkout of the release, install the compiler components above. Build the CLI on stable Rust and enable `RUSTC_BOOTSTRAP` only for the driver.
+
+```sh
 cargo build --locked -p cratelens
 RUSTC_BOOTSTRAP=1 cargo build --locked -p cratelens-driver
 ```
 
-On Windows PowerShell:
+In PowerShell, use the following for the driver.
 
 ```powershell
-rustup component add rustc-dev llvm-tools-preview
-cargo build --locked -p cratelens
 $env:RUSTC_BOOTSTRAP = "1"
 try { cargo build --locked -p cratelens-driver } finally { Remove-Item Env:RUSTC_BOOTSTRAP }
 ```
 
-## License
+</details>
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
