@@ -105,6 +105,32 @@ pub(super) fn text(r: &Report, mut out: impl Write) -> io::Result<()> {
             )?;
         }
     }
+    let gap = |code: &str| r.coverage.gaps.iter().any(|d| d.code == code);
+    let hint = match r.verdict {
+        "PASS" if r.rule_ids.is_empty() => {
+            "Policy loaded with no rule IDs. See 'cratelens help rules' to add a rule."
+        }
+        "OBSERVED" => {
+            "No policy applied. Look for cratelens.toml at the workspace root or see 'cratelens init --help'."
+        }
+        "CONFIG_ERROR" => {
+            "See 'cratelens help config' for policy syntax or 'cratelens check --help' for options."
+        }
+        "INCOMPLETE" if gap("toolchain_mismatch") => {
+            "Run 'cratelens doctor' and see 'cratelens doctor --help' for setup."
+        }
+        "INCOMPLETE" if gap("compile_failed") => {
+            "For diagnostics, run 'cargo check --workspace --all-targets' with the same profile, target and features."
+        }
+        "INCOMPLETE" if gap("unowned_module") => {
+            "Review module ownership. See 'cratelens help rules' for an example."
+        }
+        "INCOMPLETE" => {
+            "Resolve the coverage gaps and retry. See 'cratelens check --help' for recovery."
+        }
+        _ => return Ok(()),
+    };
+    writeln!(out, "{hint}")?;
     Ok(())
 }
 

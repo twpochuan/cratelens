@@ -6,7 +6,8 @@ import tempfile
 import unittest
 
 
-check = runpy.run_path(Path(__file__).resolve().parents[1] / "tools/check-docs.py")["check"]
+docs = runpy.run_path(Path(__file__).resolve().parents[1] / "tools/check-docs.py")
+check = docs["check"]
 
 
 class DocumentationTests(unittest.TestCase):
@@ -39,3 +40,11 @@ class DocumentationTests(unittest.TestCase):
             self.readme.write_text("# Start\n" + body)
             with self.subTest(body=body), self.assertRaisesRegex(ValueError, f"README.md:2: .*{reason}"):
                 check(self.root)
+
+    def test_check_synopsis_matches_exact_help_flags(self):
+        spec = "cratelens check [--base FILE]\n  [--base-sha SHA] [--report-dir DIR]\ncratelens diff A B"
+        help_text = "  --base FILE\n  --base-sha SHA\n  --report-dir DIR\n"
+        docs["check_flags"](spec, help_text)
+        for wrong in (spec.replace("--report-dir", "--report-directory"), spec.replace("[--base FILE]", "")):
+            with self.assertRaisesRegex(ValueError, "flags differ"):
+                docs["check_flags"](wrong, help_text)
