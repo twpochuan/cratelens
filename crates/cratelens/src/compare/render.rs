@@ -20,6 +20,13 @@ fn safe(s: &str) -> String {
 fn field(v: &Value, k: &str) -> String {
     safe(v[k].as_str().unwrap_or(""))
 }
+fn severity(finding: &Value) -> &'static str {
+    match finding["severity"].as_str() {
+        Some("warning") => " (warning)",
+        Some("error") => " (error)",
+        _ => "",
+    }
+}
 fn lines(out: &mut String, v: &Value, group: &str) {
     for change in v[group].as_array().into_iter().flatten() {
         writeln!(
@@ -45,9 +52,10 @@ fn counts(out: &mut String, v: &Value, increases: bool) {
         }
         writeln!(
             out,
-            "- {} `{}` in `{}`: `{}` → `{}` (open {} → {}, observed {} → {}, allowed {} → {})",
+            "- {} `{}`{} in `{}`: `{}` → `{}` (open {} → {}, observed {} → {}, allowed {} → {})",
             change,
             field(row, "rule"),
+            severity(&row["witness"]),
             field(row, "scenario"),
             field(&row["key"], "source"),
             field(&row["key"], "target"),
@@ -127,15 +135,16 @@ pub(crate) fn markdown(v: &Value) -> String {
             .unwrap();
         }
     }
-    out.push_str("\n## New or increased violations\n\n");
+    out.push_str("\n## New or increased findings\n\n");
     counts(&mut out, v, true);
     out.push_str("\n## Other finding and waiver changes\n\n");
     counts(&mut out, v, false);
     for row in v["health"].as_array().into_iter().flatten() {
         writeln!(
             out,
-            "- `{}` {}: {}",
+            "- `{}`{} {}: {}",
             field(row, "rule"),
+            severity(row),
             field(row, "kind"),
             field(row, "reason")
         )

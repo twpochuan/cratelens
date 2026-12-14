@@ -64,6 +64,29 @@ def check(root):
     return len(pages)
 
 
+def check_flags(spec, help_text):
+    # Compare whole names so --base-sha cannot stand in for --base.
+    synopsis = re.search(r"^cratelens check .*(?:\n[ \t]+.*)*", spec, re.M)
+    if not synopsis:
+        raise ValueError("docs/REQUIREMENTS.md: missing cratelens check synopsis")
+    documented = set(re.findall(r"--[\w-]+", synopsis[0]))
+    actual = set(re.findall(r"^  (--[\w-]+) ", help_text, re.M))
+    if not actual or documented != actual:
+        raise ValueError(f"cratelens check flags differ. Only in docs: {sorted(documented - actual)}. "
+                         f"Only in help: {sorted(actual - documented)}.")
+
+
+def check_help(root):
+    """Compile the offline help on the docs path without Cargo or a driver."""
+    source = 'mod help; fn main() -> std::process::ExitCode { help::show("check".as_ref()) }'
+    with tempfile.TemporaryDirectory() as folder:
+        exe = Path(folder) / ("check-help.exe" if sys.platform == "win32" else "check-help")
+        subprocess.run(["rustc", "+stable", "--edition=2024", "-", "-o", exe],
+                       cwd=root / "crates/cratelens/src", input=source, text=True, check=True)
+        help_text = subprocess.check_output([exe], encoding="utf-8")
+    check_flags((root / "docs/REQUIREMENTS.md").read_text(encoding="utf-8"), help_text)
+
+
 def check_example(root):
     """Run the dependency-free example with the runner's installed stable compiler."""
     page = (root / "README.md").read_text(encoding="utf-8")
@@ -82,6 +105,7 @@ if __name__ == "__main__":
     try:
         print(f"Checked {check(Path.cwd())} Markdown files.")
         if "--example" in sys.argv:
+            check_help(Path.cwd())
             check_example(Path.cwd())
     except ValueError as error:
         raise SystemExit(str(error))

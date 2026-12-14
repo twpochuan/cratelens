@@ -58,7 +58,8 @@ def first_use(ws):
     # Use the actual example so a typo in the help fails a real compiler check.
     guide = run(ws, "help", "rules", status=0)
     rule = example(ws, "forbid")
-    policy.write_text(draft.read_text(encoding="utf-8") + "\n" + rule + "\n", encoding="utf-8")
+    usage = '[[rules.unreferenced]]\nid = "usage"\n'
+    policy.write_text(draft.read_text(encoding="utf-8") + "\n" + rule + "\n" + usage, encoding="utf-8")
     before = "target/before/cratelens.json"
     after = "target/after/cratelens.json"
     run(ws, "check", "--config", policy, "--report-dir", "target/before", status=0)
@@ -66,6 +67,7 @@ def first_use(ws):
     source.write_text(blocked)
     violation = run(ws, "check", "--base", before, "--report-dir", "target/after", status=1)
     assert violation.startswith("VIOLATION\n") and "domain-files" in violation
+    assert "new `domain-files` (error)" in violation
     assert json.loads(run(ws, "diff", before, after, "--format", "json", status=0))["verdict"] == "VIOLATION"
 
     source.write_text(blocked + 'compile_error!("incomplete build");\n')
@@ -75,13 +77,15 @@ def first_use(ws):
     source.write_text(clean)
     fixed = run(ws, "check", "--base", after, status=0)
     assert fixed.startswith("PASS\n") and "code_fix" in fixed
-    source.write_text(clean + "pub mod infrastructure {}\n")
+    source.write_text(clean + "pub mod infrastructure { fn unused() {} }\n")
     assert "cratelens help rules" in run(ws, "check", status=2)
     owners = guide[guide.index("[modules.app.owners]"):].split("\n\n", 1)[0]
     text = policy.read_text(encoding="utf-8")
     old = text[text.index("[modules.app.owners]"):].split("\n\n", 1)[0]
     policy.write_text(text.replace(old, owners), encoding="utf-8")
-    run(ws, "check", "--strict-waivers", status=0)
+    warning = run(ws, "check", "--strict-waivers", "--base", before, status=0)
+    assert "## New or increased findings" in warning and "new `usage` (warning)" in warning, warning
+    assert "CrateLens PASS → PASS." in warning
 
 
 def policy_examples(ws):
@@ -112,6 +116,7 @@ pub mod infra {
     policy.write_text(text, encoding="utf-8")
     clean_run = check(0)
     assert not clean_run["findings"] and clean_run["verdict"] == "PASS", clean_run
+    assert clean_run["policy_snapshot"]["coverage"] == ["src/lib.rs"]
     for name in ("dev", "release"):
         execution = clean_run["scenarios"][name]["execution"]
         assert execution["configuration"]["profile"] == name
@@ -158,12 +163,19 @@ pub mod infra {
     violations = check(1)
     api_help = run(ws, "help", "public_api_forbid", status=0)
     for name in ("dev", "release"):
-        leaked = {f["target"] for f in violations["findings"]
-                  if f["scenario"] == name and f["rule"] == "portable-api"}
+        findings = [f for f in violations["findings"]
+                    if f["scenario"] == name and f["severity"] == "error"]
+        # Both directions occur in the cycle. Only domain -> infra must be blocked.
+        for rule in ("direction", "modules.app"):
+            edges = {(f["source"], f["target"]) for f in findings if f["rule"] == rule}
+            assert edges == {("app::domain::load", "app::infra::command")}, (name, rule, edges)
+        assert any(f["rule"] == "process-access" and f["kind"] == "call"
+                   and f["source"] == "app::domain::load"
+                   and "std::process::Command::new" in f.get("via", []) for f in findings), findings
+        leaked = {f["target"] for f in findings if f["rule"] == "portable-api"}
         assert leaked == {"std::io::error::Error"}, leaked
         assert all(path in api_help for path in leaked)
-        found = {f["rule"] for f in violations["findings"]
-                 if f["scenario"] == name and f["severity"] == "error"}
+        found = {f["rule"] for f in findings}
         assert found == {"direction", "module-cycles", "modules.app", "process-access",
                          "issue-ticket", "portable-api", "production-usage",
                          "limits.file_lines", "manifest.forbid_build_scripts"}, violations

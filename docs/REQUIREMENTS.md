@@ -39,7 +39,9 @@ cratelens doctor [--probe <source.rs>]
 
 Help and version requests exit 0 on stdout without loading a workspace, compiler or driver. Each command accepts `-h` and `--help` as aliases for its help page. A bare invocation prints the overview on stderr and exits 3. Unknown commands and help topics also exit 3.
 
-`help all` collects the overview, command pages and policy reference. `help config` describes file layout and selector verification. `help rules` indexes the rule and policy topics, including `modules`, `manifest`, `limits`, `scenarios`, `coverage`, `waivers` and `reports`. Each rule is addressable by its TOML name, for example `cratelens help public_api_forbid`. On changes to options, policy fields or compiler paths, exercise the published examples with both passing code and a known violation. A policy that parses but misses its intended target fails this check.
+`help all` collects the overview, command pages and policy reference. `help config` describes file layout and selector verification. `help rules` indexes the rule and policy topics, including `modules`, `manifest`, `limits`, `scenarios`, `coverage`, `waivers` and `reports`. Each rule is addressable by its TOML name, for example `cratelens help public_api_forbid`.
+
+For user-visible changes, check that a first-time user can find the feature, understand its defaults and limits, run it, verify the outcome and recover from errors using the CLI alone. Exercise policy examples with both passing code and a known violation. Check which reference the rule blocked. A matching rule ID alone can hide a reversed dependency direction.
 
 | Command | Contract |
 |---|---|
@@ -52,7 +54,7 @@ Help and version requests exit 0 on stdout without loading a workspace, compiler
 
 Run all configured scenarios by default. Repeat `--scenario` to select distinct names. An explicit profile, target or feature option selects one unnamed build and cannot be combined with `--scenario`. Rules for unreferenced items require all configured scenarios to establish absence.
 
-`--report-dir` also writes or replaces `cratelens.json`, `cratelens.md` and `cratelens.sarif`. Use a separate directory for each snapshot. With `--base`, `--base-sha` takes precedence over `CRATELENS_BASE_SHA` and requires a matching full commit ID. Offline `diff` reads the environment variable for the same check.
+`--report-dir` also writes or replaces `cratelens.json`, `cratelens.md` and `cratelens.sarif`. Use a fresh directory for each run and check the exit status and stdout before reading saved reports. Invalid arguments can leave earlier reports unchanged. With `--base`, `--base-sha` takes precedence over `CRATELENS_BASE_SHA` and requires a matching full commit ID. Offline `diff` reads the environment variable for the same check.
 
 Stage 1 selects one Cargo configuration per invocation. The default is the `dev` profile (a debug build), the host target and Cargo's default features. Use `--profile release` for an optimized build or name a custom Cargo profile. `--target` selects the compilation target while the driver still runs on the host. `--features` accepts Cargo's comma- or space-separated feature names, including package-qualified names. It can be combined with `--no-default-features`. Use `--all-features` on its own for feature selection. Combining it with either other feature switch is a contradictory request (exit 3). Include the effective profile, target and features in the report and fact reuse identity.
 
@@ -231,7 +233,7 @@ Count distinct static references even when one macro invocation generates severa
 
 Text, versioned JSON, Markdown and SARIF 2.1.0 render the same decision. JSON carries a stable `schema_version`, checked SHA, compiler identity, policy and waiver identifiers, selected units, coverage, locations, evidence keys, counts and disposition. Return complete machine-readable diagnostics even when analysis is incomplete.
 
-The first section of a PR summary lists changed rules, waivers, allowances, scenarios and exclusions. Subsequent sections list new or increased violations, other finding and waiver changes, and coverage with the overall verdict. A decrease marked `coverage_changed` cannot confirm a fix. Include the reason and position or shortest path needed to act.
+The first section of a PR summary lists changed rules, waivers, allowances, scenarios and exclusions. Subsequent sections list new or increased findings, other finding and waiver changes, and coverage with the overall verdict. Show the finding's severity when available. A decrease marked `coverage_changed` cannot confirm a fix. Include the reason and position or shortest path needed to act.
 
 CI identifies the base report from the actual base commit and analyzes the head or merge candidate under its own policy. Mark initial adoption explicitly. When a comparison is required, a missing base, mismatched SHA or unreadable schema fails the comparison. A finding that vanishes after removing a rule or shrinking coverage cannot be described as a code fix.
 
@@ -270,7 +272,7 @@ Centralize path handling. Render stable workspace-relative paths with POSIX sepa
 | Version promotion | Successful CI on the default branch | Check whether a version is due. Only successful native qualification permits updating a release PR or tagging its reviewed merge. |
 | `release.yml` | Explicit dispatch at the verified product tag | Build the four native archives, generate `SHA256SUMS`, unpack and smoke-test each archive on its target, then publish those exact files to GitHub Releases. |
 
-For a PR or a push to `main`, use the complete Git diff. Changes confined to `README.md`, `AGENTS.md` and Markdown under `docs/` run the documentation checks and the standalone README test on Linux. These checks cover local links, heading anchors, code fences, conflict markers and TOML examples. They do not qualify release artifacts. If a version proposal is due after a documentation merge, dispatch full CI on the latest `main` first.
+For a PR or a push to `main`, use the complete Git diff. Changes confined to `README.md`, `AGENTS.md` and Markdown under `docs/` run the documentation checks and the standalone README test on Linux. These checks cover local links, heading anchors, code fences, conflict markers and TOML examples. Compile the help module with stable rustc alone and compare its `check` flags with the command synopsis in this document. These checks do not qualify release artifacts. If a version proposal is due after a documentation merge, dispatch full CI on the latest `main` first.
 
 All other changes, empty or unavailable diffs, manual dispatches and release qualification require full CI. Run formatting, Clippy, unit tests, the positive and negative compiler corpus, deterministic report and SARIF validation, native self-checks and clean installation tests. A failed, cancelled or unexpectedly skipped job must block the aggregate result.
 

@@ -80,7 +80,8 @@ Build selection
 Reports
   --format FORMAT    stdout as text (default), json, markdown or sarif
   --report-dir DIR   Also write cratelens.json, cratelens.md and
-                     cratelens.sarif in DIR. Existing reports are replaced.
+                     cratelens.sarif in DIR. Use a fresh directory per run.
+                     Invalid arguments can leave old reports unchanged.
   --base FILE        Compare with a saved JSON report. All current errors
                      still count. Use 'cratelens help diff' for an example.
   --base-sha SHA     With --base, require the exact full Git commit ID recorded
@@ -95,8 +96,8 @@ Exit codes and next steps
 
 For automation, read verdict and gating in JSON. A policy with no rules
 can still pass. Check rule_ids for the rules you expect. Inspect findings,
-coverage.gaps and configuration_errors. Check the process exit code too
-because a report write can fail after analysis.
+coverage.gaps and configuration_errors. Check the process exit code and
+stdout before using saved reports. A write can fail after analysis.
 
 See 'cratelens help scenarios' for named builds, 'cratelens help waivers'
 for counted exceptions and 'cratelens help reports' for JSON fields.
@@ -212,6 +213,9 @@ Use Rust paths, e.g. my_app::domain for the default crate name of my-app.
 Check rule_ids and coverage. A public spelling can differ from the resolved
 definition path. In a disposable copy start with a broad selector. Trigger
 a known violation and inspect target and via on the matching JSON finding.
+If target contains a compiler-generated segment such as {impl#N}, try a
+Rust path from via, e.g. std::process::Command::new, for the rule. For a
+waiver keep the original key from waiver_counts, including its target.
 Narrow the selector, confirm it still fails, undo the edit and recheck.
 See 'cratelens help public_api_forbid' for an example. A clean result only
 describes the selected builds. See 'cratelens help reports'."#;

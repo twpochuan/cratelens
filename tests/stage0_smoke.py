@@ -46,11 +46,6 @@ def offline_help(directory):
     assert {"config", "rules", "reports", "doctor", "check", "diff", "init"} <= names
     for name in names - {"config", "rules", "doctor", "check", "diff", "init"}:
         assert re.search(rf"^  {name} +", index, re.M), name
-    # Compare whole flag names. A documented --base-sha cannot stand in for --base.
-    spec = (ROOT / "docs/REQUIREMENTS.md").read_text(encoding="utf-8")
-    synopsis = spec.split("cratelens check [", 1)[1].split("\ncratelens diff ", 1)[0]
-    flags = set(re.findall(r"^  (--[a-z-]+) ", invoke("check", "--help"), re.M))
-    assert flags == set(re.findall(r"--[a-z-]+", synopsis)), flags
     version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
     assert invoke("--version") == invoke("-V") == f"cratelens {version}\n"
     channel = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]

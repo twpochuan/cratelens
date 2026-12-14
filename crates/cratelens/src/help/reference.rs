@@ -326,7 +326,8 @@ the unwaived count first."#,
 
   cratelens check --config cratelens.toml --format json --report-dir target/run
 
-Read the process status first, including write failures. For enforcement
+Use a fresh directory. Invalid arguments can leave an earlier PASS on disk.
+Check exit status and stdout before reading reports. For enforcement
 require PASS, gating = true, the intended rule_ids and the expected builds.
 Prefer cratelens.json for automation. Check schema_version before parsing.
 
