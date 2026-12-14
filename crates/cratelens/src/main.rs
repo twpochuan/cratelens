@@ -3,6 +3,7 @@ mod cargo_scan;
 mod check;
 mod compare;
 mod diff;
+mod help;
 mod init;
 mod judge;
 mod launcher;
@@ -21,20 +22,22 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "Usage: cratelens check [--config FILE] [--base REPORT] [--base-sha SHA] [--report-dir DIR] [--scenario NAME] [--profile NAME] [--target TRIPLE]
-                       [--features LIST] [--no-default-features | --all-features] [--strict-waivers] [--format text|json|markdown|sarif]
-       cratelens diff BASE.json HEAD.json [--format markdown|json]\n       cratelens init [--strict-direct-deps]\n       cratelens doctor [--probe SOURCE]";
-
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     if env::var_os("CRATELENS_WRAPPING").as_deref() == Some("1".as_ref()) {
         return launcher::wrap(&args);
     }
     let source = match args.as_slice() {
-        [flag] | [_, flag] if flag == "--help" || flag == "-h" => {
-            println!("{USAGE}");
+        [flag] if flag == "--version" || flag == "-V" => {
+            println!("cratelens {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
+        [flag] if flag == "help" || flag == "--help" || flag == "-h" => {
+            println!("{}", help::OVERVIEW);
+            return ExitCode::SUCCESS;
+        }
+        [topic, flag] if flag == "--help" || flag == "-h" => return help::show(topic),
+        [cmd, topic] if cmd == "help" => return help::show(topic),
         [command, args @ ..] if command == "diff" => return diff::run(args),
         [command, args @ ..] if command == "check" => return check::run(args),
         [command] if command == "init" => return check::init(false),
@@ -45,8 +48,19 @@ fn main() -> ExitCode {
         [command, flag, source] if command == "doctor" && flag == "--probe" => {
             Some(Path::new(source))
         }
+        [] => {
+            eprintln!("{}", help::OVERVIEW);
+            return ExitCode::from(3);
+        }
+        [cmd, ..] if cmd == "init" || cmd == "doctor" => {
+            eprintln!(
+                "Invalid arguments. Try 'cratelens {} --help'.",
+                cmd.to_string_lossy()
+            );
+            return ExitCode::from(3);
+        }
         _ => {
-            eprintln!("{USAGE}");
+            eprintln!("Invalid command or arguments. Try 'cratelens --help'.");
             return ExitCode::from(3);
         }
     };
@@ -54,6 +68,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("INCOMPLETE: {message}");
+            eprintln!("See 'cratelens doctor --help' for setup and recovery.");
             ExitCode::from(2)
         }
     }

@@ -59,6 +59,9 @@ fn counts(out: &mut String, v: &Value, increases: bool) {
             row["after"]["allowed"]
         )
         .unwrap();
+        if change == "coverage_changed" {
+            out.push_str("  - Coverage changed. Recheck the same build before concluding the issue is fixed.\n");
+        }
         let f = &row["witness"];
         if !f.is_null() {
             write!(out, "  - {}", field(f, "reason")).unwrap();
@@ -126,7 +129,7 @@ pub(crate) fn markdown(v: &Value) -> String {
     }
     out.push_str("\n## New or increased violations\n\n");
     counts(&mut out, v, true);
-    out.push_str("\n## Resolved findings and waiver cleanup\n\n");
+    out.push_str("\n## Other finding and waiver changes\n\n");
     counts(&mut out, v, false);
     for row in v["health"].as_array().into_iter().flatten() {
         writeln!(

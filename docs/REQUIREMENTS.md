@@ -27,21 +27,30 @@ Application tests, Clippy, mutation testing, duplicate detection and runtime cou
 ## 2. Commands and results
 
 ```text
+cratelens [-h | --help | -V | --version]
+cratelens help [check | diff | init | doctor | rules]
 cratelens check [--config cratelens.toml] [--base <base.json>] [--format text|json|markdown|sarif] [--strict-waivers]
+                [--base-sha <sha>] [--report-dir <dir>] [--scenario <name>]...
                 [--profile <name>] [--target <triple>] [--features <list>] [--no-default-features] [--all-features]
 cratelens diff <base.json> <head.json> [--format markdown|json]
 cratelens init [--strict-direct-deps]
-cratelens doctor
+cratelens doctor [--probe <source.rs>]
 ```
+
+Help and version requests exit 0 on stdout without loading a workspace, compiler or driver. Each command accepts `-h` and `--help` as aliases for its help page. A bare invocation prints the overview on stderr and exits 3. Unknown commands and help topics also exit 3. The `rules` topic includes a testable policy and an owner example.
 
 | Command | Contract |
 |---|---|
 | `check` | Analyze the workspace. Discover its policy by default. An explicit `--config` makes that file mandatory. Compare results when given a base report. Text is the default format. |
 | `diff` | Compare two stored JSON reports without a checkout, compiler or cache. Use the same change classification as `check --base`. |
 | `init` | Observe the workspace and print draft TOML with cycle checks and explicit module owners on stdout. Use `--strict-direct-deps` to snapshot dependency declarations. Send diagnostics to stderr. The maintainer chooses what to save. Existing files remain under their control. |
-| `doctor` | Report the selected rustc release and commit, host, target, sysroot, `rustc-dev`, driver compatibility and any missing prerequisite. |
+| `doctor` | Report the selected rustc release and commit, host, target, sysroot, `rustc-dev`, driver compatibility and any missing prerequisite. With `--probe`, compile a standalone library source and print tab-separated call references instead. |
 
 `check` can be useful before adoption. With complete evidence and no discovered policy, it reports observations. A required merge check explicitly names the policy and requires `gating: true`. Deleting the policy in a pull request must fail that check.
+
+Run all configured scenarios by default. Repeat `--scenario` to select distinct names. An explicit profile, target or feature option selects one unnamed build and cannot be combined with `--scenario`. Rules for unreferenced items require all configured scenarios to establish absence.
+
+`--report-dir` also writes or replaces `cratelens.json`, `cratelens.md` and `cratelens.sarif`. Use a separate directory for each snapshot. With `--base`, `--base-sha` takes precedence over `CRATELENS_BASE_SHA` and requires a matching full commit ID. Offline `diff` reads the environment variable for the same check.
 
 Stage 1 selects one Cargo configuration per invocation. The default is the `dev` profile (a debug build), the host target and Cargo's default features. Use `--profile release` for an optimized build or name a custom Cargo profile. `--target` selects the compilation target while the driver still runs on the host. `--features` accepts Cargo's comma- or space-separated feature names, including package-qualified names. It can be combined with `--no-default-features`. Use `--all-features` on its own for feature selection. Combining it with either other feature switch is a contradictory request (exit 3). Include the effective profile, target and features in the report and fact reuse identity.
 
@@ -220,7 +229,7 @@ Count distinct static references even when one macro invocation generates severa
 
 Text, versioned JSON, Markdown and SARIF 2.1.0 render the same decision. JSON carries a stable `schema_version`, checked SHA, compiler identity, policy and waiver identifiers, selected units, coverage, locations, evidence keys, counts and disposition. Return complete machine-readable diagnostics even when analysis is incomplete.
 
-The first section of a PR summary lists changed rules, waivers, allowances, scenarios and exclusions. Subsequent sections list new or increased violations, resolved findings or waivers to clean up, and coverage with the overall verdict. Include the reason and position or shortest path needed to act.
+The first section of a PR summary lists changed rules, waivers, allowances, scenarios and exclusions. Subsequent sections list new or increased violations, other finding and waiver changes, and coverage with the overall verdict. A decrease marked `coverage_changed` cannot confirm a fix. Include the reason and position or shortest path needed to act.
 
 CI identifies the base report from the actual base commit and analyzes the head or merge candidate under its own policy. Mark initial adoption explicitly. When a comparison is required, a missing base, mismatched SHA or unreadable schema fails the comparison. A finding that vanishes after removing a rule or shrinking coverage cannot be described as a code fix.
 

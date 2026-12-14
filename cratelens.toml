@@ -76,7 +76,7 @@ max_lines = 150
 severity = "error"
 
 [modules.cratelens.allow_internal]
-"" = ["check"]
+"" = ["check", "help"]
 "boundaries" = ["boundaries::bindings", "boundaries::graph"]
 "boundaries::bindings" = ["judge"]
 "boundaries::graph" = ["boundaries::rules"]
@@ -98,6 +98,7 @@ severity = "error"
 "compare::input" = []
 "compare::render" = []
 "diff" = ["compare"]
+"help" = []
 "init" = ["boundaries", "policy_checks::inventory", "waivers"]
 "judge" = ["report"]
 "judge::tests" = ["judge"]
@@ -144,6 +145,7 @@ severity = "error"
 "compare::input" = []
 "compare::render" = []
 "diff" = []
+"help" = []
 "init" = []
 "judge" = []
 "judge::tests" = []

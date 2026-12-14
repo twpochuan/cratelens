@@ -1,0 +1,221 @@
+use std::{ffi::OsStr, process::ExitCode};
+
+pub(crate) const OVERVIEW: &str =
+    "CrateLens checks Rust code against your project's architecture rules.
+
+Usage: cratelens <command> [options]
+
+Start at the Cargo workspace root
+  cratelens doctor    Verify the compiler and driver installation.
+  cratelens check     Find violations and see which builds were checked.
+
+OBSERVED (0) means no policy was applied. Check for cratelens.toml or use
+'cratelens init --help' to start one. PASS (0) allows warnings.
+VIOLATION (1) means a rule failed. INCOMPLETE (2) means missing evidence.
+CONFIG_ERROR (3) means the request or policy needs correction.
+
+Commands
+  check    Analyze the workspace, optionally against a saved report.
+  init     Print a draft cratelens.toml for review.
+  diff     Compare two saved JSON reports offline.
+  doctor   Diagnose a compiler or driver mismatch.
+
+Explore
+  cratelens help check     Options, examples, exit codes and recovery
+  cratelens help rules     Write a rule and test it on a real dependency
+  cratelens <command> -h   Also accepts --help or 'cratelens help <command>'
+  -h, --help               Show this overview
+  -V, --version            Print the CrateLens version
+
+Run locally without CI. Both check and init invoke Cargo, which can run
+build scripts and procedural macros. Use a trusted workspace.";
+
+const CHECK: &str = "Find references that violate your project's rules.
+
+Usage: cratelens check [options]
+
+  cratelens check
+  cratelens check --config cratelens.toml --strict-waivers --format json
+
+Policy
+  --config FILE      Require this policy. Relative paths start in the current
+                     directory. By default, look for cratelens.toml at the
+                     workspace root. Without it, only observe.
+  --strict-waivers   Treat unused waiver allowances as errors.
+
+Build selection
+  By default run all configured scenarios. Without scenarios, check the dev
+  profile on the host with Cargo's default features. Cargo checks the whole
+  workspace including test targets. It does not run the tests.
+
+  --scenario NAME    Select a configured scenario. Repeat for distinct names.
+                     Rules for unreferenced items need all named scenarios.
+
+  The following options select one build instead of named scenarios.
+  Do not combine them with --scenario.
+  --profile NAME          Cargo profile, e.g. dev or release
+  --target TRIPLE         Compilation target (default: host)
+  --features LIST         Comma-separated or quoted space-separated names.
+                          Repeatable. Package/feature names are accepted.
+  --no-default-features   Disable defaults, optionally with --features.
+  --all-features          Enable all features. Use alone for feature selection.
+
+Reports
+  --format FORMAT    stdout as text (default), json, markdown or sarif
+  --report-dir DIR   Also write cratelens.json, cratelens.md and
+                     cratelens.sarif in DIR. Existing reports are replaced.
+  --base FILE        Compare with a saved JSON report. All current errors
+                     still count. Use 'cratelens help diff' for an example.
+  --base-sha SHA     With --base, require the exact full Git commit ID recorded
+                     in FILE. Overrides CRATELENS_BASE_SHA.
+
+Exit codes and next steps
+  0  OBSERVED      No policy applied. See 'cratelens help init'.
+  0  PASS          No blocking findings in scope. Warnings can remain.
+  1  VIOLATION     Follow the reported location and rule. Fix and recheck.
+  2  INCOMPLETE    Resolve coverage gaps and rerun. Keep confirmed findings.
+  3  CONFIG_ERROR  Correct the options, policy or comparison input.
+
+For automation, read verdict and gating in JSON. A policy with no rules
+can still pass. Check rule_ids for the rules you expect. Inspect findings,
+coverage.gaps and configuration_errors. Check the process exit code too
+because a report write can fail after analysis.
+
+When coverage is incomplete
+  compile_failed      Run 'cargo check --workspace --all-targets' with the
+                      same profile, target and features for full diagnostics.
+  toolchain_mismatch  Run 'cratelens doctor --help'.
+  unowned_module      See 'cratelens help rules' for a module owner example.
+  uncovered_cfg       Check the required features, targets and scenarios.
+  driver_io_error     Inspect the reported file, compiler facts or output path.";
+
+const INIT: &str = "Print a draft policy as TOML on stdout. Diagnostics go to stderr.
+
+Usage: cratelens init [--strict-direct-deps]
+
+With no policy, start with a module cycle check and the modules observed
+in this build. With cratelens.toml at the workspace root, use its rules.
+The draft can add or increase waivers for existing findings.
+
+First use
+  1. Run 'cratelens init' to preview the draft, or capture it in a NEW file.
+     Never redirect into cratelens.toml. The shell truncates it before use.
+  2. After exit 0, review the module owners, rules and each waiver.
+     A waiver allows a specific count of findings. Keep only intended ones.
+  3. Test the draft. Save approved rules as cratelens.toml at the workspace
+     root and rerun the check. Merge edits into any existing policy by hand.
+
+Example with an unused draft filename
+  cratelens init > cratelens.draft.toml
+  cratelens check --config cratelens.draft.toml
+  # After review and saving the approved policy
+  cratelens check --config cratelens.toml
+
+  --strict-direct-deps   Also enable strict manifest checks. When first
+                         enabled, record current direct dependencies.
+
+Exit 0 means the draft was printed. Exit 2 means analysis or output failed.
+Exit 3 means invalid configuration or arguments. Discard failed output.
+See 'cratelens help rules' for module owners and a custom rule.";
+
+const DIFF: &str = "Compare two saved check reports offline. No workspace or compiler needed.
+
+Usage: cratelens diff BASE.json HEAD.json [--format markdown|json]
+
+Use the earlier JSON report first. Review policy, waiver and coverage
+changes. A lower count marked coverage_changed cannot confirm a fix.
+  --format FORMAT   Print markdown (default) or json.
+  CRATELENS_BASE_SHA, if set, requires the base report's full Git commit ID.
+
+Save a baseline before editing, then a second report after editing
+  cratelens check --report-dir target/before
+  cratelens check --report-dir target/after
+  cratelens diff target/before/cratelens.json target/after/cratelens.json
+
+To compare while checking your edits and keep the current check's exit code
+  cratelens check --base target/before/cratelens.json
+
+Exit 0 means the comparison completed, even if a check failed. Exit 3 means
+invalid arguments, invalid or unreadable reports or a base identity mismatch.";
+
+const DOCTOR: &str = "Verify the active Rust compiler and the matching CrateLens driver.
+
+Usage: cratelens doctor [--probe SOURCE]
+
+  cratelens doctor
+  cratelens doctor --probe sample.rs
+
+The default output includes the compiler release, commit, host and sysroot.
+  --probe SOURCE   Compile a standalone Rust source file as a library and
+                   print tab-separated call references for diagnostics.
+
+If the driver cannot load or the compiler does not match
+  Keep cratelens and cratelens-driver from the same archive together.
+  Check 'rustc -vV' and any RUSTC override. Use rustup to select the required
+  toolchain for each command, or set RUSTUP_TOOLCHAIN for the session.
+
+  rustup toolchain install 1.97.1 --component rustc-dev,llvm-tools-preview
+  rustup run 1.97.1 cratelens doctor
+  rustup run 1.97.1 cratelens check
+
+Exit 0 means the installation or probe worked. Run 'cratelens check' to
+analyze your workspace. Exit 2 means setup or probe failure. Exit 3 means
+invalid arguments.";
+
+const RULES: &str = r#"Keep file access out of a domain module
+
+Example cratelens.toml for a crate named app with an app::domain module
+
+  version = 1
+
+  [[rules.forbid]]
+  id = "domain-files"
+  from = "app::domain::**"
+  to = ["std::fs::**"]
+  reason = "Pass data into the domain instead of reading files here."
+
+Use Rust paths instead of filenames. Replace app::domain with your module.
+A trailing ::** matches the named path and its descendants. ** matches all.
+For an existing policy, add only the new rule with a unique id.
+
+  cratelens check --config cratelens.toml
+  cratelens check --config cratelens.toml --format json
+
+In a disposable example, call std::fs::read from app::domain. Expect
+VIOLATION (1) with the rule ID and location. Move the file read outside
+the module and pass in the bytes. Recheck without weakening the rule.
+
+Adding a module after init
+  The starter policy groups modules under one owner per crate. The empty
+  string "" denotes the crate root. In allow_internal, an empty list allows
+  references within the same owner and grants access to no other owner.
+
+  For unowned_module on app::infrastructure, edit the existing owners list
+  if the new module belongs with domain. Keep all other entries.
+
+  [modules.app.owners]
+  "" = ["", "domain", "infrastructure"]
+
+  Paths here are relative to the crate. Use "domain::model" for a child.
+  Review the owner and rerun check. Running init again needs coverage too.
+
+Use acyclic for cycles, gateway to restrict an API to specific callers,
+or public_api_forbid to keep a type out of public signatures.
+See 'cratelens help init' to start from your workspace."#;
+
+pub(crate) fn show(topic: &OsStr) -> ExitCode {
+    let text = match topic.to_str() {
+        Some("check") => CHECK,
+        Some("init") => INIT,
+        Some("diff") => DIFF,
+        Some("doctor") => DOCTOR,
+        Some("rules") => RULES,
+        Some("help") => OVERVIEW,
+        _ => {
+            eprintln!("Unknown help topic. Try 'cratelens --help'.");
+            return ExitCode::from(3);
+        }
+    };
+    println!("{text}");
+    ExitCode::SUCCESS
+}

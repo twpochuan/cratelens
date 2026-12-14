@@ -1,16 +1,56 @@
-"""Check exact native HIR references and require empty reports on compile errors."""
+"""Check offline CLI discovery and native HIR probes."""
 
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
 CLI = (ROOT / TARGET / "debug" / ("cratelens.exe" if os.name == "nt" else "cratelens")).resolve()
 CORPUS = ROOT / "tests" / "corpus"
+
+
+def offline_help(directory):
+    # Help must still work when the user is trying to diagnose a broken install.
+    env = {**os.environ, "PATH": "", "CARGO": "missing", "RUSTC": "missing"}
+    exe = directory / CLI.name
+    shutil.copy2(CLI, exe)
+
+    def invoke(*args, status=0):
+        p = subprocess.run([exe, *args], cwd=directory, env=env, capture_output=True, encoding="utf-8")
+        assert p.returncode == status, (args, p)
+        if status:
+            assert not p.stdout and p.stderr, (args, p)
+            return p.stderr
+        assert not p.stderr and p.stdout, (args, p)
+        return p.stdout
+
+    overview = invoke("--help")
+    assert invoke("help") == invoke("-h") == invoke(status=3) == overview
+    assert "OBSERVED" in overview and "PASS" in overview and "help rules" in overview
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+    assert invoke("--version") == invoke("-V") == f"cratelens {version}\n"
+    channel = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
+    for name, required in {
+        "doctor": ["--probe", f"rustup toolchain install {channel}", "rustc-dev",
+                   f"rustup run {channel} cratelens doctor", f"rustup run {channel} cratelens check"],
+        "init": ["--strict-direct-deps", "cratelens.draft.toml", "waiver"],
+        "diff": ["BASE.json HEAD.json", "--format", "CRATELENS_BASE_SHA"],
+        "check": ["--config", "--strict-waivers", "--profile", "--target", "--features",
+                  "--no-default-features", "--all-features", "--scenario", "--base", "--base-sha",
+                  "--format", "--report-dir", "rule_ids", "VIOLATION", "INCOMPLETE", "CONFIG_ERROR"],
+    }.items():
+        text = invoke("help", name)
+        assert text == invoke(name, "-h") == invoke(name, "--help")
+        assert f"Usage: cratelens {name}" in text and all(word in text for word in required)
+    for args in [("unknown",), ("help", "unknown"), ("unknown", "--help"), ("init", "--bad")]:
+        assert "--help" in invoke(*args, status=3)
+    assert "doctor --help" in invoke("doctor", status=2)
+    assert list(directory.iterdir()) == [exe]
 
 
 def run_probe(directory, name, expected_status, expected_rows, diagnostic=None):
@@ -41,6 +81,7 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="cratelens stage zero ") as temp:
         directory = Path(temp)
+        offline_help(directory)
         subprocess.run([CLI, "doctor"], cwd=directory, check=True)
         caller = "reference\tcratelens_probe::work\tcratelens_probe::"
         run_probe(directory, "resolved.rs", 0, [caller + "origin::ping\t10"])

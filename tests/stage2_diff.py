@@ -23,11 +23,59 @@ def git(cwd, *args):
                                     *args], cwd=cwd, encoding="utf-8").strip()
 
 
+def first_use(ws):
+    (ws / "src").mkdir(parents=True)
+    (ws / "Cargo.toml").write_text('[package]\nname="app"\nversion="0.1.0"\nedition="2024"\n')
+    source = ws / "src/lib.rs"
+    clean = "pub mod domain { pub fn size(bytes: &[u8]) -> usize { bytes.len() } }\n"
+    source.write_text(clean)
+    observed = run(ws, "check", status=0)
+    assert observed.startswith("OBSERVED\n") and "cratelens init --help" in observed
+    draft = ws / "cratelens.draft.toml"
+    draft.write_text("version = 1\n")
+    empty = run(ws, "check", "--config", draft, status=0)
+    assert empty.startswith("PASS\n") and "no rule IDs" in empty
+    draft.unlink()
+    draft.write_text(run(ws, "init", status=0), encoding="utf-8")
+    policy = ws / "cratelens.toml"
+    assert not policy.exists()
+    assert run(ws, "check", "--config", draft, status=0).startswith("PASS\n")
+
+    # Use the actual example so a typo in the help fails a real compiler check.
+    guide = run(ws, "help", "rules", status=0)
+    rule = guide[guide.index("[[rules.forbid]]"):].split("\n\n", 1)[0]
+    policy.write_text(draft.read_text(encoding="utf-8") + "\n" + rule + "\n", encoding="utf-8")
+    before = "target/before/cratelens.json"
+    after = "target/after/cratelens.json"
+    run(ws, "check", "--config", policy, "--report-dir", "target/before", status=0)
+    blocked = 'pub mod domain { pub fn load() { let _ = std::fs::read("input"); } }\n'
+    source.write_text(blocked)
+    violation = run(ws, "check", "--base", before, "--report-dir", "target/after", status=1)
+    assert violation.startswith("VIOLATION\n") and "domain-files" in violation
+    assert json.loads(run(ws, "diff", before, after, "--format", "json", status=0))["verdict"] == "VIOLATION"
+
+    source.write_text(blocked + 'compile_error!("incomplete build");\n')
+    incomplete = run(ws, "check", "--base", after, status=2)
+    assert "cargo check --workspace --all-targets" in incomplete
+    assert "coverage_changed" in incomplete and "Resolved findings" not in incomplete
+    source.write_text(clean)
+    fixed = run(ws, "check", "--base", after, status=0)
+    assert fixed.startswith("PASS\n") and "code_fix" in fixed
+    source.write_text(clean + "pub mod infrastructure {}\n")
+    assert "cratelens help rules" in run(ws, "check", status=2)
+    owners = guide[guide.index("[modules.app.owners]"):].split("\n\n", 1)[0]
+    text = policy.read_text(encoding="utf-8")
+    old = text[text.index("[modules.app.owners]"):].split("\n\n", 1)[0]
+    policy.write_text(text.replace(old, owners), encoding="utf-8")
+    run(ws, "check", "--strict-waivers", status=0)
+
+
 def main():
     os.environ.setdefault("RUSTUP_TOOLCHAIN", subprocess.check_output(
         ["rustup", "show", "active-toolchain"], cwd=ROOT, encoding="utf-8").split()[0])
     with tempfile.TemporaryDirectory() as tmp:
         offline = Path(tmp)
+        first_use(offline / "first use")
         w = offline / "workspace"
         (w / "src").mkdir(parents=True)
         (w / "Cargo.toml").write_text('[package]\nname="demo"\nversion="0.1.0"\nedition="2024"\n')

@@ -16,7 +16,7 @@ fn compare_files(args: &[OsString]) -> Result<String, String> {
         }
         _ => {
             return Err(
-                "Usage: cratelens diff BASE.json HEAD.json [--format markdown|json]".into(),
+                "Usage: cratelens diff BASE.json HEAD.json [--format markdown|json]\nSee 'cratelens diff --help' for an example.".into(),
             );
         }
     };

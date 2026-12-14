@@ -227,6 +227,8 @@ Get-FileHash -Algorithm SHA256 cratelens-v0.1.2-x86_64-pc-windows-msvc.zip
 
 ### Try it on your project
 
+Start with `cratelens --help` from any directory. The v0.1.2 archive shows a short usage summary. Builds from this checkout also offer `cratelens help check` for build options and exit codes, and `cratelens help rules` for a working rule and an example of adding a module. Help works even without Cargo or the driver.
+
 Run these commands at the root of your Rust workspace.
 
 ```sh
@@ -236,7 +238,15 @@ cratelens check
 
 Without a `cratelens.toml`, a complete check reports `OBSERVED`. You can inspect what was analyzed before choosing any rules.
 
-Run `cratelens init` to print a draft configuration. Review the module list, cycle check, and any waivers (allowances for existing issues). Save the rules you want in `cratelens.toml`, then run `cratelens check --config cratelens.toml`. Naming the file explicitly makes a missing configuration an error.
+Run `cratelens init` to print a draft configuration. Capture it in a new file if you want to try it. Redirecting into `cratelens.toml` can erase your policy before the command starts.
+
+```sh
+# Choose an unused draft filename. Review the draft after init succeeds.
+cratelens init > cratelens.draft.toml
+cratelens check --config cratelens.draft.toml
+```
+
+Review the module list, cycle check, and any waivers (allowances for existing issues). Save the rules you want in `cratelens.toml`, then run `cratelens check --config cratelens.toml`. Naming the file explicitly makes a missing configuration an error.
 
 ### Compare changes on your machine
 
