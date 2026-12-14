@@ -36,7 +36,14 @@ def first_use(ws):
     empty = run(ws, "check", "--config", draft, status=0)
     assert empty.startswith("PASS\n") and "no rule IDs" in empty
     draft.unlink()
-    draft.write_text(run(ws, "init", status=0), encoding="utf-8")
+    if os.name == "nt":
+        # PowerShell 5.1 redirects text as UTF-16. Exercise the documented byte-preserving command.
+        env = {**os.environ, "PATH": str(BIN.parent) + os.pathsep + os.environ["PATH"]}
+        subprocess.run(["cmd", "/d", "/c", "cratelens init > cratelens.draft.toml"],
+                       cwd=ws, env=env, check=True)
+    else:
+        with draft.open("xb") as output:
+            subprocess.run([BIN, "init"], cwd=ws, stdout=output, check=True)
     policy = ws / "cratelens.toml"
     assert not policy.exists()
     assert run(ws, "check", "--config", draft, status=0).startswith("PASS\n")

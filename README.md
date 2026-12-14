@@ -238,7 +238,7 @@ cratelens check
 
 Without a `cratelens.toml`, a complete check reports `OBSERVED`. You can inspect what was analyzed before choosing any rules.
 
-Run `cratelens init` to print a draft configuration. Capture it in a new file if you want to try it. Redirecting into `cratelens.toml` can erase your policy before the command starts.
+Run `cratelens init` to print a draft configuration. Capture it in a new file if you want to try it. Redirecting into `cratelens.toml` can erase your policy before the command starts. In Windows PowerShell 5.1, use `cmd /d /c "cratelens init > cratelens.draft.toml"` for the first command below to preserve UTF-8.
 
 ```sh
 # Choose an unused draft filename. Review the draft after init succeeds.

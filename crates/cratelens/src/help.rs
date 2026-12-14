@@ -111,6 +111,10 @@ Example with an unused draft filename
   # After review and saving the approved policy
   cratelens check --config cratelens.toml
 
+In Windows PowerShell 5.1, replace the first command to preserve UTF-8
+  cmd /d /c \"cratelens init > cratelens.draft.toml\"
+
+Options
   --strict-direct-deps   Also enable strict manifest checks. When first
                          enabled, record current direct dependencies.
 
