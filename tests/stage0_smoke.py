@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -32,6 +33,24 @@ def offline_help(directory):
     overview = invoke("--help")
     assert invoke("help") == invoke("-h") == invoke(status=3) == overview
     assert "OBSERVED" in overview and "PASS" in overview and "help rules" in overview
+    reference = invoke("help", "all")
+    assert "help all" in overview and reference.startswith(overview)
+    pages = reference.split("\n## cratelens help ")[1:]
+    names = set()
+    for page in pages:
+        name, body = page.split("\n", 1)
+        assert name not in names and body.strip() in invoke("help", name)
+        names.add(name)
+    assert set(re.findall(r"cratelens help ([a-z_]+)", reference)) <= names | {"all"}
+    index = invoke("help", "rules")
+    assert {"config", "rules", "reports", "doctor", "check", "diff", "init"} <= names
+    for name in names - {"config", "rules", "doctor", "check", "diff", "init"}:
+        assert re.search(rf"^  {name} +", index, re.M), name
+    # Compare whole flag names. A documented --base-sha cannot stand in for --base.
+    spec = (ROOT / "docs/REQUIREMENTS.md").read_text(encoding="utf-8")
+    synopsis = spec.split("cratelens check [", 1)[1].split("\ncratelens diff ", 1)[0]
+    flags = set(re.findall(r"^  (--[a-z-]+) ", invoke("check", "--help"), re.M))
+    assert flags == set(re.findall(r"--[a-z-]+", synopsis)), flags
     version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
     assert invoke("--version") == invoke("-V") == f"cratelens {version}\n"
     channel = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
@@ -40,9 +59,7 @@ def offline_help(directory):
                    f"rustup run {channel} cratelens doctor", f"rustup run {channel} cratelens check"],
         "init": ["--strict-direct-deps", "cratelens.draft.toml", "waiver"],
         "diff": ["BASE.json HEAD.json", "--format", "CRATELENS_BASE_SHA"],
-        "check": ["--config", "--strict-waivers", "--profile", "--target", "--features",
-                  "--no-default-features", "--all-features", "--scenario", "--base", "--base-sha",
-                  "--format", "--report-dir", "rule_ids", "VIOLATION", "INCOMPLETE", "CONFIG_ERROR"],
+        "check": ["rule_ids", "VIOLATION", "INCOMPLETE", "CONFIG_ERROR"],
     }.items():
         text = invoke("help", name)
         assert text == invoke(name, "-h") == invoke(name, "--help")

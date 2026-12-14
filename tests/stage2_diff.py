@@ -23,6 +23,11 @@ def git(cwd, *args):
                                     *args], cwd=cwd, encoding="utf-8").strip()
 
 
+def example(ws, topic):
+    page = run(ws, "help", topic, status=0)
+    return page.split("```toml\n", 1)[1].split("\n```", 1)[0]
+
+
 def first_use(ws):
     (ws / "src").mkdir(parents=True)
     (ws / "Cargo.toml").write_text('[package]\nname="app"\nversion="0.1.0"\nedition="2024"\n')
@@ -35,6 +40,8 @@ def first_use(ws):
     draft.write_text("version = 1\n")
     empty = run(ws, "check", "--config", draft, status=0)
     assert empty.startswith("PASS\n") and "no rule IDs" in empty
+    draft.write_text("version = 1\nunknown = true\n")
+    assert "cratelens help config" in run(ws, "check", "--config", draft, status=3)
     draft.unlink()
     if os.name == "nt":
         # PowerShell 5.1 redirects text as UTF-16. Exercise the documented byte-preserving command.
@@ -50,7 +57,7 @@ def first_use(ws):
 
     # Use the actual example so a typo in the help fails a real compiler check.
     guide = run(ws, "help", "rules", status=0)
-    rule = guide[guide.index("[[rules.forbid]]"):].split("\n\n", 1)[0]
+    rule = example(ws, "forbid")
     policy.write_text(draft.read_text(encoding="utf-8") + "\n" + rule + "\n", encoding="utf-8")
     before = "target/before/cratelens.json"
     after = "target/after/cratelens.json"
@@ -77,12 +84,98 @@ def first_use(ws):
     run(ws, "check", "--strict-waivers", status=0)
 
 
+def policy_examples(ws):
+    """Compose the published help examples and verify their effect across builds."""
+    (ws / "src").mkdir(parents=True)
+    (ws / "Cargo.toml").write_text('[package]\nname="app"\nversion="0.1.0"\nedition="2024"\n')
+    source = ws / "src/lib.rs"
+    clean = """pub mod domain {
+    pub struct Ticket { pub number: u32 }
+    pub fn load() {}
+}
+pub mod infra {
+    pub fn command() -> std::process::Command { std::process::Command::new("example") }
+    fn private_error() -> std::io::Error { std::io::Error::other("example") }
+}
+"""
+    source.write_text(clean)
+    git(ws, "init", "-q")
+    git(ws, "add", "src/lib.rs")
+
+    def check(status):
+        return json.loads(run(ws, "check", "--format", "json", "--strict-waivers", status=status))
+
+    topics = ("forbid", "gateway", "public_api_forbid", "construct", "layers", "acyclic",
+              "modules", "unreferenced", "manifest", "limits", "scenarios", "coverage")
+    policy = ws / "cratelens.toml"
+    text = "version = 1\n" + "\n".join(example(ws, topic) for topic in topics) + "\n"
+    policy.write_text(text, encoding="utf-8")
+    clean_run = check(0)
+    assert not clean_run["findings"] and clean_run["verdict"] == "PASS", clean_run
+    for name in ("dev", "release"):
+        execution = clean_run["scenarios"][name]["execution"]
+        assert execution["configuration"]["profile"] == name
+        assert execution["usage_roots"]["production-usage"]
+        assert "src/lib.rs" in {entry["file"] for entry in execution["inputs"]}
+
+    call = '#[cfg(debug_assertions)] let _ = std::fs::read("input");'
+    source.write_text(clean.replace("load() {}", "load() {" + call + "}"))
+    blocked = check(1)
+    finding, = blocked["findings"]
+    assert (finding["scenario"], finding["rule"]) == ("dev", "domain-files"), blocked
+    assert blocked["scenarios"]["release"]["verdict"] == "PASS"
+    policy.write_text(text + example(ws, "waivers") + "\n", encoding="utf-8")
+    allowed, = check(0)["waiver_counts"]
+    assert (allowed["observed"], allowed["allowed"], allowed["open"]) == (1, 1, 0), allowed
+    source.write_text(clean.replace("load() {}", "load() {" + call * 2 + "}"))
+    excess, = check(1)["waiver_counts"]
+    assert (excess["observed"], excess["allowed"], excess["open"]) == (2, 1, 1), excess
+    source.write_text(clean)
+    unused, = check(1)["findings"]
+    assert unused["kind"] == "unused_allow", unused
+    policy.write_text(text, encoding="utf-8")
+    check(0)
+
+    # Valid TOML can still match the wrong symbol. Exercise each rule against live code.
+    broken = """pub mod domain {
+    pub struct Ticket { pub number: u32 }
+    pub fn load() {
+        let _ = crate::infra::command();
+        let _ = std::process::Command::new("misplaced");
+    }
+    fn test_only() {}
+    #[test] fn smoke() { test_only(); }
+}
+pub mod infra {
+    type Private = std::io::Error;
+    pub fn leaked() -> Private { std::io::Error::other("example") }
+    pub fn command() -> std::process::Command { std::process::Command::new("example") }
+    pub fn issue() -> crate::domain::Ticket { crate::domain::Ticket { number: 1 } }
+}
+"""
+    source.write_text(broken + "\n" * 151)
+    (ws / "build.rs").write_text("fn main() {}\n")
+    violations = check(1)
+    api_help = run(ws, "help", "public_api_forbid", status=0)
+    for name in ("dev", "release"):
+        leaked = {f["target"] for f in violations["findings"]
+                  if f["scenario"] == name and f["rule"] == "portable-api"}
+        assert leaked == {"std::io::error::Error"}, leaked
+        assert all(path in api_help for path in leaked)
+        found = {f["rule"] for f in violations["findings"]
+                 if f["scenario"] == name and f["severity"] == "error"}
+        assert found == {"direction", "module-cycles", "modules.app", "process-access",
+                         "issue-ticket", "portable-api", "production-usage",
+                         "limits.file_lines", "manifest.forbid_build_scripts"}, violations
+
+
 def main():
     os.environ.setdefault("RUSTUP_TOOLCHAIN", subprocess.check_output(
         ["rustup", "show", "active-toolchain"], cwd=ROOT, encoding="utf-8").split()[0])
     with tempfile.TemporaryDirectory() as tmp:
         offline = Path(tmp)
         first_use(offline / "first use")
+        policy_examples(offline / "policy examples")
         w = offline / "workspace"
         (w / "src").mkdir(parents=True)
         (w / "Cargo.toml").write_text('[package]\nname="demo"\nversion="0.1.0"\nedition="2024"\n')

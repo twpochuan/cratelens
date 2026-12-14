@@ -75,6 +75,9 @@ def inspect(binary, project, channel):
 
     doctor = run("doctor")
     meta = json.loads((binary / "manifest.json").read_text())
+    assert run("--version").strip() == f"cratelens {meta['version']}"
+    reference = run("help", "all")
+    assert "cratelens help rules" in reference and run("help", "check").strip() in reference
     assert "rustc-dev: driver runtime loaded" in doctor and meta["rustc_commit"] in doctor
     assert meta["target"] == os.environ["EXPECTED_HOST"] and meta["source_commit"] == os.environ["GITHUB_SHA"]
     compiler = subprocess.check_output(["rustc", "-vV"], cwd=project, env=env, encoding="utf-8")

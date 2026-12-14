@@ -227,7 +227,9 @@ Get-FileHash -Algorithm SHA256 cratelens-v0.1.2-x86_64-pc-windows-msvc.zip
 
 ### Try it on your project
 
-Start with `cratelens --help` from any directory. The v0.1.2 archive shows a short usage summary. Builds from this checkout also offer `cratelens help check` for build options and exit codes, and `cratelens help rules` for a working rule and an example of adding a module. Help works even without Cargo or the driver.
+Start with `cratelens --help` from any directory. The v0.1.2 archive shows a short usage summary. Builds from this checkout include an offline guide that works even without Cargo or the driver.
+
+Use `cratelens help rules` to choose a check, then open a topic such as `cratelens help gateway` for its TOML example. See `cratelens help check` for build options and recovery, or `cratelens help all` for the full CLI reference in one call.
 
 Run these commands at the root of your Rust workspace.
 

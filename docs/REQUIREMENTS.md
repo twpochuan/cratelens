@@ -28,7 +28,7 @@ Application tests, Clippy, mutation testing, duplicate detection and runtime cou
 
 ```text
 cratelens [-h | --help | -V | --version]
-cratelens help [check | diff | init | doctor | rules]
+cratelens help [<topic> | all]
 cratelens check [--config cratelens.toml] [--base <base.json>] [--format text|json|markdown|sarif] [--strict-waivers]
                 [--base-sha <sha>] [--report-dir <dir>] [--scenario <name>]...
                 [--profile <name>] [--target <triple>] [--features <list>] [--no-default-features] [--all-features]
@@ -37,7 +37,9 @@ cratelens init [--strict-direct-deps]
 cratelens doctor [--probe <source.rs>]
 ```
 
-Help and version requests exit 0 on stdout without loading a workspace, compiler or driver. Each command accepts `-h` and `--help` as aliases for its help page. A bare invocation prints the overview on stderr and exits 3. Unknown commands and help topics also exit 3. The `rules` topic includes a testable policy and an owner example.
+Help and version requests exit 0 on stdout without loading a workspace, compiler or driver. Each command accepts `-h` and `--help` as aliases for its help page. A bare invocation prints the overview on stderr and exits 3. Unknown commands and help topics also exit 3.
+
+`help all` collects the overview, command pages and policy reference. `help config` describes file layout and selector verification. `help rules` indexes the rule and policy topics, including `modules`, `manifest`, `limits`, `scenarios`, `coverage`, `waivers` and `reports`. Each rule is addressable by its TOML name, for example `cratelens help public_api_forbid`. On changes to options, policy fields or compiler paths, exercise the published examples with both passing code and a known violation. A policy that parses but misses its intended target fails this check.
 
 | Command | Contract |
 |---|---|

@@ -113,6 +113,9 @@ pub(super) fn text(r: &Report, mut out: impl Write) -> io::Result<()> {
         "OBSERVED" => {
             "No policy applied. Look for cratelens.toml at the workspace root or see 'cratelens init --help'."
         }
+        "CONFIG_ERROR" => {
+            "See 'cratelens help config' for policy syntax or 'cratelens check --help' for options."
+        }
         "INCOMPLETE" if gap("toolchain_mismatch") => {
             "Run 'cratelens doctor' and see 'cratelens doctor --help' for setup."
         }

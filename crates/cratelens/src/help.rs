@@ -1,13 +1,25 @@
-use std::{ffi::OsStr, process::ExitCode};
+mod reference;
+
+use reference::TOPICS;
+use std::{
+    ffi::OsStr,
+    fmt::Write as _,
+    io::{self, Write},
+    process::ExitCode,
+};
 
 pub(crate) const OVERVIEW: &str =
     "CrateLens checks Rust code against your project's architecture rules.
 
 Usage: cratelens <command> [options]
+       cratelens help [TOPIC]
 
 Start at the Cargo workspace root
   cratelens doctor    Verify the compiler and driver installation.
   cratelens check     Find violations and see which builds were checked.
+
+Before editing a configured project, save a baseline with
+'cratelens check --report-dir target/before'. See 'cratelens help diff'.
 
 OBSERVED (0) means no policy was applied. Check for cratelens.toml or use
 'cratelens init --help' to start one. PASS (0) allows warnings.
@@ -22,7 +34,10 @@ Commands
 
 Explore
   cratelens help check     Options, examples, exit codes and recovery
-  cratelens help rules     Write a rule and test it on a real dependency
+  cratelens help rules     Choose a rule and find its TOML example
+  cratelens help config    Policy layout, paths and verification
+  cratelens help reports   Verify coverage, warnings and JSON evidence
+  cratelens help all       Print the complete offline CLI reference
   cratelens <command> -h   Also accepts --help or 'cratelens help <command>'
   -h, --help               Show this overview
   -V, --version            Print the CrateLens version
@@ -36,6 +51,8 @@ Usage: cratelens check [options]
 
   cratelens check
   cratelens check --config cratelens.toml --strict-waivers --format json
+
+Separate flags and values with spaces. Use --profile release, for example.
 
 Policy
   --config FILE      Require this policy. Relative paths start in the current
@@ -81,13 +98,18 @@ can still pass. Check rule_ids for the rules you expect. Inspect findings,
 coverage.gaps and configuration_errors. Check the process exit code too
 because a report write can fail after analysis.
 
+See 'cratelens help scenarios' for named builds, 'cratelens help waivers'
+for counted exceptions and 'cratelens help reports' for JSON fields.
+
 When coverage is incomplete
   compile_failed      Run 'cargo check --workspace --all-targets' with the
                       same profile, target and features for full diagnostics.
   toolchain_mismatch  Run 'cratelens doctor --help'.
   unowned_module      See 'cratelens help rules' for a module owner example.
   uncovered_cfg       Check the required features, targets and scenarios.
-  driver_io_error     Inspect the reported file, compiler facts or output path.";
+  driver_io_error     Inspect the reported file, compiler facts or output path.
+                      An active macro with no traceable expansion can cause
+                      this gap. Verify the reported call site and build.";
 
 const INIT: &str = "Print a draft policy as TOML on stdout. Diagnostics go to stderr.
 
@@ -120,7 +142,8 @@ Options
 
 Exit 0 means the draft was printed. Exit 2 means analysis or output failed.
 Exit 3 means invalid configuration or arguments. Discard failed output.
-See 'cratelens help rules' for module owners and a custom rule.";
+See 'cratelens help modules' to split owners and 'cratelens help rules'
+to choose a custom rule. See 'cratelens help manifest' for the inventory.";
 
 const DIFF: &str = "Compare two saved check reports offline. No workspace or compiler needed.
 
@@ -129,7 +152,8 @@ Usage: cratelens diff BASE.json HEAD.json [--format markdown|json]
 Use the earlier JSON report first. Review policy, waiver and coverage
 changes. A lower count marked coverage_changed cannot confirm a fix.
   --format FORMAT   Print markdown (default) or json.
-  CRATELENS_BASE_SHA, if set, requires the base report's full Git commit ID.
+  CRATELENS_BASE_SHA, if set, requires the base report's full Git commit ID
+  (40 or 64 hexadecimal characters). Git HEAD alone cannot identify edits.
 
 Save a baseline before editing, then a second report after editing
   cratelens check --report-dir target/before
@@ -166,60 +190,100 @@ Exit 0 means the installation or probe worked. Run 'cratelens check' to
 analyze your workspace. Exit 2 means setup or probe failure. Exit 3 means
 invalid arguments.";
 
-const RULES: &str = r#"Keep file access out of a domain module
+const CONFIG: &str = r#"Write a UTF-8 cratelens.toml at the Cargo workspace root.
 
-Example cratelens.toml for a crate named app with an app::domain module
+Start with version = 1 on its own line before any tables. Use
+'cratelens help rules' to choose a topic. Add the TOML block for a new
+rule. For an existing table or rule ID, edit the original in place.
+Unknown fields are errors. A version alone enables no checks.
 
-  version = 1
+Each [[rules.NAME]] adds a rule. Use a unique, stable id to track it across
+edits. An omitted id is generated from the rule settings, except for the
+fixed unreferenced default. Add an optional reason to explain how to fix
+violations. Use the fields shown for the chosen rule.
 
-  [[rules.forbid]]
-  id = "domain-files"
-  from = "app::domain::**"
-  to = ["std::fs::**"]
-  reason = "Pass data into the domain instead of reading files here."
+Use Rust paths, e.g. my_app::domain for the default crate name of my-app.
+  app::domain      Exact path. A source selector can match a module or item.
+  app::domain::**  The path itself and its descendants
+  **               Any path
 
-Use Rust paths instead of filenames. Replace app::domain with your module.
-A trailing ::** matches the named path and its descendants. ** matches all.
-For an existing policy, add only the new rule with a unique id.
-
-  cratelens check --config cratelens.toml
   cratelens check --config cratelens.toml --format json
 
-In a disposable example, call std::fs::read from app::domain. Expect
-VIOLATION (1) with the rule ID and location. Move the file read outside
-the module and pass in the bytes. Recheck without weakening the rule.
+Check rule_ids and coverage. A public spelling can differ from the resolved
+definition path. In a disposable copy start with a broad selector. Trigger
+a known violation and inspect target and via on the matching JSON finding.
+Narrow the selector, confirm it still fails, undo the edit and recheck.
+See 'cratelens help public_api_forbid' for an example. A clean result only
+describes the selected builds. See 'cratelens help reports'."#;
 
-Adding a module after init
+const OWNERS: &str = r#"Adding a module after init
   The starter policy groups modules under one owner per crate. The empty
-  string "" denotes the crate root. In allow_internal, an empty list allows
-  references within the same owner and grants access to no other owner.
-
-  For unowned_module on app::infrastructure, edit the existing owners list
-  if the new module belongs with domain. Keep all other entries.
+  string "" denotes the crate root. If app::infrastructure belongs with
+  domain, add it to the existing list and keep all other entries.
 
   [modules.app.owners]
   "" = ["", "domain", "infrastructure"]
 
   Paths here are relative to the crate. Use "domain::model" for a child.
-  Review the owner and rerun check. Running init again needs coverage too.
+  Review the owner and rerun check. Running init again needs coverage too."#;
 
-Use acyclic for cycles, gateway to restrict an API to specific callers,
-or public_api_forbid to keep a type out of public signatures.
-See 'cratelens help init' to start from your workspace."#;
+const PAGES: &[(&str, &str)] = &[
+    ("doctor", DOCTOR),
+    ("init", INIT),
+    ("check", CHECK),
+    ("diff", DIFF),
+    ("config", CONFIG),
+];
+
+fn index() -> String {
+    let mut page = String::from(
+        "Choose a topic with 'cratelens help TOPIC', e.g. 'cratelens help forbid'.\n\n",
+    );
+    for (name, body) in TOPICS {
+        writeln!(page, "  {name:18} {}", body.lines().next().unwrap()).unwrap();
+    }
+    page.push_str(
+        "\nStart cratelens.toml with version = 1. See 'cratelens help config' for paths.\n\n",
+    );
+    page.push_str(OWNERS);
+    page
+}
+
+fn lookup(topic: &str) -> Option<String> {
+    match topic {
+        "help" => Some(OVERVIEW.to_owned()),
+        "rules" => Some(index()),
+        "all" => {
+            let mut page = format!("{OVERVIEW}\n\n## cratelens help rules\n\n{}", index());
+            for (name, body) in PAGES.iter().chain(TOPICS) {
+                write!(page, "\n\n## cratelens help {name}\n\n{body}").unwrap();
+            }
+            Some(page)
+        }
+        _ => {
+            let (_, body) = PAGES
+                .iter()
+                .chain(TOPICS)
+                .find(|(name, _)| *name == topic)?;
+            let mut page = body.to_string();
+            if body.contains("```toml") {
+                page.push_str("\n\nUse this block after version = 1 in cratelens.toml. See 'cratelens help config'.");
+            }
+            Some(page)
+        }
+    }
+}
 
 pub(crate) fn show(topic: &OsStr) -> ExitCode {
-    let text = match topic.to_str() {
-        Some("check") => CHECK,
-        Some("init") => INIT,
-        Some("diff") => DIFF,
-        Some("doctor") => DOCTOR,
-        Some("rules") => RULES,
-        Some("help") => OVERVIEW,
-        _ => {
-            eprintln!("Unknown help topic. Try 'cratelens --help'.");
-            return ExitCode::from(3);
-        }
+    let Some(page) = topic.to_str().and_then(lookup) else {
+        eprintln!("Unknown help topic. Try 'cratelens --help' or 'cratelens help rules'.");
+        return ExitCode::from(3);
     };
-    println!("{text}");
+    if let Err(error) = writeln!(io::stdout().lock(), "{page}")
+        && error.kind() != io::ErrorKind::BrokenPipe
+    {
+        eprintln!("Cannot write help: {error}");
+        return ExitCode::from(2);
+    }
     ExitCode::SUCCESS
 }

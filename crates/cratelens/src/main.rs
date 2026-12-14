@@ -33,8 +33,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         [flag] if flag == "help" || flag == "--help" || flag == "-h" => {
-            println!("{}", help::OVERVIEW);
-            return ExitCode::SUCCESS;
+            return help::show("help".as_ref());
         }
         [topic, flag] if flag == "--help" || flag == "-h" => return help::show(topic),
         [cmd, topic] if cmd == "help" => return help::show(topic),

@@ -1,0 +1,357 @@
+// The first line of each page is also its entry in the topic index.
+// The native tests combine the TOML examples into a single policy.
+pub(super) const TOPICS: &[(&str, &str)] = &[
+    (
+        "forbid",
+        r#"Block direct dependencies from selected code.
+
+```toml
+[[rules.forbid]]
+id = "domain-files"
+from = "app::domain::**"
+to = ["std::fs::**"]
+reason = "Pass data into the domain instead of reading files here."
+```
+
+Add this to a version = 1 policy for a crate named app. Use one source
+module or item and one or more destinations. Use ::** to include children.
+Imports, aliases, type uses and function values can count even without a
+call. Calling a helper outside domain that reads the file is indirect.
+
+In a disposable copy, call std::fs::read("input") from app::domain::load.
+Run 'cratelens check --config cratelens.toml'. Expect domain-files at the
+call (exit 1). Move the read outside domain, pass in bytes and recheck."#,
+    ),
+    (
+        "gateway",
+        r#"Limit direct access to an API, unsafe code or FFI.
+
+```toml
+[[rules.gateway]]
+id = "process-access"
+targets = ["std::process::Command::**"]
+only_from = ["app::infra::**"]
+```
+
+Command::new in the app::infra::shell submodule is allowed. The same call
+in app::domain fails. Exact "app::infra" allows functions defined directly
+in infra and excludes submodules. This checks direct references including
+imports, types and function values, even in test code.
+Provide at least one target. List permitted source modules or items.
+Use only_from = [] to deny every source.
+
+Special targets for gateway only
+  @unsafe    Unsafe declarations and blocks, including macro output.
+             The built-in Clone derive's hidden TrivialClone is excluded.
+  @ffi       Foreign blocks and calls to foreign items."#,
+    ),
+    (
+        "public_api_forbid",
+        r#"Keep types out of a crate's public interface.
+
+```toml
+[[rules.public_api_forbid]]
+id = "portable-api"
+crate = "app"
+forbid_types = ["std::io::**"]
+include_doc_hidden = true
+```
+
+Use the Rust crate name and one or more type selectors. Publicly reachable
+signatures such as Result<(), std::io::Error>, public fields, variants,
+aliases, re-exports and associated types can expose a type. A private
+helper may use it internally. Map it to an application error before return.
+Set the required include_doc_hidden flag to false to skip #[doc(hidden)]
+public items.
+
+To narrow this example to one type, expose it in a disposable copy. Start
+with a broad selector and run 'cratelens check --format json'. Read target
+on the matching finding. The compiler can resolve the public spelling
+std::io::Error to std::io::error::Error. If even the module selector misses
+the type, try ["**"] on a tiny example. A type imported through std can
+live in core. Use the reported definition path and repeat the failing test.
+Recheck exact paths after compiler upgrades."#,
+    ),
+    (
+        "construct",
+        r#"Choose who can create a value of a specific type.
+
+```toml
+[[rules.construct]]
+id = "issue-ticket"
+type = "app::domain::Ticket"
+only_from = ["app::domain::**"]
+allowed_traits = []
+```
+
+Use one exact type. The permitted source modules or items can construct
+it directly. An empty only_from permits none. Consumers may receive a
+Ticket from an authorized factory. Struct updates, enum construction and
+macro or derive output count. Raw memory operations are outside this rule.
+
+For construction in trait impls, allowed_traits adds a second restriction.
+Omit it to permit any trait within only_from, use [] for none, or supply
+trait paths such as ["core::convert::From"]."#,
+    ),
+    (
+        "layers",
+        r#"Enforce dependency direction between groups.
+
+```toml
+[[rules.layers]]
+id = "direction"
+scope = "module"
+layers = [["app::domain::**"], ["app::infra::**"]]
+```
+
+Order nonempty, disjoint groups from low to high. Infra can use domain.
+Domain cannot depend on infra. Same-layer references are allowed. Both
+endpoints must match a group for this rule to apply.
+
+Use scope = "crate" for crate names, "module" for module paths, or "owner"
+for qualified owner names. Owner scope requires ownership across the
+workspace. See 'cratelens help modules'."#,
+    ),
+    (
+        "acyclic",
+        r#"Find cycles between modules or owners.
+
+```toml
+[[rules.acyclic]]
+id = "module-cycles"
+scope = "module"
+```
+
+The starter from init already includes module-cycles. Edit it in place.
+Use "module" within a compilation unit or "owner" across compatible linked
+units. Owner scope requires ownership across the workspace. Self-edges
+are ignored. A dependency in each direction can form a cycle. Inspect
+hops for one shortest cycle per cyclic group, remove a dependency and
+rerun. Other cycles may remain. See 'cratelens help waivers' for edges."#,
+    ),
+    (
+        "modules",
+        r#"Assign module owners and allow dependencies.
+
+```toml
+[modules.app]
+allow_internal = { "" = ["infra"], infra = ["domain"], domain = [] }
+owners = { domain = ["domain::**"], infra = ["infra::**"] }
+allow_external = { domain = [], infra = ["store", "store::raw"] }
+```
+
+Replace the existing modules.app section as a unit when splitting owners.
+Every observed module of a configured crate needs exactly one owner,
+including test modules. Owner-scope rules require this for all crates.
+An unowned_module gap needs a policy decision about the new module.
+
+Required allow_internal keys declare owners. "" is the crate root. The
+lists must form an acyclic hierarchy. An owner can use itself and all
+owners it reaches. Here the root can use infra and transitively domain.
+
+Optional owners lists replace the default exact module of the same name.
+Use nonempty lists of crate-relative paths. A new domain::model belongs
+to domain above. For init's single root owner, extend its existing list
+instead, e.g. "" = ["", "domain", "domain::model"] under [modules.app.owners].
+
+Optional allow_external limits references to other workspace crates.
+Omission leaves that owner's external references unrestricted by this
+table. [] denies all. List exact qualified destination owners, or module
+paths where unowned. "store" alone excludes a separate "store::raw" owner.
+Use forbid or gateway for third-party code."#,
+    ),
+    (
+        "unreferenced",
+        r#"Find items unreachable from entry points.
+
+```toml
+[[rules.unreferenced]]
+id = "production-usage"
+from = "app::domain::**"
+include_tests = false
+severity = "error"
+roots = []
+```
+
+All fields are optional. Defaults are id = "unreferenced", from = "**",
+include_tests = true, severity = "warning" and no extra roots. Use "error"
+to block. With false, test units neither supply candidates nor keep a
+production helper alive. Other rules still inspect tests.
+
+A call from another unreachable item does not make a function reachable.
+Roots include entry points, exports, tests when enabled and the public API
+of publishable crates. With publish = false, unused pub items can surface.
+Add genuine external entry points via roots = ["app::domain::callback"].
+Before deleting candidates inspect execution.usage_roots or, for named
+builds, scenarios.NAME.execution.usage_roots.
+
+Reachability in any required scenario suffices. Run all named scenarios
+together. Omitted scenarios, missing explicit roots across all builds or
+incomplete evidence prevent a definitive absence check."#,
+    ),
+    (
+        "manifest",
+        r#"Review Cargo declarations, sources and build scripts.
+
+```toml
+[manifest]
+forbid_patches = true
+forbid_build_scripts = ["app"]
+strict_direct_deps = false
+resolved_sources = {}
+```
+
+All checks are opt-in. Use Cargo package names here. The first two settings
+reject effective patches and custom builds for app, including build.rs.
+Pin a resolved package with resolved_sources = { store = "path:crates/store" }
+or use the exact Cargo source string from cargo metadata. Only reached
+packages in the selected resolution are compared. Absence is allowed.
+
+Run 'cratelens init --strict-direct-deps' to preview a declaration snapshot.
+On first enablement it records [[manifest.packages]] with names, versions,
+manifest paths, features, targets and dependencies, including inactive
+declarations. Review changes to dependency kinds, renames, requirements,
+sources, paths, features and target conditions. With a strict inventory
+already in place, init keeps it and may propose waivers for differences.
+Update approved records explicitly and run check again."#,
+    ),
+    (
+        "limits",
+        r#"Warn or fail on large tracked files.
+
+```toml
+[limits]
+include = ["**/*.rs"]
+warn_file_lines = 450
+
+[[limits.files]]
+path = "src/lib.rs"
+max_lines = 150
+severity = "error"
+```
+
+Use case-sensitive Git-root-relative globs with / separators. Only tracked
+files count. The default include is shown. General warnings need an explicit
+threshold. The last matching override wins even outside include. Each
+override needs a unique path, max_lines and severity ("warn" or "error").
+A missing literal file causes INCOMPLETE. Blank lines count. Exactly at
+the limit passes."#,
+    ),
+    (
+        "scenarios",
+        r#"Check multiple profiles, targets or feature sets.
+
+```toml
+[scenarios.dev]
+profile = "dev"
+
+[scenarios.release]
+profile = "release"
+features = []
+all_features = false
+no_default_features = false
+```
+
+Each field is optional. Defaults are profile "dev", host target, empty
+features and both switches false. Set target to a Rust triple if needed.
+Use one feature per string, e.g. features = ["app/fast", "app/logging"].
+With all_features = true leave features empty and no_default_features false.
+
+  cratelens check --scenario dev --scenario release --format json
+  cratelens check --scenario release
+
+The first runs both, as does plain check for this policy. The second
+selects only release. With unreferenced, run all scenarios together.
+A direct --profile, --target or feature option bypasses named scenarios.
+Check scenarios.<name>.execution in JSON. See 'cratelens help coverage'."#,
+    ),
+    (
+        "coverage",
+        r#"Require evidence for specific source files.
+
+```toml
+[coverage]
+required_files = ["src/lib.rs"]
+```
+
+Use exact workspace-relative paths with / separators. Each selected build
+must record a compiler read of every listed file. The default list is empty.
+A read does not establish that every cfg branch ran. Select the relevant
+features and targets. A file exclusive to one build cannot meet a shared
+requirement across two builds.
+
+Inspect coverage.gaps and execution.inputs for the affected build. For
+named builds these fields are under scenarios.NAME.
+An uncovered_cfg gap makes the result INCOMPLETE. coverage.exclusions
+records known exclusions such as OS-specific targets on another platform."#,
+    ),
+    (
+        "waivers",
+        r#"Allow a reviewed count and retire it after repair.
+
+Run 'cratelens check --format json' first. Find the intended waiver_counts
+entry. Copy rule, scenario and all four key fields exactly. Use a positive
+count. This example assumes the forbid and scenarios examples and a single
+direct read in app::domain::load under dev.
+
+```toml
+[[waivers]]
+rule = "domain-files"
+scenario = "dev"
+count = 1
+key = { source = "app::domain::load", target = "std::fs::read", kind = "call", origin = "source" }
+```
+
+Without named scenarios copy the entire configuration signature. The rule,
+scenario and key must be unique together. Line numbers are display only.
+A replacement with the same identity can consume the allowance. Two static
+calls with that key yield observed=2 allowed=1 open=1. Another key or build
+needs its own review. A single expression such as Command::new("echo") can
+produce separate type and call keys. Cycles count underlying edges beyond
+the shown hops.
+
+Run 'cratelens check --strict-waivers'. With complete applicable evidence,
+unused_allow now fails. After a fix reduce count or delete the entry at
+zero and rerun. Review outside-scenario, not-applicable-on-host and
+incomplete statuses before retiring allowances. Health warnings cannot
+be waived. Review init output for newly added or increased counts.
+
+Conditional macro repetitions can look identical across builds. Even
+strict mode can undercount them. Prefer distinct call sites and verify
+the unwaived count first."#,
+    ),
+    (
+        "reports",
+        r#"Verify the decision, scope and evidence in JSON.
+
+  cratelens check --config cratelens.toml --format json --report-dir target/run
+
+Read the process status first, including write failures. For enforcement
+require PASS, gating = true, the intended rule_ids and the expected builds.
+Prefer cratelens.json for automation. Check schema_version before parsing.
+
+  execution.checked_sha   Git HEAD if available. Local edits can share it.
+  execution.compiler      Rust release, commit and host
+  execution.configuration Profile, target and feature selection
+  execution.units         Compilation units, with cfg digests in unit_cfg
+  execution.inputs        Observed paths and SHA-256 hashes
+  scenarios.NAME          Named build verdict, execution and coverage
+  findings                Rule, source, target, kind, severity and location
+                          when available. Inspect via, origin and reason.
+  waiver_counts           Observed, allowed and open counts by evidence key
+  policy_snapshot         Policy recorded for comparison
+  comparison              Changes when --base was supplied
+
+For named builds use scenarios.NAME.execution for compiler and inputs.
+Inputs cover observed files. Inspect Cargo and policy changes separately.
+Manifest locations can point to the start of a file. For an individual
+cycle edge use findings[].edges[].location in the original report.
+
+Check configuration_errors first, then coverage.gaps, then error findings.
+An incomplete run retains confirmed findings. Review warnings even on PASS.
+rule_target_absent can indicate a typo or inactive code. vacuous_rule can
+signal a rule that allows everything. Health checks cannot verify every
+external path. Exercise the rule with a known violation before trusting it.
+See 'cratelens help diff' before interpreting a decrease."#,
+    ),
+];
