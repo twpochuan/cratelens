@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.3
+
+- ` fix: guide first-time CLI users through checks and recovery ` (`8764ec97939b`)
+
 ## 0.1.2
 
 - ` fix: attribute active macro references and exclude the built-in Clone marker ` (`e394d0567a03`)
