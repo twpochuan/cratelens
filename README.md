@@ -190,7 +190,7 @@ Save your edits and check them directly in your workspace. You can install Crate
 
 ### Install CrateLens
 
-CrateLens v0.1.2 uses **Rust 1.97.1**. You'll need [rustup](https://rustup.rs/) and a native linker. Select the compiler for your current terminal as shown below. In PowerShell, replace the last line with `$env:RUSTUP_TOOLCHAIN = "1.97.1"`.
+CrateLens v0.1.3 uses **Rust 1.97.1**. You'll need [rustup](https://rustup.rs/) and a native linker. Select the compiler for your current terminal as shown below. In PowerShell, replace the last line with `$env:RUSTUP_TOOLCHAIN = "1.97.1"`.
 
 ```sh
 rustup toolchain install 1.97.1 --profile minimal
@@ -198,36 +198,36 @@ rustup component add --toolchain 1.97.1 rustc-dev llvm-tools-preview
 export RUSTUP_TOOLCHAIN=1.97.1
 ```
 
-Download your [release archive](https://github.com/twpochuan/cratelens/releases/tag/v0.1.2) and [SHA256SUMS](https://github.com/twpochuan/cratelens/releases/download/v0.1.2/SHA256SUMS). Verify the checksum before extracting. Keep `cratelens` and `cratelens-driver` together and add their directory to your `PATH`.
+Download your [release archive](https://github.com/twpochuan/cratelens/releases/tag/v0.1.3) and [SHA256SUMS](https://github.com/twpochuan/cratelens/releases/download/v0.1.3/SHA256SUMS). Verify the checksum before extracting. Keep `cratelens` and `cratelens-driver` together and add their directory to your `PATH`.
 
 <details>
 <summary>Choose an archive and verify it</summary>
 
 | Platform | Archive |
 |---|---|
-| macOS (Apple Silicon only) | `cratelens-v0.1.2-aarch64-apple-darwin.tar.gz` |
-| Linux x86_64 (glibc 2.35+) | `cratelens-v0.1.2-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux ARM64 (glibc 2.35+) | `cratelens-v0.1.2-aarch64-unknown-linux-gnu.tar.gz` |
-| Windows x86_64 (MSVC) | `cratelens-v0.1.2-x86_64-pc-windows-msvc.zip` |
+| macOS (Apple Silicon only) | `cratelens-v0.1.3-aarch64-apple-darwin.tar.gz` |
+| Linux x86_64 (glibc 2.35+) | `cratelens-v0.1.3-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux ARM64 (glibc 2.35+) | `cratelens-v0.1.3-aarch64-unknown-linux-gnu.tar.gz` |
+| Windows x86_64 (MSVC) | `cratelens-v0.1.3-x86_64-pc-windows-msvc.zip` |
 
 In the download directory, run the command for your platform. Compare the full digest with the entry for the same filename in `SHA256SUMS`. Stop if they differ.
 
 ```sh
 # macOS
-shasum -a 256 cratelens-v0.1.2-aarch64-apple-darwin.tar.gz
+shasum -a 256 cratelens-v0.1.3-aarch64-apple-darwin.tar.gz
 # Linux x86_64 (use aarch64 for ARM64)
-sha256sum cratelens-v0.1.2-x86_64-unknown-linux-gnu.tar.gz
+sha256sum cratelens-v0.1.3-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 ```powershell
-Get-FileHash -Algorithm SHA256 cratelens-v0.1.2-x86_64-pc-windows-msvc.zip
+Get-FileHash -Algorithm SHA256 cratelens-v0.1.3-x86_64-pc-windows-msvc.zip
 ```
 
 </details>
 
 ### Try it on your project
 
-Start with `cratelens --help` from any directory. The v0.1.2 archive shows a short usage summary. Builds from this checkout include an offline guide that works even without Cargo or the driver.
+Start with `cratelens --help` from any directory. The offline guide works even without Cargo or the driver.
 
 Use `cratelens help rules` to choose a check, then open a topic such as `cratelens help gateway` for its TOML example. See `cratelens help check` for build options and recovery, or `cratelens help all` for the full CLI reference in one call.
 
@@ -240,15 +240,21 @@ cratelens check
 
 Without a `cratelens.toml`, a complete check reports `OBSERVED`. You can inspect what was analyzed before choosing any rules.
 
-Run `cratelens init` to print a draft configuration. Capture it in a new file if you want to try it. Redirecting into `cratelens.toml` can erase your policy before the command starts. In Windows PowerShell 5.1, use `cmd /d /c "cratelens init > cratelens.draft.toml"` for the first command below to preserve UTF-8.
+**Review waivers before checking the draft.** Published versions through v0.1.3 can add active waivers or increase existing counts. Even `--strict-waivers` can then pass with the violation still present. Check `cratelens init --help` for the behavior of your binary.
+
+Capture the draft in a **new** file. Redirecting into `cratelens.toml` can erase your policy before the command starts. In PowerShell on Windows use `cmd /d /c "cratelens init > cratelens.draft.toml"` to preserve the UTF-8 bytes. Check multiline rule IDs carefully when copying from older versions.
 
 ```sh
-# Choose an unused draft filename. Review the draft after init succeeds.
 cratelens init > cratelens.draft.toml
+```
+
+After exit 0, review the module list and cycle check. Remove unapproved `[[waivers]]` entries and restore any counts raised without approval. Builds whose help says `New waivers are commented out` keep approved counts unchanged and show suggestions as comments. See `cratelens help waivers` for how to review them.
+
+```sh
 cratelens check --config cratelens.draft.toml
 ```
 
-Review the module list, cycle check, and any waivers (allowances for existing issues). Save the rules you want in `cratelens.toml`, then run `cratelens check --config cratelens.toml`. Naming the file explicitly makes a missing configuration an error.
+Save the rules you want in `cratelens.toml`, then run `cratelens check --config cratelens.toml`. Naming the file explicitly makes a missing configuration an error.
 
 ### Compare changes on your machine
 
@@ -279,7 +285,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v6
-      - uses: twpochuan/cratelens@v0.1.2
+      - uses: twpochuan/cratelens@v0.1.3
         with:
           config: cratelens.toml
           strict-waivers: 'true'

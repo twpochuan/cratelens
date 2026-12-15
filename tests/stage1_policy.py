@@ -11,6 +11,7 @@ import tomllib
 import import_counts
 import macro_controls
 import macro_occurrences
+from review_waivers import reviewed, verify as verify_waivers
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -49,6 +50,7 @@ def init_inventory(top):
     package(ws, "gated")
     write(ws, "src/lib.rs", "pub mod domain { pub fn run() {} }\n")
     structural = tomllib.loads(run([CLI, "init"], ws))
+    assert not structural.get("waivers")
     assert structural["rules"]["acyclic"][0]["scope"] == "module", structural
     assert structural["modules"]["gated"]["owners"][""] == ["", "domain"], structural
     assert not structural.get("manifest", {}).get("strict_direct_deps"), structural
@@ -72,7 +74,7 @@ def init_inventory(top):
         if kind == "build":
             assert "target_os" in output and "true" in output, output
         original = (ws / "cratelens.toml").read_bytes()
-        draft = tomllib.loads(run([CLI, "init"], ws))
+        draft = tomllib.loads(reviewed(run([CLI, "init"], ws)))
         assert draft["waivers"] and (ws / "cratelens.toml").read_bytes() == original
     # Keep the declaration present and vary one feature field to exercise symmetric inventory comparison.
     expected = manifest + '\n[dependencies]\nrenamed={package="extra-deps",path="../outside",default-features=false,features=["fine"]}\n'
@@ -104,7 +106,14 @@ def structural_draft(top):
     source = ("pub mod left { pub fn run() { crate::right::leaf(); } pub fn leaf() {} }\n"
               "pub mod right { pub fn run() { crate::left::leaf(); } pub fn leaf() {} }\n")
     write(ws, "src/lib.rs", source)
-    draft = run([CLI, "init"], ws)
+    raw = run([CLI, "init"], ws)
+    assert not tomllib.loads(raw).get("waivers")
+    write(ws, "cratelens.toml", raw)
+    initial = json.loads(run([CLI, "check", "--format", "json", "--strict-waivers"], ws, 1))
+    assert len(initial["waiver_counts"]) == 2 and not initial["policy_snapshot"]["waivers"]
+    assert all((w["observed"], w["allowed"], w["open"]) == (1, 0, 1) for w in initial["waiver_counts"])
+    assert not tomllib.loads(run([CLI, "init"], ws)).get("waivers")
+    draft = reviewed(raw)
     document = tomllib.loads(draft)
     assert document["modules"]["internal_tools"]["owners"][""] == ["", "left", "right"]
     assert document["waivers"] and all(w["rule"] == "module-cycles" for w in document["waivers"])
@@ -195,7 +204,7 @@ def waiver_counts(top):
     policy = 'version=1\n[[rules.forbid]]\nid="no-call"\nfrom="debt::invoke"\nto=["debt::first","debt::other"]\n'
     write(ws, "cratelens.toml", policy)
     check(ws, 1)
-    draft = run([CLI, "init"], ws)
+    draft = reviewed(run([CLI, "init"], ws))
     assert all(w["count"] > 0 for w in tomllib.loads(draft)["waivers"])
     write(ws, "cratelens.toml", draft)
     write(ws, "src/lib.rs", "\n" * 8 + source)
@@ -271,7 +280,7 @@ def local_macro_waiver(top):
             policy = f'version=1\n{rule}\nid="block"\n'
             write(ws, "cratelens.toml", policy)
             write(ws, "src/lib.rs", one)
-            draft = run([CLI, "init"], ws)
+            draft = reviewed(run([CLI, "init"], ws))
             waiver, = tomllib.loads(draft)["waivers"]
             assert waiver["count"] == 1, waiver
             verify(one, draft, (1, 1, 0), [])
@@ -338,7 +347,7 @@ to=["{target}"]
 targets=["{target}"]
 only_from=[]
 ''')
-        draft = run([CLI, "init"], ws)
+        draft = reviewed(run([CLI, "init"], ws))
         assert [w["count"] for w in tomllib.loads(draft)["waivers"]] == [1, 1]
         write(ws, "cratelens.toml", draft)
         write(ws, "src/lib.rs", shared.replace("any()=>1", "test=>1,not(test)=>2"))
@@ -382,13 +391,13 @@ pub fn check() { batch!(test => 1, not(test) => 2); }
     ]:
         write(ws, "src/lib.rs", one)
         write(ws, "cratelens.toml", policy)
-        draft = run([CLI, "init"], ws)
+        draft = reviewed(run([CLI, "init"], ws))
         verify(one, draft, (1, 1, 0), [], origin)
         if origin == "source":
             # The exact same substitution observed by both units counts once.
             verify(one.replace("#[cfg(not(test))]", ""), draft, (1, 1, 0), [], origin)
         verify(two, policy, (2, 0, 2), [site, site], origin)
-        waiver, = tomllib.loads(run([CLI, "init"], ws))["waivers"]
+        waiver, = tomllib.loads(reviewed(run([CLI, "init"], ws)))["waivers"]
         assert waiver["count"] == 2, waiver
         verify(two, draft, (2, 1, 1), [site], origin)
 
@@ -413,6 +422,7 @@ def main():
     if "RUSTUP_TOOLCHAIN" not in os.environ:
         os.environ["RUSTUP_TOOLCHAIN"] = run(["rustup", "show", "active-toolchain"], ROOT).split()[0]
     with tempfile.TemporaryDirectory(prefix="cratelens policy ") as tmp:
+        verify_waivers(Path(tmp) / "explicit", CLI, run)
         for suite in (init_inventory, structural_draft, local_module_draft, resolved_and_patched,
                       file_limits, waiver_counts, local_macro_waiver, imported_macro):
             suite(Path(tmp))

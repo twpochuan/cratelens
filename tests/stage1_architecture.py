@@ -8,6 +8,7 @@ import tempfile
 
 import compiler_ports
 import cycle_sites
+from review_waivers import reviewed
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
@@ -142,7 +143,7 @@ def qualification(ws):
     ), c
     # The SCC has both a-b-a and a-d-a. Pay for every actual edge, then
     # remove the first witness and increase an edge in the remaining cycle.
-    proposal = subprocess.check_output([CLI, "init"], cwd=ws, text=True)
+    proposal = reviewed(subprocess.check_output([CLI, "init"], cwd=ws, text=True))
     body = proposal.replace("version = 1", "", 1)
     assert not check(ws, body, 0)["findings"]
     source = ws / "app/src/lib.rs"

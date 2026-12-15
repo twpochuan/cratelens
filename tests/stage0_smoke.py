@@ -52,7 +52,7 @@ def offline_help(directory):
     for name, required in {
         "doctor": ["--probe", f"rustup toolchain install {channel}", "rustc-dev",
                    f"rustup run {channel} cratelens doctor", f"rustup run {channel} cratelens check"],
-        "init": ["--strict-direct-deps", "cratelens.draft.toml", "waiver"],
+        "init": ["--strict-direct-deps", "cratelens.draft.toml", "New waivers are commented out", "unchanged"],
         "diff": ["BASE.json HEAD.json", "--format", "CRATELENS_BASE_SHA",
                  "before_complete", "after_complete", "evidence_changed", "allowed_known"],
         "check": ["rule_ids", "VIOLATION", "INCOMPLETE", "CONFIG_ERROR"],

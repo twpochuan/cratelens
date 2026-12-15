@@ -2,6 +2,7 @@
 
 import json
 import tomllib
+from review_waivers import reviewed
 
 
 def verify(ws, cli, run):
@@ -182,7 +183,7 @@ only_from=[]
         code = code.replace("LITERALS", "any()=>1" if n == 1 else "test=>1,not(test)=>1")
         code = code.replace("NAMES", "any()=>data" if n == 1 else "test=>data,not(test)=>next")
         source.write_text(code.replace("PAIRS", "a,b" if n == 1 else "a,b;b,a"), encoding="utf-8")
-        draft = run([cli, "init"], ws)
+        draft = reviewed(run([cli, "init"], ws))
         counts = {key(w): w["count"] for w in tomllib.loads(draft)["waivers"]}
         assert counts.keys() == expected, counts.keys() ^ expected
         assert counts.pop(declaration) == 1

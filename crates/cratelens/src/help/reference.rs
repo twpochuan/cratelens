@@ -330,7 +330,10 @@ Run 'cratelens check --strict-waivers'. With complete applicable evidence,
 unused_allow now fails. After a fix reduce count or delete the entry at
 zero and rerun. Review outside-scenario, not-applicable-on-host and
 incomplete statuses before retiring allowances. Health warnings cannot
-be waived. Review init output for newly added or increased counts.
+be waived. In an init draft, new waivers are comments. To accept one,
+uncomment its [[waivers]] block including the key. For an increase,
+review the suggestion and edit the active count. Rerun the strict check.
+Strict mode checks unused allowances. It cannot authorize policy changes.
 
 When conditional macro evidence conflicts, counts may be lower bounds.
 A check returns INCOMPLETE and init withholds the draft. A forwarding

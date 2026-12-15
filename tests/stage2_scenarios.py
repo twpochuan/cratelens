@@ -8,6 +8,7 @@ import tempfile
 import tomllib
 
 from stage1_policy import CLI, ROOT, package, run, write
+from review_waivers import reviewed
 
 
 SCENARIOS = """
@@ -154,7 +155,7 @@ key = {{ source="profiles::left::invoke", target="{target}", kind="call", origin
 def allowances(ws):
     policy(ws, SCENARIOS + FORBID)
     original = (ws / "cratelens.toml").read_bytes()
-    draft = run([CLI, "init"], ws)
+    draft = reviewed(run([CLI, "init"], ws))
     config = tomllib.loads(draft)
     assert {w["scenario"] for w in config["waivers"]} == {"dev"}
     assert (ws / "cratelens.toml").read_bytes() == original

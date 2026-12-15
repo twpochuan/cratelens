@@ -92,28 +92,121 @@ pub(crate) fn draft(
             manifest.insert("strict_direct_deps".into(), true.into());
         }
     }
-    if !new_waivers.is_empty() {
-        let mut current: Vec<Waiver> = table
-            .remove("waivers")
-            .map(|v| v.try_into())
-            .transpose()
-            .map_err(|e| format!("invalid existing waivers: {e}"))?
-            .unwrap_or_default();
-        for w in new_waivers {
-            if let Some(old) = current
-                .iter_mut()
-                .find(|x| x.rule == w.rule && x.scenario == w.scenario && x.key == w.key)
-            {
-                old.count = old.count.max(w.count);
-            } else {
-                current.push(w);
+    // Never grant debt by copying the draft. Keep approved counts active
+    // and put proposed changes next to the specific allowance they affect.
+    let current: Vec<Waiver> = table
+        .remove("waivers")
+        .map(|v| v.try_into())
+        .transpose()
+        .map_err(|e| format!("invalid existing waivers: {e}"))?
+        .unwrap_or_default();
+    let mut text = draft_toml(&table)?;
+    let mut suggestions = BTreeMap::new();
+    for w in &new_waivers {
+        // A concrete allowance can be shared by several scenario names.
+        suggestions
+            .entry((&w.rule, &w.scenario, &w.key))
+            .and_modify(|old: &mut &Waiver| {
+                if old.count < w.count {
+                    *old = w;
+                }
+            })
+            .or_insert(w);
+    }
+    let mut increases = 0;
+    for w in &current {
+        text.push('\n');
+        if let Some(proposed) = suggestions.remove(&(&w.rule, &w.scenario, &w.key))
+            && proposed.count > w.count
+        {
+            increases += 1;
+            text.push_str(&format!(
+                "# Review before increasing this waiver from {} to {}. Edit its count if approved.\n",
+                w.count, proposed.count
+            ));
+        }
+        text.push_str(&entry(w)?);
+    }
+    let additions = suggestions.len();
+    if additions > 0 {
+        text.push_str(
+            "\n# Proposed waivers are inactive. Review each one before uncommenting it.\n",
+        );
+        for proposed in suggestions.into_values() {
+            text.push('\n');
+            // Keep the entire proposal inactive, including its nested key.
+            for line in entry(proposed)?.lines() {
+                text.push_str(if line.is_empty() { "#" } else { "# " });
+                text.push_str(line);
+                text.push('\n');
             }
         }
-        current.sort_by(|a, b| (&a.rule, &a.scenario, &a.key).cmp(&(&b.rule, &b.scenario, &b.key)));
-        table.insert(
-            "waivers".into(),
-            toml::Value::try_from(current).map_err(|e| e.to_string())?,
+    }
+    if additions + increases > 0 {
+        eprintln!(
+            "Review proposed waiver changes (new={additions}, increases={increases}). \
+             The draft keeps only existing allowances active."
         );
     }
-    toml::to_string_pretty(&table).map_err(|e| format!("serialize draft policy: {e}"))
+    Ok(text)
+}
+
+fn entry(waiver: &Waiver) -> Result<String, String> {
+    draft_toml(&BTreeMap::from([("waivers", [waiver])]))
+}
+
+// An editor can change line endings in just the part of a draft the user
+// copies. A newline inside a multiline ID could then activate another grant.
+// Only rewrite the serializer's value spans, never the input policy.
+fn draft_toml(value: &impl serde::Serialize) -> Result<String, String> {
+    use toml::de::{DeTable, DeValue};
+    let text = toml::to_string_pretty(value).map_err(|e| e.to_string())?;
+    if !text.contains("\"\"\"") && !text.contains("'''") {
+        return Ok(text);
+    }
+    let document = DeTable::parse(&text).map_err(|e| e.to_string())?;
+    let mut pending: Vec<_> = document.get_ref().values().collect();
+    let mut edits = Vec::new();
+    while let Some(item) = pending.pop() {
+        match item.get_ref() {
+            DeValue::Table(table) => pending.extend(table.values()),
+            DeValue::Array(array) => pending.extend(array.iter()),
+            DeValue::String(s) if s.contains('\n') => {
+                // JSON string escapes are valid in TOML basic strings. TOML
+                // additionally requires DEL to be escaped.
+                let quoted = serde_json::to_string(s.as_ref()).map_err(|e| e.to_string())?;
+                edits.push((item.span(), quoted.replace('\u{7f}', "\\u007f")));
+            }
+            _ => {}
+        }
+    }
+    edits.sort_unstable_by_key(|(span, _)| span.start);
+    let mut result = String::with_capacity(text.len());
+    let mut offset = 0;
+    for (span, replacement) in edits {
+        result.push_str(&text[offset..span.start]);
+        result.push_str(&replacement);
+        offset = span.end;
+    }
+    result.push_str(&text[offset..]);
+    Ok(result)
+}
+
+#[test]
+fn editing_line_endings_keeps_scalar_values_distinct() {
+    let id = "first\nsecond";
+    let values = [
+        id.to_owned(),
+        format!("Keep {} intact", toml::Value::String(id.into())),
+        "first\r\nsecond".to_owned(),
+        "first\\nsecond".to_owned(),
+        "\u{1}\n\u{7f}\t\"\\\u{2028}".to_owned(),
+        "'''\n\"\"\"".to_owned(),
+    ];
+    let table = BTreeMap::from([("values", values)]);
+    let text = draft_toml(&table).unwrap().replace('\n', "\r\n");
+    assert_eq!(
+        toml::from_str::<BTreeMap<String, Vec<String>>>(&text).unwrap()["values"],
+        table["values"]
+    );
 }

@@ -1,6 +1,7 @@
 """Count static imports and calls across units with different compiler-resolved routes."""
 
 import json
+from review_waivers import reviewed
 
 
 def shared_routes(ws, cli, run):
@@ -45,7 +46,7 @@ to=["std::mem::drop"]
         row, = [hit for hit in result["findings"] if hit["rule"] == rule and hit["source"].endswith("::go")]
         assert "std::mem::drop" in row["via"], row
         assert ("app::other::drop" in row["via"]) == (rule != "std"), row
-    (ws / "cratelens.toml").write_text(run([cli, "init"], ws))
+    (ws / "cratelens.toml").write_text(reviewed(run([cli, "init"], ws)))
     command = [cli, "check", "--strict-waivers", "--format", "json"]
     assert json.loads(run(command, ws))["verdict"] == "PASS"
     source.write_text(src.replace("selected(1);", "selected(1); super::selected(4);"))
@@ -94,7 +95,7 @@ allow_internal={""=[],api=[],facade=["api"]}
     unwaived = policy.read_text()
     code = ws / "src/lib.rs"
     code.write_text(source)
-    policy.write_text(run([cli, "init"], ws))
+    policy.write_text(reviewed(run([cli, "init"], ws)))
     baseline, current = ws / "base.json", ws / "current.json"
     command = [cli, "check", "--strict-waivers", "--format", "json"]
     for n in (1, 2, 3, 1):
@@ -156,7 +157,7 @@ macro_rules! local { ($($skip:meta => $p:ident),+) => {
 }; }""")
     policy.write_text(unwaived)
     code.write_text(guarded.replace("local!(Ticket)", "local!(any()=>api)"))
-    policy.write_text(run([cli, "init"], ws))
+    policy.write_text(reviewed(run([cli, "init"], ws)))
     assert json.loads(run(command, ws))["verdict"] == "PASS"
     for other in ("api", "alt"):
         code.write_text(guarded.replace("local!(Ticket)", "local!(test=>api, not(test)=>" + other + ")"))
@@ -201,7 +202,7 @@ pub mod inner { pub fn run() { grab!(drop, y); } }
 """
     code = ws / "src/lib.rs"
     code.write_text(source)
-    policy.write_text(run([cli, "init"], ws))
+    policy.write_text(reviewed(run([cli, "init"], ws)))
     command = [cli, "check", "--strict-waivers", "--format", "json"]
     assert json.loads(run(command, ws))["verdict"] == "PASS"
     for spelling in ("{$t as _}", "$t as _"):

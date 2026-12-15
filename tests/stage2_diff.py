@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 
 import comparison_controls
+from review_waivers import reviewed
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = (ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / "debug" /
@@ -101,7 +102,7 @@ def failed_policy(ws):
     observed, baseline = ws / "observed.json", ws / "baseline.json"
     observed.write_text(run(ws, "check", "--format", "json", status=0), encoding="utf-8")
     policy.write_text(POLICY)
-    policy.write_text(run(ws, "init", status=0), encoding="utf-8")
+    policy.write_text(reviewed(run(ws, "init", status=0)), encoding="utf-8")
     baseline.write_text(run(ws, "check", "--format", "json", status=0), encoding="utf-8")
     expected = json.loads(baseline.read_bytes())
     assert expected["waiver_counts"][0]["allowed"] == 1

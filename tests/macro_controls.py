@@ -2,6 +2,7 @@
 
 import json
 import tomllib
+from review_waivers import reviewed
 
 
 SELECT = """
@@ -47,7 +48,7 @@ only_from=[]
     config.write_text(base, encoding="utf-8")
     source.write_text(code.replace("ARG", "$a").replace("INPUT", "any() => 1,2")
                       .replace("infra::write(0);", ""), encoding="utf-8")
-    draft = run([cli, "init"], ws)
+    draft = reviewed(run([cli, "init"], ws))
     assert [w["count"] for w in tomllib.loads(draft)["waivers"]] == [1, 1]
     config.write_text(draft, encoding="utf-8")
     separate = "not(test) => 1,2; test => 3,4"
@@ -184,7 +185,7 @@ pub mod b { pub fn write(_: u8) { crate::a::back(); } }
 """, encoding="utf-8")
         policy = app / "cratelens.toml"
         policy.write_text('version=1\n[[rules.acyclic]]\nid="loops"\nscope="module"\n', encoding="utf-8")
-        draft = run([cli, "init"], app)
+        draft = reviewed(run([cli, "init"], app))
         assert sorted(w["count"] for w in tomllib.loads(draft)["waivers"]) == [1, 2]
         policy.write_text(draft.replace("count = 2", "count = 1"), encoding="utf-8")
         result = json.loads(run([cli, "check", "--strict-waivers", "--format", "json"], app, 1))
@@ -200,7 +201,7 @@ def standard_macros(ws, cli, run):
 pub fn run() { let _ = vec![#[cfg(test)] 1u8, 2]; }
 """
     source.write_text(code, encoding="utf-8")
-    assert not tomllib.loads(run([cli, "init"], ws)).get("waivers")
+    assert not tomllib.loads(reviewed(run([cli, "init"], ws))).get("waivers")
     config.write_text('''version=1
 [[rules.forbid]]
 from="macro_waiver::run"
@@ -297,7 +298,7 @@ pub fn check() { batch!(any() => empty,0; INPUT); }
         config.write_text(policy, encoding="utf-8")
         start = transparent if fixture == switched else fixture
         source.write_text(start.replace("INPUT", initial), encoding="utf-8")
-        draft = run([cli, "init"], ws)
+        draft = reviewed(run([cli, "init"], ws))
         assert [w["count"] for w in tomllib.loads(draft)["waivers"]] == [count, count]
         config.write_text(draft, encoding="utf-8")
         run([cli, "check", "--strict-waivers"], ws)
@@ -313,7 +314,7 @@ pub fn check() { batch!(any() => empty,0; INPUT); }
     body = expr.replace("send!($v, $w)", "let _ = send!($v, $w)")
     config.write_text(policy, encoding="utf-8")
     source.write_text(body.replace("INPUT", "any() => 1,4"), encoding="utf-8")
-    config.write_text(run([cli, "init"], ws), encoding="utf-8")
+    config.write_text(reviewed(run([cli, "init"], ws)), encoding="utf-8")
     source.write_text(body.replace("INPUT", "test => 1,4; not(test) => 2,5"), encoding="utf-8")
     result = json.loads(run([cli, "check", "--strict-waivers", "--format", "json"], ws, 1))
     assert not result["coverage"]["gaps"]
@@ -335,7 +336,7 @@ macro_rules! batch { ($($n:ty),+) => {{
 pub fn check() { batch!(u8, u16); }
 """.replace("ATTR", attribute), encoding="utf-8")
         assert json.loads(run([cli, "check", "--format", "json"], ws))["verdict"] == "OBSERVED"
-        assert not tomllib.loads(run([cli, "init"], ws)).get("waivers")
+        assert not tomllib.loads(reviewed(run([cli, "init"], ws))).get("waivers")
     source.write_text("""
 pub fn write<T>(_: T) {}
 pub fn push<T>() {}
@@ -354,7 +355,7 @@ pub fn check() { batch!(1,2,u8; 3,4,u16); }
 """, encoding="utf-8")
     observed = json.loads(run([cli, "check", "--format", "json"], ws))
     assert observed["verdict"] == "OBSERVED" and not observed["coverage"]["gaps"]
-    assert not tomllib.loads(run([cli, "init"], ws)).get("waivers")
+    assert not tomllib.loads(reviewed(run([cli, "init"], ws))).get("waivers")
     policy = """version=1
 [[rules.forbid]]
 id="direct"
@@ -404,7 +405,7 @@ pub mod a {
 """
     config.write_text(policy, encoding="utf-8")
     source.write_text(code.replace("INPUT", "any()=>u8,1"), encoding="utf-8")
-    config.write_text(run([cli, "init"], ws), encoding="utf-8")
+    config.write_text(reviewed(run([cli, "init"], ws)), encoding="utf-8")
     for args, n in [("any()=>u8,1", 1), ("test=>u8,1;not(test)=>u16,2", 2),
                     ("any()=>u8,1;any()=>u16,2", 2),
                     ("any()=>u8,1;test=>u16,2;not(test)=>u32,3", 3)]:

@@ -122,23 +122,28 @@ Usage: cratelens init [--strict-direct-deps]
 
 With no policy, start with a module cycle check and the modules observed
 in this build. With cratelens.toml at the workspace root, use its rules.
-The draft can add or increase waivers for existing findings.
+New waivers are commented out. Existing counts stay active and unchanged.
+Review suggestions on stderr and in the draft. A draft can reformat TOML
+and drop comments. It can still produce VIOLATION when you check it.
 
 First use
   1. Run 'cratelens init' to preview the draft, or capture it in a NEW file.
      Never redirect into cratelens.toml. The shell truncates it before use.
   2. After exit 0, review the module owners, rules and each waiver.
-     A waiver allows a specific count of findings. Keep only intended ones.
+     Fix violations first. To accept a finding, uncomment only its proposed
+     waiver or edit the existing count. See 'cratelens help waivers'.
   3. Test the draft. Save approved rules as cratelens.toml at the workspace
      root and rerun the check. Merge edits into any existing policy by hand.
 
 Example with an unused draft filename
   cratelens init > cratelens.draft.toml
+  # Check the exit code and review the draft before testing it
   cratelens check --config cratelens.draft.toml
   # After review and saving the approved policy
   cratelens check --config cratelens.toml
 
-In Windows PowerShell 5.1, replace the first command to preserve UTF-8
+The draft escapes newlines in string values to preserve rule IDs. On
+Windows, use this command in PowerShell to preserve the UTF-8 bytes
   cmd /d /c \"cratelens init > cratelens.draft.toml\"
 
 Options
