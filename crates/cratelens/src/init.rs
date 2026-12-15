@@ -192,26 +192,21 @@ fn draft_toml(value: &impl serde::Serialize) -> Result<String, String> {
     Ok(result)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn editing_line_endings_keeps_scalar_values_distinct() {
-        let id = "first\nsecond";
-        let values = [
-            id.to_owned(),
-            format!("Keep {} intact", toml::Value::String(id.into())),
-            "first\r\nsecond".to_owned(),
-            "first\\nsecond".to_owned(),
-            "\u{1}\n\u{7f}\t\"\\\u{2028}".to_owned(),
-            "'''\n\"\"\"".to_owned(),
-        ];
-        let table = BTreeMap::from([("values", values)]);
-        let text = draft_toml(&table).unwrap().replace('\n', "\r\n");
-        assert_eq!(
-            toml::from_str::<BTreeMap<String, Vec<String>>>(&text).unwrap()["values"],
-            table["values"]
-        );
-    }
+#[test]
+fn editing_line_endings_keeps_scalar_values_distinct() {
+    let id = "first\nsecond";
+    let values = [
+        id.to_owned(),
+        format!("Keep {} intact", toml::Value::String(id.into())),
+        "first\r\nsecond".to_owned(),
+        "first\\nsecond".to_owned(),
+        "\u{1}\n\u{7f}\t\"\\\u{2028}".to_owned(),
+        "'''\n\"\"\"".to_owned(),
+    ];
+    let table = BTreeMap::from([("values", values)]);
+    let text = draft_toml(&table).unwrap().replace('\n', "\r\n");
+    assert_eq!(
+        toml::from_str::<BTreeMap<String, Vec<String>>>(&text).unwrap()["values"],
+        table["values"]
+    );
 }

@@ -19,7 +19,7 @@ def reviewed(draft):
         if line.startswith("#") or (count and line == "count = " + count[0]):
             # A multiline rule ID can contain both marker and count lines.
             try:
-                tomllib.loads("\n".join([*result, line]))
+                tomllib.loads("\n".join(result))
             except tomllib.TOMLDecodeError:
                 result.append(line)
                 continue
@@ -84,7 +84,7 @@ def verify(ws, cli, run):
     assert tomllib.loads(retired) == tomllib.loads(reviewed(mixed))
     assert all(f["kind"] == "unused_allow" for f in json.loads(run(command, ws, 1))["findings"])
     # Even older drafts can have proposal markers inside multiline values.
-    quoted = 'id = """\n# Review before increasing this waiver from 1 to 2.\n# Proposed waivers are inactive.\nend"""\n'
+    quoted = 'id = """\n# Review before increasing this waiver from 1 to 2.\n# Proposed waivers are inactive."""\n'
     assert reviewed(quoted) == quoted
     # Removing all grants must never reset the review requirement.
     tricky = ("logic\r\n[[waivers]]\ncount = 1\ncount = 5\n# Proposed waivers are inactive.\n"
