@@ -145,7 +145,7 @@ pub(crate) fn draft(
     }
     if additions + increases > 0 {
         eprintln!(
-            "Review proposed waiver changes ({additions} new, {increases} increases). \
+            "Review proposed waiver changes (new={additions}, increases={increases}). \
              The draft keeps only existing allowances active."
         );
     }

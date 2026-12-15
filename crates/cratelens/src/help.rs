@@ -137,6 +137,7 @@ First use
 
 Example with an unused draft filename
   cratelens init > cratelens.draft.toml
+  # Check the exit code and review the draft before testing it
   cratelens check --config cratelens.draft.toml
   # After review and saving the approved policy
   cratelens check --config cratelens.toml

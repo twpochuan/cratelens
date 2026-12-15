@@ -19,8 +19,13 @@ def reviewed(draft):
             result.append(line[1:].removeprefix(" "))
         elif line.startswith("# Review before increasing"):
             count = re.search(r"from (\d+) to (\d+)\.", line).groups()
-        elif count and line.startswith("count = "):
-            assert line == "count = " + count[0]
+        elif count and line == "count = " + count[0]:
+            # The same text can occur inside an unfinished multiline rule ID.
+            try:
+                tomllib.loads("\n".join([*result, line]))
+            except tomllib.TOMLDecodeError:
+                result.append(line)
+                continue
             result.append("count = " + count[1])
             count = None
         else:
@@ -40,7 +45,7 @@ def verify(ws, cli, run):
               'to=["demo::blocked","demo::other"]\n')
     command = [cli, "check", "--config", cfg, "--strict-waivers", "--format", "json"]
 
-    def proposed(summary="1 new, 0 increases"):
+    def proposed(summary="new=1, increases=0"):
         before = cfg.read_bytes()
         p = subprocess.run([cli, "init"], cwd=ws, capture_output=True, encoding="utf-8", check=True)
         assert summary in p.stderr and "Review" in p.stdout and cfg.read_bytes() == before, p
@@ -64,7 +69,7 @@ def verify(ws, cli, run):
     cfg.write_text(accepted)
     assert json.loads(run(command, ws))["verdict"] == "PASS"
     code.write_text(program.replace("blocked();", "blocked(); blocked(); other();"))
-    mixed = proposed("1 new, 1 increase")
+    mixed = proposed("new=1, increases=1")
     assert tomllib.loads(mixed) == tomllib.loads(accepted)
     report = json.loads(run(command, ws, 1))
     assert {(r["observed"], r["allowed"], r["open"]) for r in report["waiver_counts"]} == {
@@ -76,16 +81,20 @@ def verify(ws, cli, run):
     assert tomllib.loads(retired) == tomllib.loads(reviewed(mixed))
     assert all(f["kind"] == "unused_allow" for f in json.loads(run(command, ws, 1))["findings"])
     # Removing all grants must never reset the review requirement.
-    cfg.write_text(policy.replace('id="logic"', r'id="logic\n[[waivers]]\ncount = 5"'))
+    cfg.write_text(policy.replace('id="logic"', r'id="logic\n[[waivers]]\ncount = 1\ncount = 5"'))
     escaped = proposed()
     assert not tomllib.loads(escaped).get("waivers")
     assert json.loads(run(command, ws, 1))["verdict"] == "VIOLATION"
     cfg.write_text(reviewed(escaped), encoding="utf-8")
     assert json.loads(run(command, ws))["verdict"] == "PASS"
 
-    cfg.write_text(accepted + '\n[scenarios.first]\n[scenarios.second]\n')
     code.write_text(program.replace("blocked();", "blocked(); blocked();"))
-    shared = proposed("0 new, 1 increase")
+    increase = proposed("new=0, increases=1")
+    raised, = tomllib.loads(reviewed(increase))["waivers"]
+    assert raised["count"] == 2 and raised["rule"] == "logic\n[[waivers]]\ncount = 1\ncount = 5"
+
+    cfg.write_text(accepted + '\n[scenarios.first]\n[scenarios.second]\n')
+    shared = proposed("new=0, increases=1")
     assert shared.count("# Review before increasing") == 1
     assert len(tomllib.loads(shared)["waivers"]) == 1
     rows = json.loads(run(command, ws, 1))["waiver_counts"]
@@ -96,7 +105,7 @@ def verify(ws, cli, run):
 
     # Two named grants for the same selection are independently reviewed.
     cfg.write_text(policy + '\n[scenarios.first]\n[scenarios.second]\n')
-    both = proposed("2 new, 0 increases")
+    both = proposed("new=2, increases=0")
     assert not tomllib.loads(both).get("waivers")
     entries = reviewed(both).split("[[waivers]]")
     assert len(entries) == 3
