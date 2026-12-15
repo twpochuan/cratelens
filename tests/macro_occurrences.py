@@ -346,7 +346,7 @@ macro_rules! helper { () => { 0 }; }
         targets.append(destination)
         if kind == "method":
             # The selector uses the public path, the key uses the definition.
-            destination = f"{module}::infra::{{impl {module}::infra::X fn}}::write"
+            destination = f"{module}::infra::{{impl struct {module}::infra::X fn}}::write"
         if isinstance(count, tuple):
             targets.append(f"{module}::send")
         for rule in ["direct", "gate"]:

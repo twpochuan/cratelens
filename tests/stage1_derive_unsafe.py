@@ -98,8 +98,8 @@ pub fn version(_: TokenStream) -> TokenStream {
             for finding in direct["findings"]:
                 assert finding["origin"] == "rust1[custom-derive/proc-macro/custom_derive]::custom_derive::Version"
                 assert finding["paths"]["origin"] == "custom_derive::Version"
-                # An excluded dependency has no workspace target identity.
-                expected_findings.append(dict(finding, origin="custom_derive::Version"))
+                expected_findings.append(dict(finding, origin=finding["origin"].replace(
+                    "rust1[", "rust1[external/")))
         else:
             # The derive rebuilds tokens with equal spans. No reliable inner owner survives.
             nested = json.loads(run_command([cli, "check", "--format", "json"], ws, 2))

@@ -80,6 +80,33 @@ pub fn call() { Value::<u8>::read(); }
     assert "Action<u8,usize:2>" in excess["key"]["source"], excess
 
 
+def categories(ws, cli):
+    source = ws / "src/lib.rs"
+    policy = ws / "cratelens.toml"
+    policy.write_text(CALL)
+    code = """fn blocked() {}
+struct Same {}
+struct Holder<T>(T);
+impl Same { fn run() { blocked(); } }
+impl Holder<Same> { fn run() { blocked(); } }
+"""
+    source.write_text(code)
+    assert len(approve(cli, ws)) == 2
+    source.write_text(code.replace("struct Same", "enum Same"))
+    report = check(cli, ws, 1)
+    opened = [c for c in report["waiver_counts"] if c["open"]]
+    assert len(opened) == 2 and all("enum demo::Same" in c["key"]["source"] for c in opened)
+    policy.write_text(CALL)
+    code = "fn blocked() {} macro_rules! fire { () => { blocked() } } fn call() { fire!(); }"
+    source.write_text(code)
+    approve(cli, ws)
+    source.write_text(code + " macro_rules! fire { () => { blocked(); } }")
+    hit, = [f for f in check(cli, ws, 1)["findings"] if f["kind"] == "call"]
+    assert hit["source"].startswith("unproven:rust1["), hit
+    policy.write_text(CALL)
+    assert b"[[waivers]]" not in subprocess.check_output([cli, "init"], cwd=ws)
+
+
 def siblings(ws, cli):
     (ws / "cratelens.toml").write_text(CALL)
     lib, binary = ws / "src/lib.rs", ws / "src/main.rs"
@@ -89,6 +116,16 @@ def siblings(ws, cli):
     binary.write_text(clean + "fn main() {}\n")
     grant, = approve(cli, ws)
     assert grant["key"]["source"] == "rust1[demo/lib/demo:fn:fn]::demo::call"
+    current = check(cli, ws, 0)
+    prior = ws / "prior.json"
+    prior.write_text(json.dumps(current))
+    for row in current["waiver_counts"] + current["policy_snapshot"]["waivers"]:
+        row["key"]["source"] = "unproven:" + row["key"]["source"]
+    altered = ws / "altered.json"
+    altered.write_text(json.dumps(current))
+    invalid = subprocess.run([cli, "diff", prior, altered], cwd=ws, capture_output=True)
+    assert invalid.returncode == 3 and b"unverified Rust identity" in invalid.stderr, invalid
+    assert "unverified Rust identity" in str(check(cli, ws, 3, "--base", altered)["configuration_errors"])
     binary.write_text(source + "fn main() {}\n")
     report = check(cli, ws, 1)
     hit, = report["findings"]
@@ -105,7 +142,9 @@ def nested(ws, cli):
         folder = ws / name
         (folder / "src").mkdir(parents=True)
         (folder / "Cargo.toml").write_text(PACKAGE.replace("demo", name) + '[lib]\nname="wire"\n')
-        (folder / "src/lib.rs").write_text("pub struct Item;")
+        (folder / "src/lib.rs").write_text(
+            "pub struct Item; pub fn blocked(){} "
+            "#[macro_export] macro_rules! send { () => { crate::blocked(); } }")
     manifest = ws / "Cargo.toml"
     body = (PACKAGE + '[dependencies]\nwire={package="wire-a",path="wire-a"}\n'
             '[workspace]\nmembers=["wire-a","wire-b"]\n')
@@ -119,6 +158,21 @@ def nested(ws, cli):
     report = check(cli, ws, 1)
     hit, = [f for f in report["findings"] if f["kind"] == "call"]
     assert "wire-b/lib/wire" in hit["source"] and "wire-a" not in hit["source"], hit
+    # Excluded dependencies have no workspace facts. Match the loaded
+    # artifact for the receiver, direct call and producing macro.
+    body = body.replace("members", "exclude")
+    manifest.write_text(body)
+    (ws / "cratelens.toml").write_text(CALL.replace("demo::blocked", 'demo::blocked","wire::blocked'))
+    source = ws / "src/lib.rs"
+    source.write_text(source.read_text() + "\npub fn call() { wire::blocked(); wire::send!(); }")
+    old = approve(cli, ws)
+    assert len(old) == 3 and all("external/wire-a/lib/wire" in str(g["key"]) for g in old), old
+    assert all(str(ws) not in str(g) for g in old)
+    manifest.write_text(body.replace('package="wire-a",path="wire-a"', 'package="wire-b",path="wire-b"'))
+    changed = check(cli, ws, 1)
+    hits = [c for c in changed["waiver_counts"] if c["open"]]
+    assert len(hits) == 3 and all("external/wire-b/lib/wire" in str(c["key"]) for c in hits), hits
+    assert sum(f["kind"] == "unused_allow" for f in changed["findings"]) == 3
     manifest.write_text(PACKAGE)
 
 
@@ -233,10 +287,33 @@ def migration(ws, cli):
     assert check(cli, ws, 3, "--base", old)["configuration_errors"]
 
 
+def first_cycle(ws, cli):
+    source = ws / "src/lib.rs"
+    code = """pub mod a {
+        pub use crate::b::f;
+        pub fn new_site() {}
+    }
+    pub mod b { pub fn f() { crate::a::new_site(); } }
+    """
+    source.write_text(code)
+    assert not (ws / "cratelens.toml").exists()
+    draft = reviewed(subprocess.check_output([cli, "init"], cwd=ws).decode())
+    grants = tomllib.loads(draft)["waivers"]
+    assert sorted(g["count"] for g in grants) == [1, 1], grants
+    (ws / "cratelens.toml").write_bytes(draft.encode())
+    assert not check(cli, ws, 0)["findings"]
+    source.write_text(code.replace("fn new_site() {}", "fn new_site() { crate::b::f(); }"))
+    excess, = [c for c in check(cli, ws, 1)["waiver_counts"] if c["open"]]
+    assert (excess["observed"], excess["allowed"], excess["open"]) == (2, 1, 1), excess
+    assert excess["key"]["source"].endswith("::demo::a") and excess["key"]["target"].endswith("::demo::b")
+
+
 def verify(ws: Path, cli):
     (ws / "src").mkdir(parents=True)
     (ws / "Cargo.toml").write_text(PACKAGE)
+    first_cycle(ws, cli)
     receivers(ws, cli)
+    categories(ws, cli)
     siblings(ws, cli)
     migration(ws, cli)
     nested(ws, cli)

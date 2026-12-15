@@ -120,7 +120,7 @@ pub(crate) fn declaration(tcx: TyCtxt<'_>, id: DefId) -> Option<Declaration> {
     // A macro can generate several siblings. Each reachable declaration
     // uses its producer, including names supplied at the invocation.
     let mut generated_by = Vec::new();
-    if candidate {
+    if candidate || kind == DefKind::Use {
         for span in [
             tcx.def_span(id),
             tcx.hir_span_with_body(tcx.local_def_id_to_hir_id(local)),

@@ -61,12 +61,66 @@ def consumers(top, check):
     found = [f["paths"]["source"].rsplit("::", 1)[1] for f in report["findings"]
              if f["kind"] == "unreferenced"]
     assert sorted(found) == ["hidden", "ignored", "unrelated"], found
+    code.write_text(PUBLIC.replace("Choice::One", "Choice::*"))
+    subprocess.run(["cargo", "check", "--offline", "--quiet", "--target-dir", top / "build"],
+                   cwd=other, check=True)
+    assert check(ws, 1)["findings"] == report["findings"]
     code.write_text(PUBLIC.replace("pub data:", "data:").replace(
         "pub fn holder() -> hidden::Holder { hidden::Holder { data: hidden::Nested } }",
         "pub fn holder() -> hidden::Holder { hidden::new() }").replace(
         "mod hidden {", "mod hidden { pub fn new() -> Holder { Holder { data: Nested } }"))
     report = check(ws, 1)
     assert any(f["paths"]["source"].endswith("::read") for f in report["findings"]), report
+
+
+def outputs(top, check):
+    ws = top / "outputs"
+    code, policy = library(ws)
+    code.write_text("""mod private {
+        pub struct Item;
+        impl Item { pub fn inspect(self) {} }
+        pub struct Async;
+        impl Async { pub fn inspect(self) {} }
+        pub struct Nested;
+        impl Nested { pub fn inspect(self) {} }
+        pub struct Hidden;
+        impl Hidden { pub fn internal(self) {} }
+        impl core::fmt::Debug for Hidden {
+            fn fmt(&self, _: &mut core::fmt::Formatter) -> core::fmt::Result { Ok(()) }
+        }
+    }
+    pub async fn fetch() -> private::Async { private::Async }
+    pub fn items() -> impl Iterator<Item=private::Item> { [private::Item].into_iter() }
+    pub fn nested() -> impl Iterator<Item=impl Iterator<Item=private::Nested>> {
+        [ [private::Nested].into_iter() ].into_iter()
+    }
+    pub fn secret() -> impl core::fmt::Debug { private::Hidden }
+    """)
+    client = top / "client"
+    (client / "src").mkdir(parents=True)
+    (client / "Cargo.toml").write_text(
+        '[package]\nname="client"\nversion="0.1.0"\nedition="2021"\n'
+        '[dependencies]\nexample={path="../outputs"}\n')
+    caller = client / "src/lib.rs"
+    caller.write_text("pub async fn run(){ example::fetch().await.inspect(); "
+                      "example::items().next().unwrap().inspect(); "
+                      "example::nested().next().unwrap().next().unwrap().inspect(); }")
+    cmd = ["cargo", "check", "--quiet", "--offline", "--target-dir", top / "build"]
+    subprocess.run(cmd, cwd=client, check=True)
+    caller.write_text("pub fn run() { example::secret().internal(); }")
+    denied = subprocess.run(cmd, cwd=client, capture_output=True)
+    assert denied.returncode and b"E0599" in denied.stderr, denied.stderr
+    policy.write_text(GATE + 'include_tests=false\n')
+    report = check(ws, 1)
+    hidden, = report["findings"]
+    assert hidden["paths"]["source"].endswith("::internal") and "private::Hidden " in hidden["target"], hidden
+    policy.write_text('version=1\n[[rules.public_api_forbid]]\nid="outputs"\ncrate="example"\n'
+                      'include_doc_hidden=true\nforbid_types=["example::private::**"]\n')
+    hits = check(ws, 1)["findings"]
+    expected = {"fetch": "Async", "items": "Item", "nested": "Nested"}
+    expected.update({f"private::{ty}::inspect": ty for ty in list(expected.values())})
+    assert sorted((f["paths"]["source"], f["paths"]["target"]) for f in hits) == sorted(
+        ("example::" + source, "example::private::" + target) for source, target in expected.items()), hits
 
 
 def owners(ws, check):
@@ -88,6 +142,14 @@ make!();
         report = check(ws, expected)
         hits = [f for f in report["findings"] if f["kind"] == "unreferenced"]
         assert len(hits) == expected and all("::work" in f["target"] for f in hits), hits
+    policy.write_text(GATE + 'from="example::Same::work"\n')
+    code.write_text("""#[cfg(test)] struct Same;
+#[cfg(not(test))] enum Same {}
+impl Same { fn work() {} }
+#[test] fn live(){ Same::work(); }
+""")
+    hit, = check(ws, 1)["findings"]
+    assert "enum example::Same" in hit["target"], hit
     code.write_text("""macro_rules! create { ($name:ident) => { fn $name() {} } }
 create!(active);
 macro_rules! unused { () => { fn spare() {} } }
@@ -97,6 +159,36 @@ unused!();
     policy.write_text(GATE)
     report = check(ws, 1)
     assert sorted(f["target"] for f in report["findings"]) == ["example::spare", "example::unused"]
+
+
+def sources(ws, check):
+    code, policy = library(ws)
+    code.write_text("""mod inner { pub fn called() {} }
+macro_rules! exported { () => { pub use crate::inner::called; } }
+exported!();
+""")
+    policy.write_text(GATE)
+    assert not check(ws, 0)["findings"]
+    code.write_text(code.read_text().replace("inner::called;", "inner::called as _;"))
+    hits = check(ws, 1)["findings"]
+    assert sorted(f["paths"]["source"] for f in hits) == ["example::exported", "example::inner::called"], hits
+
+    # Matching a written declaration at one source position within this
+    # analysis does not prove a waiver can transfer to a later revision.
+    code.write_text("fn outer(){ fn nested() {} nested(); } #[test] fn live(){outer();}")
+    assert not check(ws, 0)["findings"]
+    policy.write_text(GATE + "include_tests=false\n")
+    hits = check(ws, 1)["findings"]
+    assert sorted(f["paths"]["source"] for f in hits) == ["example::outer", "example::outer::nested"], hits
+    assert any(f["source"].startswith("unproven:rust1[") for f in hits)
+    (ws / "src/group.rs").write_text("pub fn outer(){ fn nested() {} nested(); }")
+    code.write_text("""#[cfg(test)] #[path="group.rs"] mod a;
+#[cfg(not(test))] #[path="group.rs"] mod b;
+#[test] fn live(){a::outer();}
+""")
+    policy.write_text(GATE)
+    hits = check(ws, 1)["findings"]
+    assert sorted(f["paths"]["source"] for f in hits) == ["example::b::outer", "example::b::outer::nested"], hits
 
 
 def derive(ws, check):
@@ -133,6 +225,8 @@ def verify(cli, check):
     with tempfile.TemporaryDirectory(prefix="cratelens usage owners ") as tmp:
         top = Path(tmp)
         consumers(top, check)
+        outputs(top, check)
+        sources(top / "sources", check)
         owners(top / "identity", check)
         uncertain(top / "ambiguous", cli, check)
 

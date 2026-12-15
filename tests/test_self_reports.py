@@ -1,6 +1,7 @@
 """Exercise the self-check handoff without compiling additional workspaces."""
 
 from pathlib import Path
+import copy
 import hashlib
 import json
 import os
@@ -29,6 +30,8 @@ class SelfReports(unittest.TestCase):
         if negative:
             report["findings"][0]["kind"] = "call"
         report["policy_snapshot"]["waivers"] = []
+        selector = {"kind": "forbid", "settings": {"id": "sample", "from": "demo::**", "to": ["std::fs::**"]}}
+        report["policy_snapshot"]["rules"]["sample"] = selector
         report.update(rule_ids=["sample"], analysis_scope="selected only", waiver_counts=[])
         run = report["execution"]
         run["configuration"].update(requested_features=[], all_features=False, no_default_features=False)
@@ -52,7 +55,8 @@ class SelfReports(unittest.TestCase):
         sarif["runs"][0]["properties"]["jsonSha256"] = hashlib.sha256(json.dumps(report).encode()).hexdigest()
         data = [report, md, sarif]
         policy = {**report["policy_snapshot"], "rules": {
-            key: {"kind": "forbid"} for key in expected_ids or {"sample"}}}
+            key: copy.deepcopy(selector) if key == "sample" else {"kind": "forbid"}
+            for key in expected_ids or {"sample"}}}
         change(data)
         raw = b"native diagnostic\n"
 
@@ -136,7 +140,7 @@ class SelfReports(unittest.TestCase):
     def test_same_rule_name_cannot_hide_a_changed_selector(self):
         def weaken(data):
             doc, _, sarif = data
-            doc["policy_snapshot"]["rules"]["sample"]["to"] = ["std::fs::read"]
+            doc["policy_snapshot"]["rules"]["sample"]["settings"]["to"] = ["std::fs::read"]
             sarif["runs"][0]["properties"]["jsonSha256"] = hashlib.sha256(json.dumps(doc).encode()).hexdigest()
 
         with self.assertRaisesRegex(AssertionError, "Control policy differs"):

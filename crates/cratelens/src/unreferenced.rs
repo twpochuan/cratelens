@@ -201,7 +201,9 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
             }
         } else if r.kind == "usage_export" {
             let module = (source.0, r.module_index);
-            exposed.entry(module).or_default().insert(target);
+            // A macro may contribute the export itself, even when it
+            // did not generate the declaration being exported.
+            exposed.entry(module).or_default().extend([source, target]);
             exports.push((module, target, &r.source));
         } else if matches!(r.kind.as_str(), "api" | "api_hidden" | "usage_field") {
             exposed.entry(source).or_default().insert(target);
@@ -249,7 +251,17 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
         };
         let used = reached.contains(&node);
         let selected = selects(&rule.from, reference);
-        if reference.target_key == Identity::Unproven {
+        // An ordinary nested function has a unique name and location in
+        // this checkout. It can be reached from another build even though
+        // its block is not stable enough to carry a waiver across edits.
+        let written_function = reference.categories.1 == "fn"
+            && reference.origin_unit.is_none()
+            && !reference.target.contains(['#', '{'])
+            && reference
+                .usage
+                .as_ref()
+                .is_some_and(|d| d.generated_by.is_empty());
+        if reference.target_key == Identity::Unproven && !written_function {
             // Group by stable owner scope and leaf. An impl ordinal may
             // shift or be reused by another item at the same call site.
             let leaf = reference.target.rsplit("::").next().unwrap_or("");

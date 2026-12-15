@@ -26,6 +26,7 @@ struct Unit {
     compiler_id: &'static str,
     host: &'static str,
     refs: Vec<Reference>,
+    dependencies: BTreeMap<String, Vec<PathBuf>>,
     ambiguous_templates: BTreeSet<u64>,
     unattributed_references: usize,
     inactive_items: BTreeSet<(String, usize, usize, &'static str)>,
@@ -141,6 +142,25 @@ impl Callbacks for Capture {
             compiler_id: env!("CRATELENS_RUSTC_COMMIT"),
             host: env!("CRATELENS_RUSTC_HOST"),
             refs: collector.references,
+            // Only the CLI can map these compiler-local identities to
+            // Cargo packages. Keep artifact paths inside the private run.
+            dependencies: tcx
+                .crates(())
+                .iter()
+                .filter_map(|&krate| {
+                    let paths = tcx.used_crate_source(krate);
+                    if paths
+                        .paths()
+                        .any(|path| path.starts_with(tcx.sess.opts.sysroot.path()))
+                    {
+                        return None;
+                    }
+                    Some((
+                        format!("{:?}", tcx.stable_crate_id(krate)),
+                        paths.paths().cloned().collect(),
+                    ))
+                })
+                .collect(),
             ambiguous_templates: std::mem::take(&mut self.sites.ambiguous),
             unattributed_references: collector.unattributed + missing_macros.len(),
             unmatched_macro: missing_macros

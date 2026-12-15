@@ -80,10 +80,23 @@ impl<'tcx> Names<'tcx> {
             .map(|&k| tcx.crate_name(k))
             .filter(|&name| !seen.insert(name))
             .collect();
+        // A macro_rules definition can shadow an earlier one in the
+        // same module. Even the first, unsuffixed name is ambiguous.
+        let mut macros = HashMap::new();
+        let mut known = HashMap::new();
+        for id in tcx.hir_crate_items(()).definitions() {
+            if matches!(tcx.def_kind(id), DefKind::Macro(..))
+                && let Some(name) = tcx.opt_item_name(id.to_def_id())
+                && let Some(other) = macros.insert((tcx.parent(id.to_def_id()), name), id)
+            {
+                known.insert(other.to_def_id(), Identity::Unproven);
+                known.insert(id.to_def_id(), Identity::Unproven);
+            }
+        }
         Self {
             tcx,
             duplicates,
-            known: HashMap::new(),
+            known,
         }
     }
 
@@ -260,6 +273,8 @@ impl<'tcx> Shape<'_, 'tcx> {
                 self.units.push(unit);
             }
         }
+        self.push(category(tcx.def_kind(id)))?;
+        self.push(" ")?;
         self.push(&self.names.named(id)?)
     }
 

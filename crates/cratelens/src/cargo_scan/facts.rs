@@ -1,9 +1,10 @@
 use super::build::{Artifact, Build, Package};
 use super::unit::{Pool, Unit, load, trusted_inputs};
-use crate::judge::Reference;
+use crate::judge::{Identity, Reference};
 use crate::launcher::Toolchain;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 #[derive(Default)]
 pub(crate) struct Scan {
@@ -132,6 +133,74 @@ fn escape(name: &str) -> String {
         .replace(']', "%5D")
 }
 
+fn scope(package: &str, artifact: &Artifact) -> String {
+    format!(
+        "{}/{}/{}",
+        escape(package),
+        artifact.target.kind.join(","),
+        escape(&artifact.target.name)
+    )
+}
+
+// Cargo package IDs are opaque and can include checkout paths. Join
+// rustc's actual dependency files to Cargo outputs within this run.
+fn dependencies(
+    artifacts: &[Artifact],
+    inputs: &BTreeMap<String, BTreeSet<PathBuf>>,
+    owners: &mut BTreeMap<String, Rc<str>>,
+) {
+    let mut by_path = BTreeMap::<_, Vec<_>>::new();
+    for (id, paths) in inputs {
+        if !owners.contains_key(id) {
+            for path in paths {
+                if let Ok(file) = crate::workspace_paths::canonical(path) {
+                    by_path.entry(file).or_default().push(id);
+                }
+            }
+        }
+    }
+    let mut matches = BTreeMap::<_, BTreeSet<_>>::new();
+    let mut packages = BTreeMap::<String, BTreeSet<_>>::new();
+    for artifact in artifacts {
+        let ids: BTreeSet<_> = artifact
+            .filenames
+            .iter()
+            .filter_map(|path| crate::workspace_paths::canonical(path).ok())
+            .filter_map(|path| by_path.get(&path))
+            .flatten()
+            .copied()
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let name = std::fs::read_to_string(&artifact.manifest_path)
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+            .and_then(|manifest| Some(manifest.get("package")?.get("name")?.as_str()?.to_owned()));
+        let target = name.map(|n| format!("external/{}", scope(&n, artifact)));
+        if let Some(key) = &target {
+            packages
+                .entry(key.clone())
+                .or_default()
+                .insert(&artifact.package_id);
+        }
+        for id in ids {
+            matches
+                .entry(id)
+                .or_default()
+                .insert((&artifact.package_id, target.clone()));
+        }
+    }
+    for (id, candidates) in matches {
+        if candidates.len() == 1
+            && let Some((_, Some(key))) = candidates.into_iter().next()
+            && packages[&key].len() == 1
+        {
+            owners.insert(id.clone(), key.into());
+        }
+    }
+}
+
 pub(super) fn reconcile(
     build: Build,
     packages: &BTreeMap<String, Package>,
@@ -150,7 +219,8 @@ pub(super) fn reconcile(
         crate::workspace_paths::canonical(build_dir).unwrap_or_else(|_| build_dir.to_owned());
     let mut seen = BTreeSet::new();
     let mut active_features = BTreeMap::<&str, BTreeSet<&str>>::new();
-    let mut owners = BTreeMap::<String, std::rc::Rc<str>>::new();
+    let mut owners = BTreeMap::<String, Rc<str>>::new();
+    let mut inputs = BTreeMap::<String, BTreeSet<PathBuf>>::new();
     let mut observations = Vec::new();
     let mut ambiguous = BTreeMap::<u64, String>::new();
     for artifact in &build.artifacts {
@@ -239,12 +309,7 @@ pub(super) fn reconcile(
                     // Test harnesses and normal builds of the same Cargo
                     // target share approvals. Sibling targets never do.
                     if let Some(first) = unit.refs.first() {
-                        let logical = format!(
-                            "{}/{}/{}",
-                            escape(&package.name),
-                            target.kind.join(","),
-                            escape(&target.name)
-                        );
+                        let logical = scope(&package.name, artifact);
                         if owners.get(&first.unit).is_some_and(|old| **old != logical)
                             || unit.refs.iter().any(|r| r.unit != first.unit)
                         {
@@ -254,6 +319,9 @@ pub(super) fn reconcile(
                             continue;
                         }
                         owners.insert(first.unit.clone(), logical.into());
+                    }
+                    for (id, paths) in unit.dependencies {
+                        inputs.entry(id).or_default().extend(paths);
                     }
                     let start = scan.refs.len();
                     scan.refs.extend(unit.refs);
@@ -270,7 +338,17 @@ pub(super) fn reconcile(
         }
         scan.units.push(label);
     }
+    dependencies(&build.artifacts, &inputs, &mut owners);
     for r in &mut scan.refs {
+        if inputs.contains_key(&r.target_unit) && !owners.contains_key(&r.target_unit) {
+            r.target_key = Identity::Unproven;
+        }
+        if r.origin_unit
+            .as_ref()
+            .is_some_and(|id| inputs.contains_key(id) && !owners.contains_key(id))
+        {
+            r.origin_key = Identity::Unproven;
+        }
         r.source_key.qualify(&owners);
         r.target_key.qualify(&owners);
         r.origin_key.qualify(&owners);

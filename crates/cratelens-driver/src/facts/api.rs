@@ -3,9 +3,61 @@ use crate::symbols::{api_kind, definition_path};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::{self as hir, HirId, ItemKind};
-use rustc_middle::ty::{self, Ty};
+use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::Span;
 use std::collections::HashSet;
+
+// Follow the bounds visible to a caller of an async or impl Trait
+// function. The hidden concrete type and the body are not public API.
+fn signature_types<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> HashSet<DefId> {
+    let mut pending = vec![ty];
+    let mut symbols = HashSet::new();
+    let mut opaque = HashSet::new();
+    while let Some(current) = pending.pop() {
+        for part in current.walk().filter_map(|arg| arg.as_type()) {
+            let target = match part.kind() {
+                ty::Adt(adt, _) => adt.did(),
+                ty::Dynamic(predicates, _) => {
+                    let Some(principal) = predicates.principal() else {
+                        continue;
+                    };
+                    principal.def_id()
+                }
+                ty::Foreign(def) => *def,
+                ty::Alias(.., alias) => {
+                    let id = crate::compiler::alias_id(alias.kind);
+                    let hidden = matches!(alias.kind, ty::AliasTyKind::Opaque { .. })
+                        || (matches!(alias.kind, ty::AliasTyKind::Projection { .. })
+                            && tcx.is_impl_trait_in_trait(id));
+                    if !hidden {
+                        symbols.insert(id);
+                        continue;
+                    }
+                    if !opaque.insert(id) {
+                        continue;
+                    }
+                    for (clause, _) in tcx.explicit_item_bounds(id).skip_binder() {
+                        match clause.kind().skip_binder() {
+                            ty::ClauseKind::Trait(p) => {
+                                let tr = p.trait_ref;
+                                if Some(tr.def_id) != tcx.lang_items().sized_trait() {
+                                    symbols.insert(tr.def_id);
+                                }
+                                pending.extend(tr.args.types().skip(1));
+                            }
+                            ty::ClauseKind::Projection(p) => pending.extend(p.term.as_type()),
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            symbols.insert(target);
+        }
+    }
+    symbols
+}
 
 impl<'tcx> Collector<'_, 'tcx> {
     fn public_name(&self, definition: LocalDefId) -> String {
@@ -45,27 +97,7 @@ impl<'tcx> Collector<'_, 'tcx> {
     }
 
     fn api_type(&mut self, id: HirId, source: &str, ty: Ty<'tcx>, span: Span, kind: &'static str) {
-        let mut symbols = HashSet::new();
-        for part in ty.walk().filter_map(|arg| arg.as_type()) {
-            match part.kind() {
-                ty::Adt(adt, _) => {
-                    symbols.insert(adt.did());
-                }
-                ty::Dynamic(predicates, _) => {
-                    if let Some(trait_ref) = predicates.principal() {
-                        symbols.insert(trait_ref.def_id());
-                    }
-                }
-                ty::Foreign(def) => {
-                    symbols.insert(*def);
-                }
-                ty::Alias(.., alias) => {
-                    symbols.insert(crate::compiler::alias_id(alias.kind));
-                }
-                _ => {}
-            }
-        }
-        for target in symbols {
+        for target in signature_types(self.tcx, ty) {
             self.api_record(id, source, target, span, kind);
         }
     }
@@ -149,7 +181,7 @@ impl<'tcx> Collector<'_, 'tcx> {
                     name.span,
                     kind,
                 ),
-                None if self.tcx.def_kind(target) == DefKind::Mod => {
+                None if matches!(self.tcx.def_kind(target), DefKind::Mod | DefKind::Enum) => {
                     for child in self.tcx.module_children_local(destination) {
                         if child.vis.is_public()
                             && crate::compiler::direct(child).and_then(|link| link.id())

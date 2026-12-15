@@ -214,7 +214,15 @@ impl Reference {
     pub(crate) fn is_dependency(&self) -> bool {
         !matches!(
             self.kind.as_str(),
-            "construct" | "module" | "definition" | "api" | "api_hidden" | "unsafe" | "ffi"
+            "construct"
+                | "module"
+                | "definition"
+                | "api"
+                | "api_hidden"
+                | "unsafe"
+                | "ffi"
+                | "usage_export"
+                | "usage_field"
         )
     }
 }
