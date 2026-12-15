@@ -187,6 +187,10 @@ class Feedback(unittest.TestCase):
     def test_bad_annotations_cannot_leave_a_partial_check(self):
         for verdict, change in (
             ("VIOLATION", lambda doc, run: run.pop("results")),
+            ("VIOLATION", lambda doc, run: run["results"].clear()),
+            ("VIOLATION", lambda doc, run: run["results"][0].update(level="warning")),
+            ("PASS", lambda doc, run: run.update(results={})),
+            ("PASS", lambda doc, run: run["invocations"][0].update(toolExecutionNotifications={})),
             ("PASS", lambda doc, run: run["results"].append({"level": "warning", "locations": None})),
         ):
             provider, writes = self.responses(verdict=verdict, change=change)

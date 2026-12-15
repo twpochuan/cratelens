@@ -165,7 +165,7 @@ def main():
         try:
             report, markdown = report_bundle.read(
                 reports, result, env["CL_FORMAT"], bool(env.get("CL_CONFIG")), selected_names)
-            if code == 0 and env.get("CL_BASE"):
+            if env.get("CL_BASE") and (code == 0 or report["comparison"] is not None):
                 base = env.get("CL_BASE_SHA") or env.get("CRATELENS_BASE_SHA")
                 if not report["comparison"] or (base and report["comparison"]["base_sha"] != base):
                     raise ValueError("Missing or mismatched comparison for the selected base")

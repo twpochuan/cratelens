@@ -38,6 +38,7 @@ class ActionInputs(unittest.TestCase):
                     doc["execution"] = {"checked_sha": None}
                 if change:
                     change(doc)
+                contents[2]["runs"][0]["results"] = [{"level": f["severity"]} for f in doc["findings"]]
                 delivery.save(reports, contents)
                 stdout = (reports / "cratelens.md").read_bytes() if env["CL_FORMAT"] == "markdown" else json.dumps(doc).encode()
                 if damage:
@@ -82,6 +83,11 @@ class ActionInputs(unittest.TestCase):
         self.invoke("check", CL_BASE="missing", expected=2)
         self.invoke("check", CL_BASE="base", CL_BASE_SHA="expected",
                     change=lambda d: d["comparison"].update(base_sha="other"), expected=2)
+
+        self.invoke("check", value="VIOLATION", status=1, CL_BASE="base", CL_BASE_SHA="expected",
+                    change=lambda d: d["comparison"].update(base_sha="other"), expected=2)
+        self.invoke("check", value="CONFIG_ERROR", status=3, CL_BASE="missing")
+        self.invoke("check", change=lambda d: d["execution"]["inputs"][0].update(file="\u00a0"))
 
     def test_delivery_requires_complete_and_consistent_current_reports(self):
         for verdict, code in (("PASS", 0), ("OBSERVED", 0), ("VIOLATION", 1),

@@ -9,6 +9,7 @@ import tempfile
 from urllib.request import urlopen
 
 from jsonschema import Draft4Validator
+from delivery import exchange_coverage
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
@@ -124,8 +125,8 @@ def portable(workspace, newline, validator):
     malformed = check(ws, "json", 3)
     error, = malformed["configuration_errors"]
     assert error.startswith("policy cratelens.toml:") and str(ws) not in error, error
-    # The native target, candidate SHA and actual read-byte hashes legitimately differ.
-    # All policy outputs except the explicitly selected scenario must have identical bytes.
+    if newline == b"\n":
+        exchange_coverage(ws, check, malformed)
     scope = report.pop("analysis_scope")
     assert "selected builds only" in scope and "inline statements" in scope
     assert run["properties"]["analysisScope"] == scope
@@ -391,8 +392,7 @@ def delivery(ws, validator):
     paired = ws / "paired"
     sarif = check(ws, "sarif", 0, "--base", base, "--report-dir", paired)
     for ext, key in (("md", "markdownSha256"), ("json", "jsonSha256")):
-        digest = hashlib.sha256((paired / f"cratelens.{ext}").read_bytes()).hexdigest()
-        assert sarif["runs"][0]["properties"][key] == digest
+        assert sarif["runs"][0]["properties"][key] == hashlib.sha256((paired / f"cratelens.{ext}").read_bytes()).hexdigest()
     assert json.loads((paired / "cratelens.sarif").read_bytes()) == sarif
     for ext in ("md", "sarif", "json"):
         output = ws / ext

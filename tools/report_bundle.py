@@ -18,7 +18,7 @@ def verify_build(execution):
     if (not isinstance(units, list) or not units or not isinstance(cfg, dict) or set(units) != set(cfg)
             or not all(present(unit) and digest(value) for unit, value in cfg.items())
             or not isinstance(inputs, list) or not inputs
-            or not all(present(row["file"]) and digest(row["sha256"]) for row in inputs)
+            or not all(isinstance(row["file"], str) and row["file"] and digest(row["sha256"]) for row in inputs)
             or not present(execution["scenario"])
             or not all(present(execution["compiler"][k]) for k in ("release", "host", "commit"))
             or not all(present(execution["configuration"][k]) for k in ("target", "profile"))):
@@ -138,11 +138,14 @@ def verify(files, code=None, require_policy=False, selected=()):
             or ("ruleIds" in props and props["ruleIds"] != report["rule_ids"])
             or props.get("waiverCounts") != report.get("waiver_counts")):
         raise ValueError("CrateLens reports disagree on the build or policy")
+    results, notices = run["results"], invocation.get("toolExecutionNotifications", [])
+    if (not isinstance(results, list) or not isinstance(notices, list)
+            or [r["level"] for r in results] != [f["severity"] for f in report["findings"]]):
+        raise ValueError("CrateLens reports disagree on the findings")
     if (type(invocation["exitCode"]) is not int or invocation["exitCode"] != code
             or invocation["executionSuccessful"] is not (code < 2)
             or props["verdict"] != verdict or props["checkedSha"] != sha
-            or (code == 0 and any(r["level"] == "error" for r in
-                                  run["results"] + invocation.get("toolExecutionNotifications", [])))
+            or (code == 0 and any(r["level"] == "error" for r in notices))
             or props["scenarios"] != report["scenarios"]
             or props["gating"] is not report["gating"] or props["comparison"] != comparison):
         raise ValueError("CrateLens reports disagree on the revision or result")
