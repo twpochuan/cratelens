@@ -19,7 +19,7 @@ pub(crate) struct WaiverResult {
 pub(crate) fn validate(waivers: &[Waiver]) -> Result<(), String> {
     let mut keys = BTreeSet::new();
     for w in waivers {
-        if crate::report::unproven(&w.key.source, &w.key.target) {
+        if crate::report::unproven(&w.key.kind, &w.key.source, &w.key.target) {
             return Err(format!(
                 "{}: this Rust owner cannot be verified or waived",
                 w.rule

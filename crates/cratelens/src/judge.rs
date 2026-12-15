@@ -7,6 +7,7 @@ use std::rc::Rc;
 pub(crate) struct Declaration {
     pub candidate: bool,
     pub derived_in: Option<u32>,
+    pub written_in: Option<(u32, String)>,
     #[serde(default)]
     pub generated_by: Vec<(String, u32)>,
     pub exposed_by: Option<u32>,
@@ -28,6 +29,7 @@ pub(crate) enum Identity {
     Plain,
     Named(String),
     Linked(Box<(String, Vec<String>)>),
+    Shadowed(String),
     Unproven,
 }
 
@@ -37,19 +39,31 @@ impl Identity {
     pub(crate) fn qualify(&mut self, owners: &BTreeMap<String, Rc<str>>) {
         if let Self::Linked(link) = self {
             let mut name = std::mem::take(&mut link.0);
+            if link.1.is_empty() || name.matches('@').count() != link.1.len() {
+                *self = Self::Unproven;
+                return;
+            }
             for id in &link.1 {
                 let Some(scope) = owners.get(id) else {
                     *self = Self::Unproven;
                     return;
                 };
+                if name.len() + scope.len() + 3 > 4096 {
+                    *self = Self::Unproven;
+                    return;
+                }
                 name.push_str(&format!("@[{scope}]"));
             }
             *self = Self::Named(name);
         }
     }
 
+    pub(crate) fn unproven(&self) -> bool {
+        matches!(self, Self::Unproven | Self::Shadowed(_))
+    }
+
     pub(crate) fn name<'a>(&'a self, raw: &'a str) -> &'a str {
-        if let Self::Named(path) = self {
+        if let Self::Named(path) | Self::Shadowed(path) = self {
             path
         } else {
             raw
@@ -109,6 +123,8 @@ pub(crate) struct Reference {
     #[serde(default)]
     pub import_leaf: Option<String>,
     #[serde(default)]
+    pub route: Vec<u32>,
+    #[serde(default)]
     pub upstream: Vec<(String, String)>,
     #[serde(default)]
     pub exports: Vec<Export>,
@@ -135,7 +151,7 @@ impl Reference {
         let Some(scope) = &self.owner else {
             return symbol.into();
         };
-        let prefix = if self.target_key == Identity::Unproven {
+        let prefix = if self.target_key.unproven() {
             "unproven:"
         } else {
             ""
@@ -177,7 +193,10 @@ impl Reference {
                 .filter(|_| self.origin_owner != self.owner),
             self.origin_key.name(&self.origin),
         );
-        if [&self.source_key, &self.target_key, &self.origin_key].contains(&&Identity::Unproven) {
+        if [&self.source_key, &self.target_key, &self.origin_key]
+            .into_iter()
+            .any(Identity::unproven)
+        {
             source.insert_str(0, "unproven:");
         }
         Finding {

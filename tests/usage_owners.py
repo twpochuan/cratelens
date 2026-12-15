@@ -28,6 +28,13 @@ mod hidden {
     pub fn ignored() {}
 }
 pub fn holder() -> hidden::Holder { hidden::Holder { data: hidden::Nested } }
+mod returns {
+    pub struct Interface;
+    impl Interface { pub fn inspect(self) {} }
+    pub trait Factory { fn get(&self) -> Interface; }
+    impl Factory for () { fn get(&self) -> Interface { Interface } }
+}
+pub fn factory() -> &'static dyn returns::Factory { &() }
 pub fn ordinary() { let _ = hidden::helper(); }
 pub use hidden::{Choice::One, Convert as _, alias as Outer, ignored as _, erased as _};
 """
@@ -53,7 +60,7 @@ def consumers(top, check):
         '[package]\nname="consumer"\nversion="0.1.0"\nedition="2021"\n'
         '[dependencies]\nexample={path="../library"}\n')
     (other / "src/main.rs").write_text(
-        'use example::*;\nfn main() { holder().data.read(); One.choose(); '
+        'use example::*;\nfn main() { holder().data.read(); factory().get().inspect(); One.choose(); '
         'number!().make().get(); Outer::exported(); }\n')
     subprocess.run(["cargo", "check", "--offline", "--quiet", "--target-dir", top / "build"],
                    cwd=other, check=True)
@@ -83,17 +90,38 @@ def outputs(top, check):
         impl Async { pub fn inspect(self) {} }
         pub struct Nested;
         impl Nested { pub fn inspect(self) {} }
+        pub struct Callback;
+        impl Callback { pub fn inspect(self) {} }
+        pub struct Argument;
+        impl Argument { pub fn inspect(self) {} }
+        pub struct Bound;
+        impl Bound { pub fn inspect(self) {} }
+        pub struct Associated;
+        impl Associated { pub fn inspect(self) {} }
+        pub struct ThroughTrait;
+        impl ThroughTrait { pub fn inspect(self) {} }
         pub struct Hidden;
         impl Hidden { pub fn internal(self) {} }
         impl core::fmt::Debug for Hidden {
             fn fmt(&self, _: &mut core::fmt::Formatter) -> core::fmt::Result { Ok(()) }
         }
     }
+    pub struct Input;
+    pub trait Gat { type Pick<T>; fn pick<T>(&self, t: T) -> Self::Pick<T>; }
+    impl Gat for () { type Pick<T> = u8; fn pick<T>(&self, _: T) -> u8 { 1 } }
+    pub fn answer() -> impl Gat<Pick<Input> = u8> {}
     pub async fn fetch() -> private::Async { private::Async }
     pub fn items() -> impl Iterator<Item=private::Item> { [private::Item].into_iter() }
     pub fn nested() -> impl Iterator<Item=impl Iterator<Item=private::Nested>> {
         [ [private::Nested].into_iter() ].into_iter()
     }
+    pub fn make(f: impl Fn(private::Callback)) { f(private::Callback) }
+    pub fn consume(_: impl Iterator<Item=private::Argument>) {}
+    pub fn generic<I>(_: I) where I: Iterator<Item=private::Bound> {}
+    pub trait Sequence { type Parts: Iterator<Item=private::Associated>; }
+    pub trait Values: Iterator<Item=private::ThroughTrait> {}
+    impl Values for std::vec::IntoIter<private::ThroughTrait> {}
+    pub fn fetch_values() -> impl Values { vec![private::ThroughTrait].into_iter() }
     pub fn secret() -> impl core::fmt::Debug { private::Hidden }
     """)
     client = top / "client"
@@ -102,8 +130,13 @@ def outputs(top, check):
         '[package]\nname="client"\nversion="0.1.0"\nedition="2021"\n'
         '[dependencies]\nexample={path="../outputs"}\n')
     caller = client / "src/lib.rs"
-    caller.write_text("pub async fn run(){ example::fetch().await.inspect(); "
+    caller.write_text("#![allow(dead_code)] pub async fn run(){ example::fetch().await.inspect(); "
+                      "use example::Gat; let _: u8 = example::answer().pick(example::Input); "
                       "example::items().next().unwrap().inspect(); "
+                      "example::make(|value| value.inspect()); "
+                      "example::consume(core::iter::empty()); example::generic(core::iter::empty()); "
+                      "example::fetch_values().next().unwrap().inspect(); "
+                      "fn generic<T:example::Sequence>(mut x:T::Parts){x.next().unwrap().inspect();} "
                       "example::nested().next().unwrap().next().unwrap().inspect(); }")
     cmd = ["cargo", "check", "--quiet", "--offline", "--target-dir", top / "build"]
     subprocess.run(cmd, cwd=client, check=True)
@@ -115,12 +148,15 @@ def outputs(top, check):
     hidden, = report["findings"]
     assert hidden["paths"]["source"].endswith("::internal") and "private::Hidden " in hidden["target"], hidden
     policy.write_text('version=1\n[[rules.public_api_forbid]]\nid="outputs"\ncrate="example"\n'
-                      'include_doc_hidden=true\nforbid_types=["example::private::**"]\n')
+                      'include_doc_hidden=true\nforbid_types=["example::private::**","example::Input"]\n')
     hits = check(ws, 1)["findings"]
     expected = {"fetch": "Async", "items": "Item", "nested": "Nested"}
+    expected.update({"Values": "ThroughTrait", "Sequence::Parts": "Associated",
+                     "make": "Callback", "consume": "Argument", "generic": "Bound"})
     expected.update({f"private::{ty}::inspect": ty for ty in list(expected.values())})
     assert sorted((f["paths"]["source"], f["paths"]["target"]) for f in hits) == sorted(
-        ("example::" + source, "example::private::" + target) for source, target in expected.items()), hits
+        [("example::" + source, "example::private::" + target) for source, target in expected.items()]
+        + [("example::answer", "example::Input")]), hits
 
 
 def owners(ws, check):
@@ -138,10 +174,17 @@ macro_rules! make {{ () => {{
 make!();
 #[test] fn live() {{ W::<{ty}>::work(); }}
 """)
-        expected = int(ty != other)
-        report = check(ws, expected)
-        hits = [f for f in report["findings"] if f["kind"] == "unreferenced"]
-        assert len(hits) == expected and all("::work" in f["target"] for f in hits), hits
+        # Distinct templates are distinct declarations, even for identical receivers.
+        hit, = check(ws, 1)["findings"]
+        assert hit["kind"] == "unreferenced" and "::work" in hit["target"], hit
+    code.write_text("""trait A {}
+struct W<T: ?Sized>(Box<T>);
+#[cfg(test)] impl W<i32> { fn pad() {} }
+macro_rules! make { () => { impl W<dyn A> { fn work() {} } } }
+make!();
+#[test] fn live() { W::<dyn A>::work(); }
+""")
+    assert not check(ws, 0)["findings"]
     policy.write_text(GATE + 'from="example::Same::work"\n')
     code.write_text("""#[cfg(test)] struct Same;
 #[cfg(not(test))] enum Same {}
@@ -173,6 +216,24 @@ exported!();
     hits = check(ws, 1)["findings"]
     assert sorted(f["paths"]["source"] for f in hits) == ["example::exported", "example::inner::called"], hits
 
+    # A named sibling must not make an anonymous type accessible.
+    code.write_text("""mod private {
+    pub fn entry() {}
+    pub struct Item;
+    impl Item { pub fn read(&self) {} }
+    pub type Alias = Item;
+}
+pub use private::{Alias as _, Item as _, entry};
+""")
+    hits = check(ws, 1)["findings"]
+    assert sorted(f["paths"]["source"].split("::")[-1] for f in hits) == ["Alias", "Item", "read"], hits
+
+    code.write_text(code.read_text().replace("Alias as _, Item as _, entry", "entry, Alias as _, Item as _"))
+    assert sorted(f["paths"]["source"].split("::")[-1] for f in check(ws, 1)["findings"]) == [
+        "Alias", "Item", "read"]
+    code.write_text(code.read_text().replace("Alias as _", "Alias as Named"))
+    assert not check(ws, 0)["findings"]
+
     # Matching a written declaration at one source position within this
     # analysis does not prove a waiver can transfer to a later revision.
     code.write_text("fn outer(){ fn nested() {} nested(); } #[test] fn live(){outer();}")
@@ -189,6 +250,43 @@ exported!();
     policy.write_text(GATE)
     hits = check(ws, 1)["findings"]
     assert sorted(f["paths"]["source"] for f in hits) == ["example::b::outer", "example::b::outer::nested"], hits
+
+
+def local_items(ws, cli, check):
+    code, policy = library(ws)
+    policy.write_text(GATE)
+    code.write_text("""pub struct Host;
+impl Host {
+    pub fn outer() {
+        const LIMIT: usize = 1;
+        type Units = usize;
+        struct Marker;
+        impl Marker { fn read() -> Units { fn number() -> Units { LIMIT } number() } }
+        let _ = Marker::read();
+    }
+}
+fn test_only() {
+    #[cfg(test)] { fn inner() {} inner(); }
+    { fn inner() {} inner(); }
+}
+#[test] fn live() { test_only(); }
+""")
+    assert not check(ws, 0)["findings"]
+    assert subprocess.check_output([cli, "init"], cwd=ws)
+    code.write_text(code.read_text().replace("inner(); }\n}", "}\n}"))
+    unused, = check(ws, 1)["findings"]
+    assert unused["source"].startswith("unproven:rust1[") and unused["location"]["line"] == 13, unused
+
+    # Identical spelling and coordinates do not prove the same parent.
+    code.write_text("""struct Holder<T>(T);
+#[cfg(test)] type Other = u8;
+#[cfg(not(test))] type Other = u16;
+impl Holder<Other> { fn outer(){ fn local() {} local(); } }
+#[test] fn call() { Holder::<u8>::outer(); }
+""")
+    policy.write_text(GATE + 'roots=["example::Other"]\n')
+    hits = check(ws, 1)["findings"]
+    assert len(hits) == 2 and any(f["paths"]["source"].endswith("::local") for f in hits), hits
 
 
 def derive(ws, check):
@@ -227,8 +325,47 @@ def verify(cli, check):
         consumers(top, check)
         outputs(top, check)
         sources(top / "sources", check)
+        local_items(top / "locals", cli, check)
+        alternatives(top / "alternatives", cli, check)
         owners(top / "identity", check)
         uncertain(top / "ambiguous", cli, check)
+
+
+def alternatives(ws, cli, check):
+    code, policy = library(ws, publish=False)
+    policy.write_text(GATE + 'from="example::task"\n')
+    for name in ["task", "$name"]:
+        common = "macro_rules! make { ($name:ident) => { fn " + name + "() {} } } make!(task);"
+        code.write_text(common)
+        draft = reviewed(subprocess.check_output([cli, "init"], cwd=ws).decode())
+        grant, = tomllib.loads(draft)["waivers"]
+        assert grant["count"] == 1
+        policy.write_bytes(draft.encode())
+        assert not check(ws, 0, "--strict-waivers")["findings"]
+        split = common.replace("fn " + name + "() {}",
+                               "#[cfg(test)] fn " + name + "() {} #[cfg(not(test))] fn " + name + "(_:u32) {}")
+        code.write_text(split)
+        count, = check(ws, 1, "--strict-waivers")["waiver_counts"]
+        assert (count["observed"], count["allowed"], count["open"]) == (2, 1, 1), count
+        policy.write_text(GATE + 'from="example::task"\n')
+        live = " #[test] fn live(){task();}"
+        code.write_text(split + live)
+        finding, = check(ws, 1)["findings"]
+        assert finding["paths"]["source"] == "example::task"
+        code.write_text(common + live)
+        assert not check(ws, 0)["findings"]
+
+    for body, missing in [
+        ("macro_rules! make {($($c:meta),+)=>{ $(#[cfg($c)] fn task() {})+ }} "
+         "make!(test,not(test));", 1),
+        ("macro_rules! emit {($n:ident)=>{fn $n(){}}} "
+         "macro_rules! make {($n:ident)=>{#[cfg(test)] emit!($n); #[cfg(not(test))] emit!($n); }} "
+         "make!(task);", 1),
+        ("macro_rules! make {()=>{#[cfg_attr(test,allow(dead_code))] fn task(){} }} make!();", 0),
+        ('macro_rules! make {()=>{fn task(){ #[cfg(test)] println!("trace"); }}} make!();', 0),
+    ]:
+        code.write_text(body + live)
+        assert len(check(ws, missing)["findings"]) == missing
 
 
 def uncertain(ws, cli, check):

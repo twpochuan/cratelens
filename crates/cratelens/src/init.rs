@@ -104,7 +104,7 @@ pub(crate) fn draft(
     let mut suggestions = BTreeMap::new();
     let mut skipped = false;
     for w in &new_waivers {
-        if crate::report::unproven(&w.key.source, &w.key.target) {
+        if crate::report::unproven(&w.key.kind, &w.key.source, &w.key.target) {
             skipped = true;
             continue;
         }

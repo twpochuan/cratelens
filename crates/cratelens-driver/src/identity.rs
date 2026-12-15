@@ -4,9 +4,8 @@ use crate::symbols::definition_path;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LOCAL_CRATE};
 use rustc_middle::ty::{self, GenericArgKind, Ty, TyCtxt};
-use rustc_span::Symbol;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[derive(Clone, Default, Serialize, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Identity {
@@ -14,6 +13,7 @@ pub(crate) enum Identity {
     Plain,
     Named(String),
     Linked(Box<(String, Vec<String>)>),
+    Shadowed(String),
     Unproven,
 }
 
@@ -32,7 +32,7 @@ impl Identity {
                     link.1.clone(),
                 )));
             }
-            Self::Unproven => return Self::Unproven,
+            Self::Shadowed(_) | Self::Unproven => return Self::Unproven,
         };
         Self::Named(format!("{owner}::{{use {label}}}"))
     }
@@ -67,19 +67,11 @@ pub(crate) fn category(kind: DefKind) -> &'static str {
 
 pub(crate) struct Names<'tcx> {
     tcx: TyCtxt<'tcx>,
-    duplicates: HashSet<Symbol>,
     known: HashMap<DefId, Identity>,
 }
 
 impl<'tcx> Names<'tcx> {
     pub fn new(tcx: TyCtxt<'tcx>) -> Self {
-        let mut seen = HashSet::new();
-        let duplicates = tcx
-            .crates(())
-            .iter()
-            .map(|&k| tcx.crate_name(k))
-            .filter(|&name| !seen.insert(name))
-            .collect();
         // A macro_rules definition can shadow an earlier one in the
         // same module. Even the first, unsuffixed name is ambiguous.
         let mut macros = HashMap::new();
@@ -89,24 +81,25 @@ impl<'tcx> Names<'tcx> {
                 && let Some(name) = tcx.opt_item_name(id.to_def_id())
                 && let Some(other) = macros.insert((tcx.parent(id.to_def_id()), name), id)
             {
-                known.insert(other.to_def_id(), Identity::Unproven);
-                known.insert(id.to_def_id(), Identity::Unproven);
+                let parent = tcx.parent(id.to_def_id());
+                let module = definition_path(tcx, parent);
+                let key = if tcx.def_kind(parent) == DefKind::Mod && !anonymous(&module) {
+                    Identity::Shadowed(format!("{module}::{name}"))
+                } else {
+                    Identity::Unproven
+                };
+                known.insert(other.to_def_id(), key.clone());
+                known.insert(id.to_def_id(), key);
             }
         }
-        Self {
-            tcx,
-            duplicates,
-            known,
-        }
+        Self { tcx, known }
     }
 
     pub fn evidence(&mut self, id: DefId, raw: &str) -> Identity {
         if let Some(key) = self.known.get(&id) {
             return key.clone();
         }
-        let result = if category(self.tcx.def_kind(id)) == "unknown"
-            || (!id.is_local() && self.duplicates.contains(&self.tcx.crate_name(id.krate)))
-        {
+        let result = if category(self.tcx.def_kind(id)) == "unknown" {
             Identity::Unproven
         } else if anonymous(raw) {
             self.declaration(id).unwrap_or(Identity::Unproven)
@@ -159,9 +152,7 @@ impl<'tcx> Names<'tcx> {
 
     fn named(&self, id: DefId) -> Option<String> {
         let name = definition_path(self.tcx, id);
-        if anonymous(&name)
-            || (!id.is_local() && self.duplicates.contains(&self.tcx.crate_name(id.krate)))
-        {
+        if anonymous(&name) {
             return None;
         }
         let name = self.scopes(id)? + &name;
@@ -269,9 +260,10 @@ impl<'tcx> Shape<'_, 'tcx> {
                 .any(|p| p.starts_with(tcx.sess.opts.sysroot.path()))
         {
             let unit = format!("{:?}", tcx.stable_crate_id(id.krate));
-            if !self.units.contains(&unit) {
-                self.units.push(unit);
-            }
+            // Preserve each occurrence, even for A,B,A versus A,B,B
+            // when both Cargo packages use the same Rust library name.
+            self.push("@")?;
+            self.units.push(unit);
         }
         self.push(category(tcx.def_kind(id)))?;
         self.push(" ")?;

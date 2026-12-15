@@ -1,11 +1,13 @@
-use super::{Collector, source_site};
-use crate::symbols::definition_path;
-use rustc_hir::def::DefKind;
+use super::{Collector, Export, source_site};
+use crate::compiler;
+use crate::symbols::{api_kind, definition_path};
+use rustc_hir::def::{DefKind, Namespace, Res};
+use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::intravisit::{self, Visitor};
 use rustc_hir::{self as hir, ExprKind, HirId, ItemKind, Node, PatKind, QPath};
 use rustc_middle::hir::nested_filter;
 use rustc_middle::ty;
-use rustc_span::Span;
+use rustc_span::{Span, kw};
 use std::collections::HashSet;
 
 impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
@@ -40,6 +42,10 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
     fn visit_item(&mut self, item: &'tcx hir::Item<'tcx>) {
         if let Some(ident) = item.kind.ident() {
             self.marker(item.hir_id(), ident.span, "definition");
+        } else if matches!(item.kind, ItemKind::Use(..)) && item.span.from_expansion() {
+            // A generated glob or group may have no identifier. Its
+            // producer matters even if the macro first emitted a private item.
+            self.marker(item.hir_id(), item.span, "definition");
         }
         if matches!(item.kind, ItemKind::Use(..)) {
             self.visit_id(item.hir_id());
@@ -268,8 +274,143 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
 }
 
 impl<'tcx> Collector<'_, 'tcx> {
+    fn referred_path(
+        &mut self,
+        path: &hir::Path<'tcx>,
+        id: HirId,
+        import: Option<(&'static str, &compiler::Import<'tcx>)>,
+    ) {
+        let Some((target, span, inferred_kind)) = self.path_target(path, id) else {
+            return;
+        };
+        let kind = import.map(|(kind, _)| kind);
+        let leaf = import.map(|(_, leaf)| leaf);
+        let prefix = leaf.map_or(&[][..], |i| i.prefix.as_slice());
+        let public = leaf.filter(|i| self.tcx.visibility(i.def).is_public());
+        let mut exports = public.map_or_else(Vec::new, |i| self.glob_members(i, target));
+        // The type and its constructor count as one nominal import, but
+        // they can reach the leaf through different globs. Store each
+        // export's own route before combining paths on the import itself.
+        let constructor = leaf.and_then(|i| i.path.res.value_ns).filter(|res| {
+            path.res.ns() == Some(Namespace::TypeNS)
+                && matches!(res, Res::Def(DefKind::Ctor(..), ctor) if self.tcx.parent(*ctor) == target)
+        });
+        let mut via = Vec::new();
+        let mut upstream = Vec::new();
+        for res in std::iter::once(path.res).chain(constructor) {
+            let selected = hir::Path {
+                span: path.span,
+                res,
+                segments: path.segments,
+            };
+            let mut links = Vec::new();
+            let mut route = HashSet::new();
+            let paths = self.provenance(&selected, prefix, id, &mut route, &mut links);
+            if let Some(public) = public {
+                self.api_import(public, res.opt_def_id().unwrap_or(target), &route);
+                let module = definition_path(self.tcx, self.tcx.parent_module(id).to_def_id());
+                let alias = match public.alias {
+                    Some(a) if a.name == kw::Underscore => None,
+                    Some(a) => Some(format!("{module}::{}", a.name)),
+                    None => Some(module), // The consumer appends the selected glob member.
+                };
+                exports.push(Export {
+                    key: self.binding_key(public.def.to_def_id(), res.ns()),
+                    paths: paths
+                        .iter()
+                        .cloned()
+                        .chain(alias)
+                        .chain([definition_path(self.tcx, self.nominal(target))])
+                        .collect(),
+                    upstream: links.clone(),
+                });
+            }
+            if res == path.res {
+                via = paths;
+                upstream = links;
+            } else {
+                via.extend(paths);
+                upstream.extend(links);
+            }
+        }
+        let prior = self.references.len();
+        self.record_resolved(id, target, span, kind.unwrap_or(inferred_kind), via);
+        if let Some(reference) = self.references.get_mut(prior) {
+            upstream.sort();
+            upstream.dedup();
+            reference.upstream = upstream;
+            if let Some(leaf) = leaf {
+                let label = leaf.label(path.res.ns());
+                reference.source_key = reference.source_key.imported(&reference.source, &label);
+                let inputs: Vec<_> = leaf
+                    .inputs()
+                    .filter(|s| !s.is_dummy())
+                    .filter_map(|s| self.paths.location(self.tcx.sess.source_map(), s))
+                    .collect();
+                reference.import_leaf = Some(format!("{label} {inputs:?}"));
+            }
+            reference.exports = exports;
+        }
+    }
+
+    fn api_import(
+        &mut self,
+        import: &crate::compiler::Import<'tcx>,
+        target: DefId,
+        route: &HashSet<LocalDefId>,
+    ) {
+        let &crate::compiler::Import {
+            id,
+            def,
+            path,
+            alias,
+            ..
+        } = import;
+        let Some(kind) = api_kind(self.tcx, def) else {
+            return;
+        };
+        // An export can be a private intermediate hop to a different
+        // public alias. Only a public destination exposes this leaf.
+        let destination = self.tcx.parent_module(id).to_local_def_id();
+        if !self.tcx.effective_visibilities(()).is_exported(destination) {
+            return;
+        }
+        let module = definition_path(self.tcx, destination.to_def_id());
+        match alias {
+            Some(name) => self.api_reexport(
+                id,
+                format!("{module}::{}", name.name),
+                target,
+                name.span,
+                kind,
+                route.iter().copied(),
+            ),
+            None if matches!(self.tcx.def_kind(target), DefKind::Mod | DefKind::Enum) => {
+                for child in self.tcx.module_children_local(destination) {
+                    if child.vis.is_public()
+                        && crate::compiler::direct(child).and_then(|link| link.id())
+                            == Some(def.to_def_id())
+                        && let Some(member) = child.res.opt_def_id()
+                    {
+                        // The glob prefix and the selected member can both come
+                        // from macros. The child carries only the latter chain.
+                        let links = self.glob_route(child, member);
+                        self.api_reexport(
+                            id,
+                            format!("{module}::{}", child.ident.name),
+                            member,
+                            path.span,
+                            kind,
+                            route.iter().copied().chain(links),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn import(&mut self, import: crate::compiler::Import<'tcx>) {
-        self.api_import(&import);
         let crate::compiler::Import { id, def, path, .. } = import;
         let kind = if self.tcx.visibility(def).is_public() {
             "reexport"

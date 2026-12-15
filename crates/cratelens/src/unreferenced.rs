@@ -1,5 +1,5 @@
 use crate::boundaries::valid_pattern;
-use crate::judge::{Identity, Reference, matches};
+use crate::judge::{Reference, matches};
 use crate::report::{Finding, Location, Severity};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,6 +61,16 @@ type Graph<'a> = BTreeMap<Node<'a>, BTreeSet<Node<'a>>>;
 pub(crate) struct ItemKey {
     name: String,
     location: Location,
+    // Separate templates within this scan, never across edits.
+    template: u64,
+}
+
+fn item_key(def: &Reference) -> ItemKey {
+    ItemKey {
+        name: def.declaration(),
+        location: def.location(),
+        template: def.occurrence.0,
+    }
 }
 
 type Candidate = (ItemKey, String, String);
@@ -69,11 +79,43 @@ type Candidate = (ItemKey, String, String);
 // other expansions. Keep each unit's actual nodes until all runs arrive.
 #[derive(Default)]
 struct Members {
+    declarations: usize,
     used: bool,
     absent: Vec<Candidate>,
 }
 
-type Site = (String, Location, u64, Option<ItemKey>);
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+enum Anchor {
+    Derived(ItemKey),
+    Written(Vec<ItemKey>),
+}
+
+type Site = (ItemKey, Option<Anchor>);
+
+// Retain the enclosing declaration chain for ordinary block items.
+// Siblings can be renumbered by cfg. Their written sites cannot move
+// during the check, but are never portable allowances.
+fn written_owner(definitions: &BTreeMap<Node<'_>, &Reference>, r: &Reference) -> Option<Anchor> {
+    let mut chain = Vec::new();
+    let mut item = r;
+    for _ in 0..32 {
+        let (parent, name) = item.usage.as_ref()?.written_in.as_ref()?;
+        if item.origin_unit.is_some() {
+            return None;
+        }
+        chain.push(ItemKey {
+            name: format!("{}:{name}", item.categories.1),
+            location: item.location(),
+            template: item.occurrence.0,
+        });
+        item = definitions.get(&(r.target_unit.as_str(), *parent))?;
+        if !item.target_key.unproven() {
+            chain.push(item_key(item));
+            return Some(Anchor::Written(chain));
+        }
+    }
+    None
+}
 
 // Only follow compiler-proven derive relations within one unit. A used
 // macro or same-site sibling does not make all its products reachable.
@@ -81,11 +123,8 @@ fn derived_owner(definitions: &BTreeMap<Node<'_>, &Reference>, r: &Reference) ->
     let mut parent = r.usage.as_ref()?.derived_in?;
     for _ in 0..32 {
         let def = definitions.get(&(r.target_unit.as_str(), parent))?;
-        if def.target_key != Identity::Unproven {
-            return Some(ItemKey {
-                name: def.declaration(),
-                location: def.location(),
-            });
+        if !def.target_key.unproven() {
+            return Some(item_key(def));
         }
         parent = def.usage.as_ref()?.derived_in?;
     }
@@ -204,6 +243,10 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
             // A macro may contribute the export itself, even when it
             // did not generate the declaration being exported.
             exposed.entry(module).or_default().extend([source, target]);
+            // Follow only the selected imports, without exposing their siblings.
+            for &link in &r.route {
+                graph.entry(source).or_default().insert((source.0, link));
+            }
             exports.push((module, target, &r.source));
         } else if matches!(r.kind.as_str(), "api" | "api_hidden" | "usage_field") {
             exposed.entry(source).or_default().insert(target);
@@ -245,39 +288,27 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
         }
     }
     for (&node, &reference) in &declarations {
-        let key = ItemKey {
-            name: reference.declaration(),
-            location: reference.location(),
-        };
+        let key = item_key(reference);
         let used = reached.contains(&node);
         let selected = selects(&rule.from, reference);
-        // An ordinary nested function has a unique name and location in
-        // this checkout. It can be reached from another build even though
-        // its block is not stable enough to carry a waiver across edits.
-        let written_function = reference.categories.1 == "fn"
-            && reference.origin_unit.is_none()
-            && !reference.target.contains(['#', '{'])
-            && reference
+        if reference.target_key.unproven() {
+            let anchor = written_owner(&declarations, reference)
+                .or_else(|| derived_owner(&declarations, reference).map(Anchor::Derived));
+            let leaf = reference
                 .usage
                 .as_ref()
-                .is_some_and(|d| d.generated_by.is_empty());
-        if reference.target_key == Identity::Unproven && !written_function {
-            // Group by stable owner scope and leaf. An impl ordinal may
-            // shift or be reused by another item at the same call site.
-            let leaf = reference.target.rsplit("::").next().unwrap_or("");
-            let name = reference.owner_path(&format!("{}:{leaf}", reference.categories.1));
-            let site = (
-                name,
-                key.location.clone(),
-                reference.occurrence.0,
-                derived_owner(&declarations, reference),
-            );
+                .and_then(|d| d.written_in.as_ref())
+                .map(|(_, name)| name.as_str())
+                .unwrap_or_else(|| reference.target.rsplit("::").next().unwrap_or(""));
+            let mut site = key.clone();
+            site.name = reference.owner_path(&format!("{}:{leaf}", reference.categories.1));
             let members = result
                 .pending
-                .entry(site)
+                .entry((site, anchor))
                 .or_default()
                 .entry(node.0.into())
                 .or_default();
+            members.declarations += 1;
             members.used |= used;
             if selected && !used {
                 members
@@ -322,11 +353,20 @@ impl Observation {
             }
         }
         let mut gaps = Vec::new();
-        for ((_, location, _, owner), units) in groups {
-            if owner.is_some_and(|key| reached.contains(&key)) {
-                continue;
-            }
+        for ((site, owner), units) in groups {
+            let location = site.location;
             let used = units.iter().filter(|(_, m)| m.used).count();
+            match owner {
+                Some(Anchor::Derived(key)) if reached.contains(&key) => continue,
+                // Match only one written item per build with the same
+                // proven owner, kind, name and location. Never grant it.
+                Some(Anchor::Written(_))
+                    if used > 0 && units.iter().all(|(_, m)| m.declarations == 1) =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
             if units
                 .iter()
                 .any(|(_, m)| !m.absent.is_empty() && used > usize::from(m.used))

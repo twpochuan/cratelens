@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 
+import public_routes
 import usage_owners
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -225,6 +226,7 @@ def main():
     os.environ.setdefault("RUSTUP_TOOLCHAIN", subprocess.check_output(
         ["rustup", "show", "active-toolchain"], cwd=ROOT, encoding="utf-8").split()[0])
     usage_owners.verify(CLI, check)
+    public_routes.verify(check)
     with tempfile.TemporaryDirectory(prefix="cratelens reexports ") as tmp:
         forwarded_glob(Path(tmp))
     with tempfile.TemporaryDirectory(prefix="cratelens usage ") as tmp:

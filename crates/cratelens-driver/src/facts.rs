@@ -55,6 +55,8 @@ pub(crate) struct Reference {
     via: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     import_leaf: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    route: Vec<u32>,
     upstream: Vec<(String, String)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     exports: Vec<Export>,
@@ -346,6 +348,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             module_index: self.tcx.parent_module(id).to_def_id().index.as_u32(),
             origin,
             import_leaf: None,
+            route: Vec::new(),
             upstream: Vec::new(),
             exports: Vec::new(),
             via,

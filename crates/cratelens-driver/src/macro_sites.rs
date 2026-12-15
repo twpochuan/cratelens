@@ -120,7 +120,8 @@ pub(crate) fn occurrence_site(tcx: TyCtxt<'_>, id: HirId, kind: &str, span: Span
         {
             expr.span
         }
-        "call" | "method" | "value" | "field" | "type" | "trait" | "import" | "reexport" => {
+        "definition" | "call" | "method" | "value" | "field" | "type" | "trait" | "import"
+        | "reexport" => {
             let node = tcx.hir_span_with_body(id);
             if kind == "call" && node.ctxt().is_root() {
                 // An expr fragment can preserve the name even on the callee.

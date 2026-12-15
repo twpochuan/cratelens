@@ -32,6 +32,10 @@ pub(crate) fn api_kind(tcx: TyCtxt<'_>, definition: LocalDefId) -> Option<&'stat
         }
     } else {
         vis.is_exported(definition)
+            || (vis.is_reachable(definition)
+                && tcx
+                    .opt_parent(definition.to_def_id())
+                    .is_some_and(|p| tcx.def_kind(p) == rustc_hir::def::DefKind::Trait))
     };
     if !exposed {
         return None;

@@ -10,12 +10,42 @@ use serde::Serialize;
 pub(crate) struct Declaration {
     pub candidate: bool,
     pub derived_in: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub written_in: Option<(u32, String)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub generated_by: Vec<(String, u32)>,
     pub exposed_by: Option<u32>,
     pub owner_type: Option<(String, u32)>,
     pub roots: Vec<&'static str>,
     pub trait_member: Option<(String, u32)>,
+}
+
+fn written_parent(tcx: TyCtxt<'_>, id: DefId) -> Option<DefId> {
+    let parent = tcx.opt_parent(id)?;
+    let kind = tcx.def_kind(parent);
+    if matches!(
+        kind,
+        DefKind::Fn | DefKind::AssocFn | DefKind::Static { .. }
+    ) || crate::compiler::constant(kind)
+    {
+        return Some(parent);
+    }
+    // A local type may have its own inherent method. Do not infer
+    // equality across specialized receivers or trait implementations.
+    if matches!(kind, DefKind::Impl { .. })
+        && tcx.def_kind(tcx.parent(parent)) != DefKind::Mod
+        && !tcx.impl_is_of_trait(parent)
+        && let rustc_middle::ty::Adt(adt, args) = tcx
+            .type_of(parent)
+            .instantiate_identity()
+            .skip_norm_wip()
+            .kind()
+        && adt.did().is_local()
+        && args.is_empty()
+    {
+        return Some(adt.did());
+    }
+    None
 }
 
 pub(crate) fn declaration(tcx: TyCtxt<'_>, id: DefId) -> Option<Declaration> {
@@ -133,7 +163,17 @@ pub(crate) fn declaration(tcx: TyCtxt<'_>, id: DefId) -> Option<Declaration> {
             }
         }
     }
+    // A written local item's position is useful within this checkout.
+    // The compiler's block ordinals cannot identify it across edits.
+    let written_in = if candidate && !span.from_expansion() && generated_by.is_empty() {
+        written_parent(tcx, id)
+            .zip(tcx.opt_item_name(id))
+            .map(|(parent, name)| (parent.index.as_u32(), name.to_string()))
+    } else {
+        None
+    };
     Some(Declaration {
+        written_in,
         generated_by,
         candidate,
         derived_in: derived_in.map(|parent| parent.index.as_u32()),

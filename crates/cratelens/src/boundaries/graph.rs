@@ -164,7 +164,7 @@ pub(super) fn cycles(
     for r in refs.iter().filter(|r| r.kind == "module") {
         units.insert(r.unit.as_str());
         let key = (r.unit.as_str(), r.target.as_str());
-        let known = r.target_key != crate::judge::Identity::Unproven;
+        let known = !r.target_key.unproven();
         modules.insert(key, known && !modules.contains_key(&key));
     }
     let endpoint = |unit: &str, path: &str, mut name: String| {

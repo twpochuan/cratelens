@@ -178,11 +178,16 @@ pub(crate) struct Coverage {
     pub exclusions: Vec<Diagnostic>,
 }
 
-// These names are useful to locate open findings but cannot bind an allowance.
-pub(crate) fn unproven(source: &str, target: &str) -> bool {
-    [source, target]
-        .iter()
-        .any(|p| p.starts_with("unproven:rust1["))
+pub(crate) fn rust_evidence(kind: &str) -> bool {
+    kind != "limits.file_lines" && !kind.starts_with("manifest.")
+}
+
+// File and package names are independent of Rust evidence generations.
+pub(crate) fn unproven(kind: &str, source: &str, target: &str) -> bool {
+    rust_evidence(kind)
+        && [source, target]
+            .iter()
+            .any(|p| p.starts_with("unproven:rust1["))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize, Serialize)]
@@ -305,8 +310,10 @@ impl Report {
             .findings
             .iter()
             .filter(|f| {
-                unproven(&f.source, &f.target)
-                    || f.edges.iter().any(|e| unproven(&e.source, &e.target))
+                unproven(&f.kind, &f.source, &f.target)
+                    || f.edges
+                        .iter()
+                        .any(|e| unproven(&f.kind, &e.source, &e.target))
             })
             .count();
         if unverified > 0 {

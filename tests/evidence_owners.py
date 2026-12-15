@@ -107,6 +107,31 @@ impl Holder<Same> { fn run() { blocked(); } }
     assert b"[[waivers]]" not in subprocess.check_output([cli, "init"], cwd=ws)
 
 
+def shadowed(ws, cli):
+    source = ws / "src/lib.rs"
+    policy = ws / "cratelens.toml"
+    policy.write_text(CALL)
+    producer = "macro_rules! send { () => { blocked() } } "
+    calls = "pub fn run(){ send!(); } "
+    extra = "#[cfg(test)] macro_rules! send { () => {} } "
+    for body, count in [(extra + producer + calls, 1), (producer + calls + extra, 1),
+                        (extra + producer + calls.replace("send!();", "send!(); send!();"), 2)]:
+        source.write_text("fn blocked(){} " + body)
+        report = check(cli, ws, 1)
+        row, = report["waiver_counts"]
+        assert row["key"]["source"].startswith("unproven:rust1["), row
+        assert row["observed"] == row["open"] == count and row["allowed"] == 0, row
+        assert b"[[waivers]]" not in subprocess.check_output([cli, "init"], cwd=ws)
+    # A namesake in an independent module cannot shadow this producer.
+    source.write_text("fn blocked(){} mod other { " + extra + "} " + producer + calls)
+    grant, = approve(cli, ws)
+    assert grant["count"] == 1
+    # Two different templates on the same call still spend two occurrences.
+    source.write_text("fn blocked(){} #[cfg(test)] " + producer + "#[cfg(not(test))] " + producer + calls)
+    row, = check(cli, ws, 1)["waiver_counts"]
+    assert (row["observed"], row["allowed"], row["open"]) == (2, 1, 1), row
+
+
 def siblings(ws, cli):
     (ws / "cratelens.toml").write_text(CALL)
     lib, binary = ws / "src/lib.rs", ws / "src/main.rs"
@@ -176,6 +201,33 @@ def nested(ws, cli):
     manifest.write_text(PACKAGE)
 
 
+def namesakes(ws, cli):
+    # The packages from nested() have the same lib target and different artifacts.
+    manifest = ws / "Cargo.toml"
+    src = ws / "src/lib.rs"
+    both = (PACKAGE + '[dependencies]\na={package="wire-a",path="wire-a"}\n'
+            '[dev-dependencies]\nb={package="wire-b",path="wire-b"}\n'
+            '[workspace]\nexclude=["wire-a","wire-b"]\n')
+    manifest.write_text(both)
+    policy = ws / "cratelens.toml"
+    policy.write_text(CALL.replace("demo::blocked", "wire::blocked"))
+    src.write_text("pub fn call(){ a::blocked(); } #[cfg(test)] pub fn other(_:b::Item){}")
+    grant, = approve(cli, ws)
+    assert grant["count"] == 1 and "external/wire-a/lib/wire" in grant["key"]["target"], grant
+    manifest.write_text(both.replace("[dev-dependencies]", ""))
+    policy.write_text(CALL)
+    code = ("fn blocked() {} struct W<T>(T); "
+            "impl W<(a::Item,b::Item,a::Item)> { pub fn f(){blocked();} }")
+    src.write_text(code)
+    grant, = approve(cli, ws)
+    src.write_text(code.replace(",a::Item)>", ",b::Item)>"))
+    changed = check(cli, ws, 1)
+    hit, = [f for f in changed["findings"] if f["kind"] == "call"]
+    assert "wire-b/lib/wire" in hit["source"] and hit["source"] != grant["key"]["source"]
+    assert sum(f["kind"] == "unused_allow" for f in changed["findings"]) == 1
+    manifest.write_text(PACKAGE)
+
+
 def exports_and_platform(ws, cli):
     src = ws / "src/lib.rs"
     policy = ws / "cratelens.toml"
@@ -223,6 +275,13 @@ def unsupported(ws, cli):
     assert b"[[waivers]]" not in proposal.stdout
     result = subprocess.run([cli, "check"], cwd=ws, capture_output=True)
     assert result.returncode == 1 and b"unverified Rust declarations: 2." in result.stdout, result.stdout
+    old = ws / "unverified.json"
+    old.write_text(json.dumps(report))
+    policy.write_text(CALL + 'reason="Reworded"\n')
+    src.write_text(src.read_text().replace("blocked();", "blocked(); blocked();"))
+    comparison = check(cli, ws, 1, "--base", old)["comparison"]
+    assert comparison["rules"] and len(comparison["counts"]) == 2
+    assert all(row["change"] == "identity_changed" for row in comparison["counts"]), comparison
     # Hand-editing an advisory label into a grant cannot make it effective.
     key = ", ".join(k + "=" + json.dumps(v) for k, v in first["key"].items())
     policy.write_text(CALL + '[[waivers]]\nrule="access"\ncount=1\nscenario=' +
@@ -282,8 +341,11 @@ def migration(ws, cli):
     reopened = check(cli, ws, 1)
     assert {f["kind"] for f in reopened["findings"]} == {"call", "unused_allow"}
     config.write_text(CALL)
-    report["rust_evidence_version"] = 999
-    old.write_text(json.dumps(report))
+    for value in [999, None, True]:
+        report["rust_evidence_version"] = value
+        old.write_text(json.dumps(report))
+        invalid = subprocess.run([cli, "diff", old, new], cwd=ws, capture_output=True)
+        assert invalid.returncode == 3, invalid
     assert check(cli, ws, 3, "--base", old)["configuration_errors"]
 
 
@@ -308,14 +370,35 @@ def first_cycle(ws, cli):
     assert excess["key"]["source"].endswith("::demo::a") and excess["key"]["target"].endswith("::demo::b")
 
 
+def file_name(ws, cli):
+    if os.name == "nt":
+        return
+    name = "unproven:rust1[test].rs"
+    (ws / name).write_text("// First line\n// Second line\n")
+    subprocess.run(["git", "init", "-q"], cwd=ws, check=True)
+    subprocess.run(["git", "add", "--", name], cwd=ws, check=True)
+    (ws / "cratelens.toml").write_text(
+        'version=1\n[[limits.files]]\npath="*.rs"\nmax_lines=1\nseverity="error"\n')
+    report = check(cli, ws, 1)
+    before = ws / "limits.json"
+    before.write_text(json.dumps(report))
+    grant, = approve(cli, ws)
+    assert grant["key"]["target"] == name, grant
+    row, = check(cli, ws, 0, "--base", before)["comparison"]["counts"]
+    assert row["change"] == "waived", row
+
+
 def verify(ws: Path, cli):
     (ws / "src").mkdir(parents=True)
     (ws / "Cargo.toml").write_text(PACKAGE)
     first_cycle(ws, cli)
     receivers(ws, cli)
     categories(ws, cli)
+    shadowed(ws, cli)
     siblings(ws, cli)
     migration(ws, cli)
     nested(ws, cli)
+    namesakes(ws, cli)
     exports_and_platform(ws, cli)
     unsupported(ws, cli)
+    file_name(ws, cli)

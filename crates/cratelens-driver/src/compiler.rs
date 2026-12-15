@@ -23,6 +23,16 @@ pub(crate) fn constant(kind: DefKind) -> bool {
     matches!(kind, DefKind::Const { .. } | DefKind::AssocConst { .. })
 }
 
+pub(crate) fn clauses<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    id: LocalDefId,
+) -> &'tcx [(ty::Clause<'tcx>, rustc_span::Span)] {
+    #[cfg(rustc_100)]
+    return tcx.explicit_clauses_of(id).clauses;
+    #[cfg(not(rustc_100))]
+    tcx.explicit_predicates_of(id).predicates
+}
+
 pub(crate) fn cfg_attr(attrs: &[hir::Attribute]) -> bool {
     #[cfg(rustc_100)]
     return hir::find_attr!(attrs, CfgAttrTrace(..));

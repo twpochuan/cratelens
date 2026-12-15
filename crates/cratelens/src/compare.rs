@@ -198,12 +198,12 @@ pub(crate) fn changes(
         let (new, after_allowed_known) = count(&b, &id);
         // A declaration can survive an upgrade. A missing observation on
         // the other side cannot prove this owner vanished or was added.
-        let identity_changed = (generations_differ
-            || crate::report::unproven(&key.source, &key.target))
-            && key.kind != "limits.file_lines"
-            && !key.kind.starts_with("manifest.")
-            && a.rules.contains_key(rule)
-            && b.rules.contains_key(rule);
+        let identity_changed = (generations_differ && crate::report::rust_evidence(&key.kind)
+            || crate::report::unproven(&key.kind, &key.source, &key.target))
+            && a.rules
+                .get(rule)
+                .zip(b.rules.get(rule))
+                .is_some_and(|(old, new)| old["kind"] == new["kind"]);
         let before_complete = complete(&a, &id) && (!identity_changed || old.0 > 0);
         let after_complete = complete(&b, &id) && (!identity_changed || new.0 > 0);
         let class = if !known {
@@ -212,14 +212,14 @@ pub(crate) fn changes(
             "rule_added"
         } else if !b.rules.contains_key(rule) && a.rules.contains_key(rule) {
             "rule_removed"
+        } else if identity_changed {
+            "identity_changed"
         } else if has_snapshots
             && a.rules.contains_key(rule)
             && b.rules.contains_key(rule)
             && a.rules.get(rule) != b.rules.get(rule)
         {
             "rule_changed"
-        } else if identity_changed {
-            "identity_changed"
         } else if !before_complete || !after_complete {
             "coverage_changed"
         } else if new.0 == old.0 && new.2 < old.2 {
