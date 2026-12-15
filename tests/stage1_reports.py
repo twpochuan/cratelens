@@ -390,8 +390,9 @@ def delivery(ws, validator):
     cfg.write_text(policy)
     paired = ws / "paired"
     sarif = check(ws, "sarif", 0, "--base", base, "--report-dir", paired)
-    digest = hashlib.sha256((paired / "cratelens.md").read_bytes()).hexdigest()
-    assert sarif["runs"][0]["properties"]["markdownSha256"] == digest
+    for ext, key in (("md", "markdownSha256"), ("json", "jsonSha256")):
+        digest = hashlib.sha256((paired / f"cratelens.{ext}").read_bytes()).hexdigest()
+        assert sarif["runs"][0]["properties"][key] == digest
     assert json.loads((paired / "cratelens.sarif").read_bytes()) == sarif
     for ext in ("md", "sarif", "json"):
         output = ws / ext

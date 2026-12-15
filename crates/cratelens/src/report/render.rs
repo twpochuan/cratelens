@@ -337,22 +337,31 @@ pub(super) fn markdown(r: &Report, mut out: impl Write) -> io::Result<()> {
     Ok(())
 }
 
+fn json(r: &Report, mut out: impl Write) -> io::Result<()> {
+    serde_json::to_writer_pretty(&mut out, r)?;
+    writeln!(out)
+}
+
 impl Report {
     pub fn write(&self, format: Format, mut writer: impl Write) -> io::Result<()> {
         match format {
             Format::Text => text(self, writer),
             Format::Markdown => markdown(self, writer),
-            Format::Json | Format::Sarif => {
-                if format == Format::Json {
-                    serde_json::to_writer_pretty(&mut writer, self)?;
-                } else {
-                    // A different policy comparison can have the same revisions and verdicts.
-                    use sha2::{Digest, Sha256};
-                    let mut hash = Sha256::new();
-                    markdown(self, &mut hash)?;
-                    let sarif = sarif::document(self, format!("{:x}", hash.finalize()));
-                    serde_json::to_writer_pretty(&mut writer, &sarif)?;
+            Format::Json => json(self, writer),
+            Format::Sarif => {
+                // Two runs can share revisions, rule IDs and verdicts while checking
+                // different selectors, coverage requirements or local inputs.
+                use sha2::{Digest, Sha256};
+                let mut hash = Sha256::new();
+                markdown(self, &mut hash)?;
+                let summary = format!("{:x}", hash.finalize_reset());
+                {
+                    let mut buffer = io::BufWriter::new(&mut hash);
+                    json(self, &mut buffer)?;
+                    buffer.flush()?;
                 }
+                let sarif = sarif::document(self, summary, format!("{:x}", hash.finalize()));
+                serde_json::to_writer_pretty(&mut writer, &sarif)?;
                 writeln!(writer)
             }
         }

@@ -1,4 +1,5 @@
 """Exercise optional Action inputs at the installer and native command boundary."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -38,7 +39,7 @@ class ActionInputs(unittest.TestCase):
                 if change:
                     change(doc)
                 delivery.save(reports, contents)
-                stdout = json.dumps(contents[0]).encode()
+                stdout = (reports / "cratelens.md").read_bytes() if env["CL_FORMAT"] == "markdown" else json.dumps(doc).encode()
                 if damage:
                     damage(reports)
             ok = subprocess.CompletedProcess([], status, stdout=stdout, stderr=b"")
@@ -96,6 +97,24 @@ class ActionInputs(unittest.TestCase):
         self.invoke("check", damage=lambda p: (p / "cratelens.md").write_text("stale"), expected=2)
         self.invoke("check", damage=lambda p: (p / "cratelens.json").write_bytes(b"{}"), expected=2)
         self.invoke("check", damage=lambda p: delivery.save(p, delivery.bundle("PASS", "other")), expected=2)
+
+    def test_markdown_stdout_does_not_verify_an_unrelated_json_file(self):
+        def stamp(folder):
+            sarif = folder / "cratelens.sarif"
+            run = json.loads(sarif.read_bytes())
+            for key, ext in (("markdownSha256", "md"), ("jsonSha256", "json")):
+                run["runs"][0]["properties"][key] = hashlib.sha256((folder / f"cratelens.{ext}").read_bytes()).hexdigest()
+            sarif.write_text(json.dumps(run))
+
+        def exchange(folder):
+            stamp(folder)
+            path = folder / "cratelens.json"
+            doc = json.loads(path.read_bytes())
+            doc["policy_snapshot"]["coverage"] = ["src/lib.rs"]
+            path.write_text(json.dumps(doc))
+
+        self.invoke("check", CL_FORMAT="markdown", damage=stamp)
+        self.invoke("check", CL_FORMAT="markdown", damage=exchange, expected=2)
 
     def test_invalid_strict_value_fails_before_any_download(self):
         for value in ("TRUE", "yes", "1", ""):

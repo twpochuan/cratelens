@@ -46,12 +46,13 @@ def annotations(sarif):
 def report_files(archive):
     with ZipFile(io.BytesIO(archive)) as bundle:
         data = {}
-        for name in ("cratelens.json", "cratelens.md", "cratelens.sarif"):
+        for key, ext in report_bundle.REPORTS.items():
+            name = f"cratelens.{ext}"
             entries = [x for x in bundle.infolist() if x.filename == name]
             if len(entries) != 1 or entries[0].file_size > 16 * 1024 * 1024:
                 raise ValueError("Missing, ambiguous or oversized review report")
-            data[name] = bundle.read(entries[0]).decode("utf-8")
-    return json.loads(data["cratelens.json"]), data["cratelens.md"], json.loads(data["cratelens.sarif"])
+            data[key] = bundle.read(entries[0])
+    return report_bundle.verify(data, require_policy=True)
 
 
 def publish(repo, run, event_pr, request=api):
@@ -69,7 +70,6 @@ def publish(repo, run, event_pr, request=api):
     raw = request(f"{prefix}/actions/artifacts/{int(artifacts[0]['id'])}/zip", binary=True)
     head, markdown, sarif = report_files(raw)
     diff = head.get("comparison") or {}
-    report_bundle.verify(head, markdown, sarif, head["exit_code"], require_policy=True)
     if head["execution"]["checked_sha"] != pr["head"]["sha"] or diff.get("base_sha") != pr["base"]["sha"]:
         raise ValueError("Review reports disagree with the pull request identities")
     if head["exit_code"] == 0 and run.get("conclusion") != "success":

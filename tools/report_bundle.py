@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 
+REPORTS = {"json": "json", "markdown": "md", "sarif": "sarif"}
 CODES = {"PASS": 0, "OBSERVED": 0, "VIOLATION": 1, "INCOMPLETE": 2, "CONFIG_ERROR": 3}
 
 
@@ -58,7 +59,8 @@ def verify_policy(report, required, selected):
 
 
 def verify_result(report, code, require_policy=False, selected=()):
-    if report["schema_version"] != 2 or report["exit_code"] != code or type(report["gating"]) is not bool:
+    if (type(report["schema_version"]) is not int or report["schema_version"] != 2
+            or report["exit_code"] != code or type(report["gating"]) is not bool):
         raise ValueError("Expected a schema 2 report matching the process status")
     gated, scenarios = report["gating"], report["scenarios"]
     findings, ids, counts = report["findings"], report["rule_ids"], report["waiver_counts"]
@@ -105,7 +107,12 @@ def verify_markdown(report, markdown):
         raise ValueError("Missing or inconsistent CrateLens comparison")
 
 
-def verify(report, markdown, sarif, code, require_policy=False, selected=()):
+def verify(files, code=None, require_policy=False, selected=()):
+    report = json.loads(files["json"])
+    markdown = files["markdown"].decode("utf-8")
+    sarif = json.loads(files["sarif"])
+    if code is None:
+        code = report["exit_code"]
     verify_result(report, code, require_policy, selected)
     verify_markdown(report, markdown)
     run, = sarif["runs"]
@@ -114,8 +121,16 @@ def verify(report, markdown, sarif, code, require_policy=False, selected=()):
     verdict = report["verdict"]
     sha = report["execution"]["checked_sha"]
     comparison = report["comparison"]
-    if "markdownSha256" in props and props["markdownSha256"] != hashlib.sha256(markdown.encode("utf-8")).hexdigest():
-        raise ValueError("CrateLens Markdown belongs to a different report")
+    if "markdownSha256" in props or "jsonSha256" in props:
+        for fmt in ("markdown", "json"):
+            if props.get(fmt + "Sha256") != hashlib.sha256(files[fmt]).hexdigest():
+                raise ValueError(f"Missing or inconsistent CrateLens {fmt} digest")
+    policy = report["policy_snapshot"] or {}
+    if not isinstance(policy, dict):
+        raise ValueError("Invalid CrateLens policy snapshot")
+    for key, field in (("requiredFiles", "coverage"), ("configuredScenarios", "scenarios")):
+        if key in props and props[key] != policy.get(field):
+            raise ValueError("CrateLens reports disagree on the configured coverage")
     # The first schema 2 releases did not include the build in SARIF.
     if (props.get("analysisScope") != report.get("analysis_scope")
             or any(props[k] != report["execution"][k] for k in ("compiler", "configuration", "units")
@@ -131,15 +146,13 @@ def verify(report, markdown, sarif, code, require_policy=False, selected=()):
             or props["scenarios"] != report["scenarios"]
             or props["gating"] is not report["gating"] or props["comparison"] != comparison):
         raise ValueError("CrateLens reports disagree on the revision or result")
+    return report, markdown, sarif
 
 
 def read(directory, process, fmt, require_policy=False, selected=()):
     files = {key: (directory / f"cratelens.{ext}").read_bytes()
-             for key, ext in (("json", "json"), ("markdown", "md"), ("sarif", "sarif"))}
-    report = json.loads(files["json"])
-    markdown = files["markdown"].decode("utf-8")
-    sarif = json.loads(files["sarif"])
-    verify(report, markdown, sarif, process.returncode, require_policy, selected)
+             for key, ext in REPORTS.items()}
+    report, markdown, sarif = verify(files, process.returncode, require_policy, selected)
     if fmt == "text":
         matches = process.stdout.partition(b"\n")[0] == report["verdict"].encode("ascii")
     else:

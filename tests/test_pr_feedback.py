@@ -96,6 +96,9 @@ class Feedback(unittest.TestCase):
         for change in (
             lambda doc, run: doc.update(gating=False),
             lambda doc, run: doc.update(schema_version=99),
+            lambda doc, run: doc.update(schema_version=2.0),
+            lambda doc, run: run["properties"].update(requiredFiles=["src/lib.rs"]),
+            lambda doc, run: run["properties"].update(configuredScenarios={"release": {}}),
             lambda doc, run: doc.update(policy_snapshot=None),
             lambda doc, run: doc.update(policy_snapshot={"scenarios": {}}),
             lambda doc, run: doc.update(rule_ids=[]),
@@ -156,11 +159,26 @@ class Feedback(unittest.TestCase):
         notice = "- New or increased waiver allowances: 1. Review each change."
 
         def stamp(doc, run):
-            run["properties"]["markdownSha256"] = hashlib.sha256((title + notice).encode()).hexdigest()
+            run["properties"].update(markdownSha256=hashlib.sha256((title + notice).encode()).hexdigest(),
+                                     jsonSha256=hashlib.sha256(json.dumps(doc).encode()).hexdigest())
 
         provider, writes = self.responses(verdict="PASS", markdown=notice, change=stamp)
         self.publish(provider, "success")
         self.assertIn(notice, writes[0][1]["body"])
+        for change in (
+            lambda doc, props: props.pop("jsonSha256"),
+            lambda doc, props: props.pop("markdownSha256"),
+            lambda doc, props: doc["policy_snapshot"].update(coverage=["src/lib.rs"]),
+            lambda doc, props: doc["policy_snapshot"]["rules"]["sample"].update(to=["demo::other"]),
+        ):
+            def exchange(doc, run):
+                stamp(doc, run)
+                change(doc, run["properties"])
+
+            provider, writes = self.responses(verdict="PASS", markdown=notice, change=exchange)
+            with self.assertRaises(ValueError):
+                self.publish(provider, "success")
+            self.assertFalse(writes)
         provider, writes = self.responses(verdict="PASS", markdown="", change=stamp)
         with self.assertRaises(ValueError):
             self.publish(provider, "success")
