@@ -29,6 +29,10 @@ pub(crate) struct Hop {
     pub target: String,
     pub count: usize,
     pub location: Location,
+    // Only internal edges need site ranks. Each entry ends at the
+    // one-based rank of its last occurrence in the union for this edge.
+    #[serde(skip)]
+    pub sites: Vec<(usize, Location)>,
 }
 
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]

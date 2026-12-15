@@ -1,9 +1,18 @@
+mod occurrences;
+mod substitutions;
+mod templates;
+
+use crate::workspace_paths::WorkspacePaths;
+pub(crate) use occurrences::Expansions;
+use occurrences::emitted_by;
 use rustc_hir::{self as hir, HirId, def_id::DefId};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::hygiene::{ExpnData, MacroKind};
 use rustc_span::{DUMMY_SP, ExpnId, ExpnKind, LocalExpnId, Span, Symbol};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use substitutions::call_chain;
+use templates::fingerprint;
 
 // The pinned compiler assigns dense, append-only local expansion IDs but has no
 // public iterator. Reserve a fully initialized end marker after analysis. Never
@@ -28,6 +37,7 @@ fn local_expansions(tcx: TyCtxt<'_>) -> impl Iterator<Item = ExpnId> {
 // in workspace templates. Do not import dependencies of external templates.
 pub(crate) fn reconcile(
     tcx: TyCtxt<'_>,
+    sites: &mut Expansions,
     seen: HashSet<ExpnId>,
     member: impl Fn(DefId) -> bool,
     mut record: impl FnMut(HirId, DefId, Span),
@@ -40,6 +50,7 @@ pub(crate) fn reconcile(
         if !matches!(expansion.kind, ExpnKind::Macro(MacroKind::Bang, _)) {
             continue;
         }
+        sites.invocation(span);
         if seen.contains(&id) {
             attributed.entry(span.ctxt()).or_default().push(span);
             continue;
@@ -83,13 +94,6 @@ pub(crate) fn reconcile(
     missing
 }
 
-fn call_chain(span: Span) -> impl Iterator<Item = Span> {
-    std::iter::successors(Some(span), |s| {
-        s.from_expansion()
-            .then(|| s.ctxt().outer_expn_data().call_site)
-    })
-}
-
 fn enclosing_body(tcx: TyCtxt<'_>, span: Span) -> Option<HirId> {
     // A template can itself declare the innermost function.
     call_chain(span).find_map(|site| {
@@ -102,48 +106,68 @@ fn enclosing_body(tcx: TyCtxt<'_>, span: Span) -> Option<HirId> {
     })
 }
 
+// Keep the identifier span for display and waiver keys. A name supplied
+// by the caller can belong to several distinct references in the template.
+pub(crate) fn occurrence_site(tcx: TyCtxt<'_>, id: HirId, kind: &str, span: Span) -> Span {
+    if !span.ctxt().is_root() {
+        return span;
+    }
+    match kind {
+        // These two call-site facts are recorded on the call itself.
+        "construct" | "ffi"
+            if let hir::Node::Expr(expr) = tcx.hir_node(id)
+                && matches!(expr.kind, hir::ExprKind::Call(..)) =>
+        {
+            expr.span
+        }
+        "call" | "method" | "value" | "field" | "type" | "trait" => {
+            let node = tcx.hir_span_with_body(id);
+            if kind == "call" && node.ctxt().is_root() {
+                // An expr fragment can preserve the name even on the callee.
+                // record_resolved already verified its parent is the call.
+                tcx.hir_span_with_body(tcx.parent_hir_id(id))
+            } else {
+                node
+            }
+        }
+        _ => span,
+    }
+}
+
 // Distinct cfg branches can share an outer call site. Identify the template
 // spans on the way out, using file offsets rather than session-global IDs.
+pub(crate) struct Identity {
+    pub template: u64,
+    pub direct: Option<u64>,
+    pub forwarded: Vec<(u64, u64)>,
+    pub conditional: Vec<(u8, u64)>,
+}
+
 pub(crate) fn template(
     tcx: TyCtxt<'_>,
     id: HirId,
     mut span: Span,
-    conditional_sites: &mut BTreeMap<u64, BTreeSet<u64>>,
-) -> u64 {
-    if span.ctxt().is_root() {
-        return 0;
-    }
+    is_macro: bool,
+    sites: &mut Expansions,
+    paths: &mut WorkspacePaths,
+) -> Identity {
+    let template_span = span;
+    let output = if is_macro {
+        call_chain(tcx.hir_span_with_body(id))
+            .find(|s| s.from_expansion() && s.ctxt().outer_expn_data().call_site == span)
+            .map(|s| s.ctxt().outer_expn())
+    } else {
+        None
+    };
     let mut hash = DefaultHasher::new();
     let map = tcx.sess.source_map();
     while !span.ctxt().is_root() {
         if !span.is_dummy() {
             let loc = map.lookup_byte_offset(span.lo());
-            (&loc.sf.name, loc.pos, span.hi() - span.lo()).hash(&mut hash);
+            hash_file(tcx, paths, span, &loc.sf, &mut hash);
+            (loc.pos, span.hi() - span.lo()).hash(&mut hash);
         }
         span = span.ctxt().outer_expn_data().call_site;
-    }
-    // In a repetition, cfg_attr can disappear without a surviving predicate.
-    // Substituted arguments identify the repetition, unless the argument
-    // itself is conditional and can change without changing the call.
-    let args = if let hir::Node::Expr(expr) = tcx.hir_node(id)
-        && let hir::ExprKind::MethodCall(_, _, args, _) = expr.kind
-    {
-        args
-    } else if let hir::Node::Expr(parent) = tcx.parent_hir_node(id)
-        && let hir::ExprKind::Call(callee, args) = parent.kind
-        && callee.hir_id == id
-    {
-        args
-    } else {
-        &[]
-    };
-    for arg in args {
-        if arg.span.ctxt().is_root()
-            && span.contains(arg.span)
-            && !hir::find_attr!(tcx.hir_attrs(arg.hir_id), CfgTrace(..) | CfgAttrTrace)
-        {
-            (arg.span.lo() - span.lo()).hash(&mut hash);
-        }
     }
     let mut optional = None;
     // Repetitions can substitute different cfg predicates at the same span.
@@ -153,6 +177,9 @@ pub(crate) fn template(
         let attrs = tcx.hir_attrs(node);
         if let Some(trace) = hir::find_attr!(attrs, CfgTrace(t) => t) {
             for (cfg, attr) in trace {
+                if output.is_some_and(|expn| emitted_by(*attr, expn)) {
+                    continue;
+                }
                 // A direct cfg spans the entire #[...] attribute. A cfg
                 // emitted by cfg_attr spans just its inner meta item.
                 if hir::find_attr!(attrs, CfgAttrTrace)
@@ -177,14 +204,62 @@ pub(crate) fn template(
             }
         }
     }
+    let loc = map.lookup_byte_offset(span.lo());
+    hash_file(tcx, paths, span, &loc.sf, &mut hash);
+    loc.pos.hash(&mut hash);
     let template = hash.finish();
+    let projection = sites.identify(tcx, id, template_span, output, &mut hash);
+    let instance = hash.finish();
+    let mut conditional = Vec::new();
     if let Some(optional) = optional {
-        let loc = map.lookup_byte_offset(span.lo());
-        (&loc.sf.name, loc.pos).hash(&mut hash);
-        conditional_sites
-            .entry(hash.finish())
-            .or_default()
-            .insert(optional.finish());
+        conditional.push((0, optional.finish()));
     }
-    template
+    let mut emitter = output;
+    if let Some((inputs, enclosing)) = projection {
+        emitter = enclosing;
+        conditional.push((1, fingerprint(&inputs)));
+    }
+    let direct = (instance != template).then_some(instance);
+    if let Some(expn) = emitter
+        && let Some(inputs) = sites.conditional.get(&expn)
+    {
+        conditional.push((2, fingerprint(inputs)));
+    }
+    let forwarded = emitter
+        .filter(|_| direct.is_some())
+        .map(|id| sites.forwarded(id))
+        .unwrap_or_default();
+    Identity {
+        template,
+        direct,
+        forwarded,
+        conditional,
+    }
+}
+
+// A template is a tie-breaker between sites at the same visible position.
+// Checking out the same sources elsewhere must not change waiver allocation.
+fn hash_file(
+    tcx: TyCtxt<'_>,
+    paths: &mut WorkspacePaths,
+    span: Span,
+    file: &rustc_span::SourceFile,
+    hash: &mut DefaultHasher,
+) {
+    // An imported relative path belongs to the producer's working directory.
+    if file.cnum == rustc_hir::def_id::LOCAL_CRATE
+        && let Some(relative) = paths.workspace_file(&file.name)
+    {
+        (
+            "workspace",
+            relative.replace(std::path::MAIN_SEPARATOR, "/"),
+        )
+            .hash(hash);
+    } else if span.from_expansion()
+        && let Some(def) = span.ctxt().outer_expn_data().macro_def_id
+    {
+        ("macro", crate::symbols::definition_path(tcx, def)).hash(hash);
+    } else {
+        ("other", file.src_hash).hash(hash);
+    }
 }

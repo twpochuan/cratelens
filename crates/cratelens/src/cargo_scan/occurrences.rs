@@ -1,0 +1,95 @@
+use crate::judge::Reference;
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+// Intersect paths only within an already matched direct identity. An
+// observation with no forwarded inputs must also participate.
+pub(super) fn reconcile(
+    references: &mut [Reference],
+    gaps: &mut Vec<String>,
+    observations: Vec<(std::ops::Range<usize>, String)>,
+    ambiguous: BTreeMap<u64, String>,
+) {
+    let mut routes = BTreeMap::<u64, BTreeSet<u64>>::new();
+    for r in references.iter() {
+        if let Some(instance) = r.substitution {
+            routes
+                .entry(instance)
+                .and_modify(|common| {
+                    common.retain(|p| {
+                        r.forwarded
+                            .binary_search_by_key(p, |&(path, _)| path)
+                            .is_ok()
+                    })
+                })
+                .or_insert_with(|| r.forwarded.iter().map(|&(path, _)| path).collect());
+        }
+    }
+    let mut prior = BTreeMap::new();
+    let mut guards = BTreeMap::<_, (BTreeSet<u64>, usize, String)>::new();
+    for (range, label) in observations {
+        let unit = range.start;
+        let refs = &mut references[range];
+        let mut local = BTreeMap::<_, BTreeSet<_>>::new();
+        for r in refs.iter_mut() {
+            let template = r.occurrence.0;
+            let instance = r.substitution.take();
+            let mut evidence = std::mem::take(&mut r.conditional)
+                .into_iter()
+                .map(|(kind, value)| ((kind, 0), value))
+                .collect::<Vec<_>>();
+            let mut forwarded = std::mem::take(&mut r.forwarded);
+            if let Some(unit_label) = ambiguous.get(&template) {
+                if prior
+                    .insert(template, unit)
+                    .is_some_and(|other| other != unit)
+                {
+                    gaps.push(format!(
+                        "driver_io_error: {unit_label}: ambiguous conditional macro substitutions across units at {}:{}:{}, showing confirmed minimum counts", r.file, r.line, r.column
+                    ));
+                }
+            } else if let Some(instance) = instance {
+                // A constant arm can erase the common path of two other
+                // observations. Retain their evidence for conflict checks.
+                forwarded.retain(|&(path, value)| {
+                    if routes[&instance].contains(&path) {
+                        true
+                    } else {
+                        evidence.push(((3, path), value));
+                        false
+                    }
+                });
+                let mut hash = DefaultHasher::new();
+                (instance, forwarded).hash(&mut hash);
+                r.occurrence.0 = hash.finish();
+            }
+            for (kind, value) in evidence {
+                local
+                    .entry((r.occurrence.0, kind, r.file.clone(), r.line, r.column))
+                    .or_default()
+                    .insert(value);
+            }
+        }
+        for (key, observed) in local {
+            let (all, largest, name) = guards.entry(key).or_default();
+            *largest = (*largest).max(observed.len());
+            all.extend(observed);
+            if name.is_empty() || label < *name {
+                name.clone_from(&label);
+            }
+        }
+        refs.sort_unstable();
+        for group in refs.chunk_by_mut(|a, b| a == b) {
+            for (rank, r) in group.iter_mut().enumerate() {
+                r.occurrence.1 = rank;
+            }
+        }
+    }
+    for ((_, _, file, line, column), (all, largest, label)) in guards {
+        if all.len() > largest {
+            gaps.push(format!(
+                "driver_io_error: {label}: incompatible conditional macro evidence across units at {file}:{line}:{column}, split the call sites and recheck"
+            ));
+        }
+    }
+}

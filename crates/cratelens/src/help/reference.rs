@@ -307,8 +307,14 @@ scenario and key must be unique together. Line numbers are display only.
 A replacement with the same identity can consume the allowance. Two static
 calls with that key yield observed=2 allowed=1 open=1. Another key or build
 needs its own review. A single expression such as Command::new("echo") can
-produce separate type and call keys. Cycles count underlying edges beyond
-the shown hops.
+produce separate type and call keys. Cycle hops and edges count sites in
+each reported cycle group. The waiver count includes each distinct site
+on that edge once across all cyclic groups in the scenario. The primary
+location points to an open edge, which can be outside the shortest cycle.
+
+Recheck keys containing compiler-generated names such as {impl#0} or
+{use#1} after reordering declarations or changing conditional builds.
+A number can move to a different definition.
 
 Run 'cratelens check --strict-waivers'. With complete applicable evidence,
 unused_allow now fails. After a fix reduce count or delete the entry at
@@ -316,9 +322,16 @@ zero and rerun. Review outside-scenario, not-applicable-on-host and
 incomplete statuses before retiring allowances. Health warnings cannot
 be waived. Review init output for newly added or increased counts.
 
-Conditional macro repetitions can look identical across builds. Even
-strict mode can undercount them. Prefer distinct call sites and verify
-the unwaived count first."#,
+When conditional macro evidence conflicts, counts may be lower bounds.
+A check returns INCOMPLETE and init withholds the draft. A forwarding
+macro or a substituted lint can look like a selector. Use a fixed
+attribute, put the guarded invocation inside a block such as
+#[cfg(test)] { log!(value); } or split the call sites, then recheck.
+
+Conditional repetitions can still look identical across builds if cfg
+removes distinguishing inputs or only nested outputs retain them. Even
+the unwaived count and init draft can be too low. Compare with the static
+calls you expect. If unsure, split the call sites or avoid a waiver."#,
     ),
     (
         "reports",

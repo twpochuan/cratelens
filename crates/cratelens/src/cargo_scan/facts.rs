@@ -140,7 +140,8 @@ pub(super) fn reconcile(
         crate::workspace_paths::canonical(build_dir).unwrap_or_else(|_| build_dir.to_owned());
     let mut seen = BTreeSet::new();
     let mut active_features = BTreeMap::<&str, BTreeSet<&str>>::new();
-    let mut guards = BTreeMap::<u64, (BTreeSet<u64>, usize, String)>::new();
+    let mut observations = Vec::new();
+    let mut ambiguous = BTreeMap::<u64, String>::new();
     for artifact in &build.artifacts {
         let Some(package) = packages.get(&artifact.package_id) else {
             continue;
@@ -215,15 +216,15 @@ pub(super) fn reconcile(
                     ));
                 }
                 if normalized && unit.refs.iter().all(valid_reference) {
-                    for (site, observed) in unit.conditional_sites {
-                        let (all, largest, name) = guards.entry(site).or_default();
-                        all.extend(&observed);
-                        *largest = (*largest).max(observed.len());
+                    for template in unit.ambiguous_templates {
+                        let name = ambiguous.entry(template).or_default();
                         if name.is_empty() || label < *name {
                             name.clone_from(&label);
                         }
                     }
+                    let start = scan.refs.len();
                     scan.refs.extend(unit.refs);
+                    observations.push((start..scan.refs.len(), label.clone()));
                 } else {
                     scan.gaps.push(format!(
                         "driver_io_error: {label}: invalid location or identity in workspace facts"
@@ -236,15 +237,7 @@ pub(super) fn reconcile(
         }
         scan.units.push(label);
     }
-    // If no unit saw all conditional substitutions, rustc's surviving
-    // predicates cannot distinguish one shared call from disjoint repetitions.
-    for (all, largest, label) in guards.into_values() {
-        if all.len() > largest {
-            scan.gaps.push(format!(
-                "driver_io_error: {label}: incompatible conditional macro evidence across units"
-            ));
-        }
-    }
+    super::occurrences::reconcile(&mut scan.refs, &mut scan.gaps, observations, ambiguous);
     if pool.values().any(|units| !units.is_empty()) {
         scan.gaps.push(
             "driver_io_error: workspace facts do not match the current Cargo artifacts".into(),

@@ -22,11 +22,15 @@ impl WorkspacePaths {
         span: Span,
     ) -> Option<(String, usize, usize)> {
         let loc = map.lookup_char_pos(span.lo());
-        let FileName::Real(name) = &loc.file.name else {
+        let file = self.workspace_file(&loc.file.name)?;
+        Some((file, loc.line, loc.col.0 + 1))
+    }
+
+    pub(crate) fn workspace_file(&mut self, name: &FileName) -> Option<String> {
+        let FileName::Real(name) = name else {
             return None;
         };
-        let file = self.relative(name.local_path()?)?;
-        Some((file, loc.line, loc.col.0 + 1))
+        self.relative(name.local_path()?)
     }
 
     fn relative(&mut self, source: &Path) -> Option<String> {

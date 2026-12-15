@@ -21,6 +21,15 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
         // A repeated nested invocation may share a span with another expansion.
         // Visit each expansion once regardless of how many HIR nodes it emitted.
         let mut span = self.tcx.hir_span_with_body(id);
+        if span.from_expansion()
+            && hir::find_attr!(self.tcx.hir_attrs(id), CfgTrace(..) | CfgAttrTrace)
+        {
+            // Prefer the enclosing node when rustc reports the same start.
+            let guard = self.guarded.entry(span.lo()).or_insert(span);
+            if guard.hi() < span.hi() {
+                *guard = span;
+            }
+        }
         while !span.ctxt().is_root() && self.macros_seen.insert(span.ctxt().outer_expn()) {
             let expansion = span.ctxt().outer_expn_data();
             if let Some(target) = expansion.macro_def_id {

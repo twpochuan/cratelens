@@ -85,10 +85,24 @@ impl Toolchain {
             self.driver()?.arg("--identity"),
             "load matching cratelens-driver",
         )?;
-        let expected = format!("{} {}", self.commit, self.host);
+        let expected = format!(
+            "{} {} {} facts-v3",
+            self.commit,
+            self.host,
+            env!("CARGO_PKG_VERSION")
+        );
         if identity != expected {
+            let recovery = if identity
+                .split_whitespace()
+                .take(2)
+                .eq([&*self.commit, &*self.host])
+            {
+                "Install both executables from the same archive."
+            } else {
+                "Select the compiler and host matching the installed driver."
+            };
             return Err(format!(
-                "driver/compiler identity mismatch: expected {expected}, got {identity}"
+                "driver identity mismatch: expected {expected}, got {identity}. {recovery}"
             ));
         }
         Ok(())

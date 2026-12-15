@@ -8,6 +8,9 @@ import subprocess
 import tempfile
 import tomllib
 
+import macro_controls
+import macro_occurrences
+
 
 ROOT = Path(__file__).resolve().parent.parent
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
@@ -300,6 +303,44 @@ def local_macro_waiver(top):
                 assert gap["code"] == "driver_io_error" and "conditional macro" in gap["detail"], result
                 assert not run([CLI, "init"], ws, 2)
                 substituted_calls(ws, policy, verify)
+    macro_occurrences.verify(ws, CLI, run)
+    macro_controls.external_cycles(top / "line endings", CLI, run)
+
+
+def imported_macro(top):
+    # An attribute surrounding the whole imported repetition cannot
+    # identify each nested invocation. Test the macro alone as well.
+    ws = top / "imported"
+    package(ws, "consumer", '[features]\nextra=[]\n[dependencies]\nproducer={path="producer"}\n'
+            '[workspace]\nmembers=["producer"]\n')
+    package(ws / "producer", "producer")
+    write(ws, "producer/src/lib.rs", """#[macro_export]
+macro_rules! batch { ($($skip:meta=>$v:expr),+) => {{
+    #[cfg_attr(all(), allow(unused))]
+    { $(#[cfg_attr($skip, cfg(feature="extra"))] send!($v);)+ }
+}}; }
+""")
+    shared = """pub mod infra { pub fn write(_: u8) {} }
+macro_rules! send { ($v:expr) => { infra::write($v) }; }
+pub fn check() { producer::batch!(any()=>1); }
+"""
+    for target in ["consumer::send", "consumer::infra::write"]:
+        write(ws, "src/lib.rs", shared)
+        write(ws, "cratelens.toml", f'''version=1
+[[rules.forbid]]
+from="consumer::check"
+to=["{target}"]
+[[rules.gateway]]
+targets=["{target}"]
+only_from=[]
+''')
+        draft = run([CLI, "init"], ws)
+        assert [w["count"] for w in tomllib.loads(draft)["waivers"]] == [1, 1]
+        write(ws, "cratelens.toml", draft)
+        write(ws, "src/lib.rs", shared.replace("any()=>1", "test=>1,not(test)=>2"))
+        report = json.loads(run([CLI, "check", "--format", "json", "--strict-waivers"], ws, 1))
+        assert not report["coverage"]["gaps"] and len(report["findings"]) == 2, report
+        assert [(c["observed"], c["allowed"], c["open"]) for c in report["waiver_counts"]] == [(2, 1, 1)] * 2
 
 
 def substituted_calls(ws, policy, verify):
@@ -369,7 +410,7 @@ def main():
         os.environ["RUSTUP_TOOLCHAIN"] = run(["rustup", "show", "active-toolchain"], ROOT).split()[0]
     with tempfile.TemporaryDirectory(prefix="cratelens policy ") as tmp:
         for suite in (init_inventory, structural_draft, local_module_draft, resolved_and_patched,
-                      file_limits, waiver_counts, local_macro_waiver):
+                      file_limits, waiver_counts, local_macro_waiver, imported_macro):
             suite(Path(tmp))
     print("Verified manifest inventory, selected sources, measured file limits, waiver counts and clean init stdout.")
 

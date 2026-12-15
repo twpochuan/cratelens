@@ -6,6 +6,8 @@ import shutil
 import subprocess
 import tempfile
 
+import cycle_sites
+
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
 CLI = (
@@ -289,6 +291,7 @@ def main():
         shutil.copytree(ROOT / "tests/corpus/boundaries", ws)
         qualification(ws)
         cross_crate_facades(ws)
+        cycle_sites.verify(Path(tmp) / "cycles", CLI)
     print(
         "Native ownership, compatible cycles, gateway, construction and API controls passed."
     )

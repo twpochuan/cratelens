@@ -47,7 +47,10 @@ def proxy(role, args):
     if args == ["--identity"] and os.environ.get("BOUNDARY_WRONG_ID"):
         actual = subprocess.check_output([driver, *args], text=True).strip().split()
         field = os.environ["BOUNDARY_WRONG_ID"]
-        actual[0 if field == "commit" else 1] = "intentionally-different-" + field
+        if field == "legacy":
+            actual = actual[:2]
+        else:
+            actual[("commit", "host", "version", "protocol").index(field)] = "intentionally-different-" + field
         print(*actual)
         return 0
     if args[:1] != ["--workspace-rustc"] or "--crate-name" not in args:
@@ -233,14 +236,20 @@ def run(cli: Path):
         assert Path(reported_root).samefile(selected), reported_root
         details = command([instrumented, "doctor"], workspace, env)
         assert str(selected) in details and "driver: compatible" in details, details
-        for field in ("commit", "host"):
+        for field in ("commit", "host", "version", "protocol", "legacy"):
             mismatch = {**env, "BOUNDARY_WRONG_ID": field}
             diagnosis = subprocess.run([instrumented, "doctor"], cwd=workspace, env=mismatch,
                                        capture_output=True, text=True)
             assert diagnosis.returncode == 2 and "expected " in diagnosis.stderr, diagnosis
-            assert host in diagnosis.stderr and "got " in diagnosis.stderr and "intentionally-different-" + field in diagnosis.stderr, diagnosis
+            marker = "facts-v3" if field == "legacy" else "intentionally-different-" + field
+            assert host in diagnosis.stderr and "got " in diagnosis.stderr and marker in diagnosis.stderr, diagnosis
+            advice = "Select the compiler" if field in ("commit", "host") else "same archive"
+            assert advice in diagnosis.stderr, diagnosis
             output = check(instrumented, workspace, mismatch, 2)
-            assert "toolchain_mismatch" in output and "intentionally-different-" + field in output, output
+            assert "toolchain_mismatch" in output and marker in output, output
+            draft = subprocess.run([instrumented, "init"], cwd=workspace, env=mismatch,
+                                   capture_output=True, text=True)
+            assert draft.returncode == 2 and not draft.stdout and marker in draft.stderr, draft
             assert not any(row["role"] == "driver" for row in records(log))
         selection(instrumented, workspace, env, log, host, generic, member)
 

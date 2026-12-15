@@ -8,8 +8,12 @@ struct Node {
     name: String,
     unit: String,
 }
-type EdgeSite = (Location, String, String, String, (u64, usize));
-type Edges = BTreeMap<Node, BTreeMap<Node, BTreeSet<EdgeSite>>>;
+// Compiler-generated source and target names can be renumbered by
+// unrelated conditional imports or impls. Count sites on the logical
+// direction, preserving simultaneous references at the same position.
+type EdgeSite = (Location, String, u64);
+type Sites = BTreeMap<EdgeSite, BTreeSet<(String, String, usize)>>;
+type Edges = BTreeMap<Node, BTreeMap<Node, Sites>>;
 type Links = BTreeMap<Node, BTreeSet<Node>>;
 
 // Iterative Kosaraju avoids recursion through deep module graphs. Only cyclic
@@ -93,14 +97,53 @@ fn shortest(component: &BTreeSet<Node>, forward: &Links) -> Vec<Node> {
     best
 }
 
-fn hop(from: &Node, to: &Node, edges: &Edges) -> Hop {
+type Ranks<'a> = BTreeMap<(&'a str, &'a str), BTreeMap<&'a EdgeSite, usize>>;
+
+// Compute cycles before dropping the unit identity. Otherwise two mutually
+// exclusive directions could form a cycle. Number only the sites in cycles,
+// once per logical edge and in source order regardless of Cargo message order.
+fn cyclic_sites<'a>(parts: &'a [BTreeSet<Node>], edges: &'a Edges) -> Ranks<'a> {
+    let mut ranks = Ranks::new();
+    for part in parts {
+        for from in part {
+            for (to, sites) in &edges[from] {
+                if part.contains(to) {
+                    let union = ranks.entry((&from.name, &to.name)).or_default();
+                    for (site, at_site) in sites {
+                        let largest = union.entry(site).or_default();
+                        *largest = (*largest).max(at_site.len());
+                    }
+                }
+            }
+        }
+    }
+    for sites in ranks.values_mut() {
+        let mut offset = 0;
+        for rank in sites.values_mut() {
+            let count = *rank;
+            *rank = offset;
+            offset += count;
+        }
+    }
+    ranks
+}
+
+fn hop(from: &Node, to: &Node, edges: &Edges, ranks: Option<&Ranks<'_>>) -> Hop {
     let values = &edges[from][to];
-    let location = values.first().expect("nonempty edge").0.clone();
+    let (first, _) = values.first_key_value().expect("nonempty edge");
+    let mut sites = Vec::new();
+    if let Some(ranks) = ranks {
+        let offsets = &ranks[&(from.name.as_str(), to.name.as_str())];
+        for (site, at_site) in values {
+            sites.push((offsets[site] + at_site.len(), site.0.clone()));
+        }
+    }
     Hop {
         source: from.name.clone(),
         target: to.name.clone(),
-        count: values.len(),
-        location,
+        count: values.values().map(BTreeSet::len).sum(),
+        location: first.0.clone(),
+        sites,
     }
 }
 
@@ -146,24 +189,25 @@ pub(super) fn cycles(
             .or_default()
             .entry(to.clone())
             .or_default()
-            .insert((
-                r.location(),
-                r.kind.clone(),
-                r.source.clone(),
-                r.target.clone(),
-                r.occurrence,
-            ));
+            .entry((r.location(), r.kind.clone(), r.occurrence.0))
+            .or_default()
+            .insert((r.source.clone(), r.target.clone(), r.occurrence.1));
         forward.entry(to.clone()).or_default();
         forward.entry(from.clone()).or_default().insert(to.clone());
         reverse.entry(to).or_default().insert(from);
     }
-    for component in components(&forward, &reverse) {
-        let path = shortest(&component, &forward);
-        let hops: Vec<_> = path.windows(2).map(|w| hop(&w[0], &w[1], &edges)).collect();
+    let parts = components(&forward, &reverse);
+    let ranks = cyclic_sites(&parts, &edges);
+    for component in &parts {
+        let path = shortest(component, &forward);
+        let hops: Vec<_> = path
+            .windows(2)
+            .map(|w| hop(&w[0], &w[1], &edges, None))
+            .collect();
         let mut internal = Vec::new();
-        for a in &component {
-            for b in forward[a].intersection(&component) {
-                internal.push(hop(a, b, &edges));
+        for a in component {
+            for b in forward[a].intersection(component) {
+                internal.push(hop(a, b, &edges, Some(&ranks)));
             }
         }
         out.push(Finding {
