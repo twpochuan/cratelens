@@ -302,6 +302,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cratelens public bounds ") as tmp:
         public_routes.subjects(Path(tmp), CLI, check)
         public_routes.repeated(Path(tmp) / "macro", CLI, check)
+        public_routes.callbacks(Path(tmp) / "callbacks", CLI, check)
     public_routes.verify(check)
     with tempfile.TemporaryDirectory(prefix="cratelens shadowed macros ") as tmp:
         shadowed_macros(Path(tmp))

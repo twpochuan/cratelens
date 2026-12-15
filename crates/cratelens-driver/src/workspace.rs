@@ -29,6 +29,7 @@ struct Unit {
     dependencies: BTreeMap<String, Vec<PathBuf>>,
     ambiguous_templates: BTreeSet<u64>,
     unattributed_references: usize,
+    api_gap: Option<String>,
     inactive_items: BTreeSet<(String, usize, usize, &'static str)>,
     unmatched_macro: Option<(String, usize, usize)>,
 }
@@ -163,6 +164,7 @@ impl Callbacks for Capture {
                 .collect(),
             ambiguous_templates: std::mem::take(&mut self.sites.ambiguous),
             unattributed_references: collector.unattributed + missing_macros.len(),
+            api_gap: collector.api_gap,
             unmatched_macro: missing_macros
                 .into_iter()
                 .filter_map(|span| self.paths.location(tcx.sess.source_map(), span))

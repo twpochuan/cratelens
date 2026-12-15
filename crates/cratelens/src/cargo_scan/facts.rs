@@ -291,6 +291,9 @@ pub(super) fn reconcile(
                     .entry(label.clone())
                     .or_default()
                     .insert(unit.cfg_digest);
+                if let Some(gap) = unit.api_gap {
+                    scan.gaps.push(format!("driver_io_error: {label}: {gap}"));
+                }
                 if unit.unattributed_references != 0 {
                     let example = unit
                         .unmatched_macro

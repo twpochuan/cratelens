@@ -31,6 +31,20 @@ fn arguments<'tcx>(
     })
 }
 
+// Supertraits can supply arguments absent from the named bound. Use
+// rustc's substitution with symbolic inputs to avoid recounting them.
+fn inherited<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    id: DefId,
+    declares: impl Fn(DefId) -> bool,
+) -> impl Iterator<Item = Ty<'tcx>> {
+    let parent = ty::Binder::dummy(ty::TraitRef::identity(tcx, id));
+    ty::elaborate::supertraits(tcx, parent)
+        .find(|base| declares(base.def_id()))
+        .into_iter()
+        .flat_map(|base| base.skip_binder().args.types().skip(1))
+}
+
 fn collect<'tcx>(
     tcx: TyCtxt<'tcx>,
     bounds: hir::GenericBounds<'tcx>,
@@ -78,17 +92,12 @@ fn collect<'tcx>(
             for ty in arguments(tcx, c.gen_args) {
                 out.push((c.span, Bound::Type(ty)));
             }
-            // A supertrait can supply arguments absent from the named
-            // bound. Use rustc's substitution with the original parameters.
-            let parent = ty::Binder::dummy(ty::TraitRef::identity(tcx, id));
-            if let Some(base) = ty::elaborate::supertraits(tcx, parent).find(|base| {
-                tcx.associated_items(base.def_id())
-                    .find_by_ident_and_kind(tcx, c.ident, ty::AssocTag::Type, base.def_id())
+            for ty in inherited(tcx, id, |base| {
+                tcx.associated_items(base)
+                    .find_by_ident_and_kind(tcx, c.ident, ty::AssocTag::Type, base)
                     .is_some()
             }) {
-                for ty in base.skip_binder().args.types().skip(1) {
-                    out.push((c.span, Bound::Type(ty)));
-                }
+                out.push((c.span, Bound::Type(ty)));
             }
             if let Some(ty) = c.ty() {
                 out.push((c.span, Bound::Type(rustc_hir_analysis::lower_ty(tcx, ty))));
@@ -136,66 +145,124 @@ pub(super) fn written<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> Vec<(Span, Bo
     result
 }
 
-// For an associated constraint such as Pick<Input>: Clone + Default,
-// rustc repeats the projected type in both clauses. Only its written
-// constraint introduces the inputs. A projection equality does too.
-fn projection<'tcx>(clause: ty::Clause<'tcx>) -> Option<ty::AliasTy<'tcx>> {
-    let subject = match clause.kind().skip_binder() {
-        ty::ClauseKind::Trait(t) => t.trait_ref.self_ty(),
-        ty::ClauseKind::TypeOutlives(p) => p.0,
-        _ => return None,
-    };
-    match *subject.kind() {
-        ty::Alias(.., alias) if matches!(alias.kind, ty::AliasTyKind::Projection { .. }) => {
-            Some(alias)
+fn opaque_bounds(tcx: TyCtxt<'_>, id: DefId) -> Vec<(Span, Bound<'_>)> {
+    let mut bounds = Vec::new();
+    if let Some(local) = id.as_local() {
+        collect(tcx, tcx.hir_expect_opaque_ty(local).bounds, &mut bounds);
+    } else {
+        // Foreign metadata can still prove individual uses. It cannot
+        // distinguish repeated predicates coalesced by the compiler.
+        for &(clause, span) in tcx.explicit_item_bounds(id).skip_binder() {
+            match clause.kind().skip_binder() {
+                ty::ClauseKind::Trait(t) => {
+                    if let Some(id) = trait_target(tcx, t.trait_ref.def_id) {
+                        bounds.push((span, Bound::Trait(id)));
+                    }
+                    for ty in t.trait_ref.args.types().skip(1) {
+                        bounds.push((span, Bound::Type(ty)));
+                    }
+                }
+                ty::ClauseKind::Projection(p) => {
+                    if let Some(ty) = p.term.as_type() {
+                        bounds.push((span, Bound::Type(ty)));
+                    }
+                }
+                _ => {}
+            }
         }
-        _ => None,
     }
+    bounds
 }
 
-// Follow the bounds visible to a caller of an async or impl Trait
-// function. The hidden concrete type and the body are not public API.
-pub(super) fn signature_types<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> HashSet<DefId> {
+// Each callback parameter and result is a separate exposure. A nested
+// type repeated inside one of those parameters still has only one site.
+pub(super) fn signature_types<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    out: &mut Vec<DefId>,
+) -> Result<(), &'static str> {
+    let mut result = Vec::new();
+    let mut status = Ok(());
+    // A short chain of aliases like B = fn(A, A) can double the work
+    // at each level. Charge each scheduled input, including primitives.
+    let mut remaining = 4096usize;
     let mut pending = vec![ty];
-    let mut symbols = HashSet::new();
     let mut opaque = HashSet::new();
     while let Some(current) = pending.pop() {
-        for part in current.walk().filter_map(|arg| arg.as_type()) {
-            let target = match part.kind() {
+        let mut schedule = |ty| -> Result<(), &'static str> {
+            remaining = remaining.checked_sub(1)
+                .ok_or("public type expansion exceeded 4096 inputs and results. Simplify nested callback aliases")?;
+            pending.push(ty);
+            Ok(())
+        };
+        let mut symbols = HashSet::new();
+        let mut parts = current.walk();
+        while let Some(arg) = parts.next() {
+            let Some(part) = arg.as_type() else { continue };
+            let target = match *part.kind() {
                 ty::Adt(adt, _) => adt.did(),
+                ty::Foreign(def) => def,
+                ty::FnPtr(sig, _) => {
+                    parts.skip_current_subtree();
+                    sig.skip_binder()
+                        .inputs_and_output
+                        .iter()
+                        .try_for_each(&mut schedule)?;
+                    continue;
+                }
                 ty::Dynamic(predicates, _) => {
+                    parts.skip_current_subtree();
+                    symbols.extend(predicates.auto_traits());
                     let Some(principal) = predicates.principal() else {
                         continue;
                     };
-                    principal.def_id()
+                    let tr = principal.skip_binder();
+                    if tcx.fn_trait_kind_from_def_id(tr.def_id).is_some()
+                        && let ty::Tuple(inputs) = tr.args.type_at(0).kind()
+                    {
+                        inputs.iter().try_for_each(&mut schedule)?;
+                    } else {
+                        tr.args.types().try_for_each(&mut schedule)?;
+                    }
+                    for p in predicates.projection_bounds() {
+                        let p = p.skip_binder();
+                        let parent = tcx.parent(p.def_id);
+                        if tr.def_id != parent {
+                            inherited(tcx, tr.def_id, |base| base == parent)
+                                .try_for_each(&mut schedule)?;
+                        }
+                        if let Some(ty) = p.term.as_type() {
+                            schedule(ty)?;
+                        }
+                    }
+                    tr.def_id
                 }
-                ty::Foreign(def) => *def,
                 ty::Alias(.., alias) => {
                     let id = crate::compiler::alias_id(alias.kind);
-                    let hidden = matches!(alias.kind, ty::AliasTyKind::Opaque { .. })
-                        || (matches!(alias.kind, ty::AliasTyKind::Projection { .. })
-                            && tcx.is_impl_trait_in_trait(id));
-                    if !hidden {
-                        symbols.insert(id);
-                        continue;
-                    }
-                    if !opaque.insert(id) {
-                        continue;
-                    }
-                    for (clause, _) in tcx.explicit_item_bounds(id).skip_binder() {
-                        match clause.kind().skip_binder() {
-                            ty::ClauseKind::Trait(t) => {
-                                symbols.extend(trait_target(tcx, t.trait_ref.def_id));
-                                pending.extend(t.trait_ref.args.types().skip(1));
-                            }
-                            ty::ClauseKind::Projection(p) => {
-                                pending.extend(p.projection_term.args.types().skip(1));
-                                pending.extend(p.term.as_type());
-                            }
-                            _ => {}
+                    let definition = match tcx.opt_rpitit_info(id) {
+                        Some(ty::ImplTraitInTraitData::Trait { opaque_def_id, .. }) => {
+                            opaque_def_id
                         }
-                        if let Some(alias) = projection(*clause) {
-                            pending.extend(alias.args.types().skip(1));
+                        _ if matches!(alias.kind, ty::AliasTyKind::Opaque { .. }) => id,
+                        _ => {
+                            symbols.insert(id);
+                            continue;
+                        }
+                    };
+                    // Opaque bounds carry written inputs even if rustc
+                    // has merged their predicates. Never walk the body.
+                    parts.skip_current_subtree();
+                    if !opaque.insert(definition) {
+                        continue;
+                    }
+                    if !definition.is_local() {
+                        status =
+                            Err("opaque bounds lack local syntax for exact public type counts");
+                    }
+                    for (_, bound) in opaque_bounds(tcx, definition) {
+                        match bound {
+                            Bound::Type(ty) => schedule(ty)?,
+                            Bound::Trait(id) => result.push(id),
                         }
                     }
                     continue;
@@ -204,6 +271,8 @@ pub(super) fn signature_types<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> HashSet<
             };
             symbols.insert(target);
         }
+        result.extend(symbols);
     }
-    symbols
+    *out = result;
+    status
 }

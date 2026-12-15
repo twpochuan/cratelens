@@ -94,6 +94,7 @@ pub(crate) struct Collector<'a, 'tcx> {
     imports: HashMap<(LocalDefId, Symbol, DefId), Vec<LocalDefId>>,
     pub(crate) references: Vec<Reference>,
     pub(crate) unattributed: usize,
+    pub(crate) api_gap: Option<String>,
 }
 
 impl<'a, 'tcx> Collector<'a, 'tcx> {
@@ -112,6 +113,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             block_imports: HashMap::new(),
             imports: HashMap::new(),
             unattributed: 0,
+            api_gap: None,
         }
     }
 

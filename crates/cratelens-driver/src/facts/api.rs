@@ -50,7 +50,12 @@ impl<'tcx> Collector<'_, 'tcx> {
     }
 
     fn api_type(&mut self, id: HirId, source: &str, ty: Ty<'tcx>, span: Span, kind: &'static str) {
-        for target in signature_types(self.tcx, ty) {
+        let mut targets = Vec::new();
+        if let Err(reason) = signature_types(self.tcx, ty, &mut targets) {
+            self.api_gap
+                .get_or_insert_with(|| format!("{source}: {reason}"));
+        }
+        for target in targets {
             self.api_record(id, source, target, span, kind);
         }
     }

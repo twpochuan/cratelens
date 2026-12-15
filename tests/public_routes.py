@@ -194,6 +194,96 @@ macro_rules! build {
     assert delta["after"] == {"observed": 3, "allowed": 1, "open": 2}, delta
 
 
+def callbacks(ws, cli, check):
+    code = library(ws, "demo")
+    caller = library(ws, "client", '[dependencies]\ndemo={path="../demo"}\n')
+    root = code.parents[1]
+    policy = root / "cratelens.toml"
+    policy.write_text('version=1\n[[rules.public_api_forbid]]\nid="api"\ncrate="demo"\n'
+                      'forbid_types=["demo::Input"]\ninclude_doc_hidden=true\n')
+    # Changing the private alias introduces a second input without
+    # renaming the public declarations or weakening the policy.
+    original = """pub struct Input;
+type Extra = u8;
+type Callback = fn(Input,Extra);
+pub fn call() -> impl Fn(Input) { |_| {} }
+pub fn tuple() -> impl Fn((Input,Input)) { |_| {} }
+pub fn second() -> impl Fn(Input,u8) { |_,_| {} }
+pub trait Pair<A,B> {}
+impl Pair<Input,Extra> for () {}
+pub trait Family { type Pick<B>; }
+impl Family for () { type Pick<T> = Input; }
+pub trait Parent<T> { type Item; }
+pub trait Child: Parent<Input> {}
+pub fn inherited(_: &dyn Child<Item=u8>) {}
+pub trait Expose { fn method() -> impl Fn(Input,Extra); }
+impl Expose for () { fn method() -> impl Fn(Input,Extra) { |_,_|{} } }
+pub fn pair() -> impl Pair<Input,Extra> {}
+pub fn gat() -> impl Family<Pick<Extra>=Input> {}
+pub async fn future() -> impl Fn(Extra,Extra) -> Input { |_,_| Input }
+pub fn borrowed(_: &dyn Fn(Input,Extra)) {}
+pub fn pointer(_: Callback) {}
+pub fn hidden() -> impl Sized { Input }
+pub fn nested() -> impl Iterator<Item=impl Fn(Extra)->Input> { [|_| Input].into_iter() }
+pub fn higher() -> impl for<'a> Fn(&'a Input,&'a Extra)->&'a Extra { |_,v| v }
+"""
+    code.write_text(original)
+    draft = subprocess.check_output([cli, "init"], cwd=root).decode("utf-8")
+    policy.write_text(reviewed(draft))
+    before = check(root, 0, "--strict-waivers")
+    steady = ["tuple", "second", "Pick", "Child", "inherited"]
+    double = ["call", "method", "method", "pair", "gat", "borrowed", "pointer", "nested"]
+    triple = ["future", "higher"]
+    assert len(before["waiver_counts"]) == len(steady + double + triple)
+    assert all((r["observed"], r["allowed"], r["open"]) == (1, 1, 0) for r in before["waiver_counts"])
+    baseline, current = root / "before.json", root / "after.json"
+    baseline.write_text(json.dumps(before))
+    code.write_text(original.replace("Extra = u8", "Extra = Input")
+                    .replace("Fn(Input) { |_|", "Fn(Input,Input) { |_,_|"))
+    caller.write_text("""use demo::*;
+fn needs(_: impl Pair<Input,Input>, _: impl Family<Pick<Input>=Input>) {}
+pub async fn client() {
+    call()(Input,Input); tuple()((Input,Input)); second()(Input,0);
+    <()>::method()(Input,Input);
+    let _: Input = future().await(Input,Input);
+    let _: Input = nested().next().unwrap()(Input);
+    let _ = higher()(&Input,&Input);
+    borrowed(&|_,_|{}); pointer(|_,_|{}); needs(pair(), gat()); let _ = hidden();
+}
+""")
+    subprocess.run(["cargo", "check", "--quiet", "--offline"], cwd=caller.parents[1], check=True)
+    after = check(root, 1, "--strict-waivers", "--base", baseline)
+    counts = [(r["key"]["source"].split("::")[-1], r["observed"], r["allowed"], r["open"])
+              for r in after["waiver_counts"]]
+    expected = [(name, n, 1, n - 1) for n, group in enumerate([steady, double, triple], 1) for name in group]
+    assert sorted(counts) == sorted(expected), counts
+    current.write_text(json.dumps(after))
+    diff = json.loads(subprocess.check_output([cli, "diff", baseline, current, "--format", "json"], cwd=root))
+    assert diff == after["comparison"]
+    assert len(diff["counts"]) == len(double + triple)
+    delta, = [d for d in diff["counts"] if d["key"]["source"].endswith("::call")]
+    assert delta["before"] == {"observed": 1, "allowed": 1, "open": 0}
+    assert delta["after"] == {"observed": 2, "allowed": 1, "open": 1}
+
+    # Reusing a callback alias doubles its nested inputs. Count both
+    # positions while bounded, and refuse partial counts beyond the limit.
+    policy.write_text('version=1\n[[rules.public_api_forbid]]\nid="api"\ncrate="demo"\n'
+                      'forbid_types=["demo::Input"]\ninclude_doc_hidden=true\n')
+    aliases = [f"type F{i + 1} = fn(F{i}, F{i});" for i in range(12)]
+    prefix = "pub struct Input; pub fn known(_: Input) {} type F0 = Input;"
+    code.write_text(prefix + "".join(aliases[:2]) + "pub fn visible(_: F2) {}")
+    assert sorted(r["observed"] for r in check(root, 1)["waiver_counts"]) == [1, 4]
+    code.write_text(prefix.replace("F0 = Input", "F0 = u8") + "".join(aliases) + "pub fn complex(_: F12) {}")
+    partial = check(root, 2)
+    assert partial["verdict"] == "INCOMPLETE"
+    assert any(g["code"] == "driver_io_error" and "demo::complex" in g["detail"] and "4096" in g["detail"]
+               for g in partial["coverage"]["gaps"]), partial
+    known, = partial["findings"]
+    assert known["paths"]["source"] == "demo::known", known
+    failed = subprocess.run([cli, "init"], cwd=root, capture_output=True)
+    assert failed.returncode == 2 and b"[[waivers]]" not in failed.stdout, failed
+
+
 def verify(check):
     with tempfile.TemporaryDirectory(prefix="cratelens public routes ") as tmp:
         top = Path(tmp)

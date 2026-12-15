@@ -63,8 +63,12 @@ include_doc_hidden = true
 Use the Rust crate name and one or more type selectors. Publicly reachable
 signatures such as Result<(), std::io::Error>, public fields, variants,
 aliases, re-exports, item bounds and associated types can expose a type.
-A written subject counts once even with several bounds. Defaults,
-callback arguments and lifetime constraints can expose a type.
+A written subject counts once even with several bounds. Defaults
+and lifetime constraints can expose a type. Callback inputs and
+results count separately, including opaque returns, trait objects
+and function pointers. A tuple is one input. If a signature exceeds
+4096 nested inputs and results, simplify the reported callback aliases
+and rerun. An incomplete scan cannot supply a waiver draft.
 Bounds written only on an enclosing impl are not yet checked.
 Async and opaque results expose their public constraints. A private
 helper may use it internally. Map it to an application error before return.
@@ -191,7 +195,8 @@ Roots include entry points, exports, tests when enabled and the public API
 of publishable crates. With publish = false, unused pub items can surface.
 Add genuine external entry points via roots = ["app::domain::callback"].
 If macros share a name, an exact root needs a build that identifies the
-same declaration unambiguously. Rename the shadow or use a distinct path.
+same declaration unambiguously. A root and an unused macro may share
+a displayed name across builds. Check their locations or rename one.
 Before deleting candidates inspect execution.usage_roots or, for named
 builds, scenarios.NAME.execution.usage_roots.
 
