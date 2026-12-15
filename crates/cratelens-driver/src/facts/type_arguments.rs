@@ -174,6 +174,8 @@ pub(super) struct Input<'tcx> {
     pub ty: Ty<'tcx>,
     pub syntax: Option<&'tcx hir::Ty<'tcx>>,
     pub exact: bool,
+    default_index: Option<u32>,
+    forwarding: Option<usize>,
 }
 
 impl<'tcx> Input<'tcx> {
@@ -182,8 +184,38 @@ impl<'tcx> Input<'tcx> {
             ty,
             syntax,
             exact: true,
+            default_index: None,
+            forwarding: None,
         }
     }
+
+    pub fn nested(&self, ty: Ty<'tcx>, syntax: Option<&'tcx hir::Ty<'tcx>>) -> Self {
+        Self {
+            forwarding: self.forwarding,
+            ..Self::new(ty, syntax)
+        }
+    }
+
+    // One reference per parameter within this input. The first use
+    // belongs to the principal. Later inputs expose that type again.
+    pub fn repeated(&self, frames: &mut [Forwarding<'tcx>], index: u32) -> Option<Self> {
+        let frame = &mut frames[self.forwarding?];
+        if frame.seen.insert(index) {
+            return None;
+        }
+        let ty = frame.args.type_at(index as usize);
+        Some(Self {
+            forwarding: frame.outer,
+            ..Self::new(ty, frame.syntax)
+        })
+    }
+}
+
+pub(super) struct Forwarding<'tcx> {
+    args: ty::GenericArgsRef<'tcx>,
+    syntax: Option<&'tcx hir::Ty<'tcx>>,
+    outer: Option<usize>,
+    seen: HashSet<u32>,
 }
 
 pub(super) fn trait_arguments<'tcx>(
@@ -192,12 +224,20 @@ pub(super) fn trait_arguments<'tcx>(
     tr: ty::TraitRef<'tcx>,
     syntax: Option<&'tcx hir::Ty<'tcx>>,
 ) -> Vec<Input<'tcx>> {
+    // Fn, FnMut and FnOnce encode their parameter list in one tuple.
+    // Unpack that list once for both direct and inherited callbacks.
+    if tcx.fn_trait_kind_from_def_id(tr.def_id).is_some()
+        && let ty::Tuple(inputs) = tr.args.type_at(1).kind()
+    {
+        return inputs.iter().map(|ty| Input::new(ty, syntax)).collect();
+    }
     let mut supplied = None;
     let mut inputs = Vec::new();
-    for (i, (param, mut arg)) in parameters(tcx, tr.def_id)
+    for (i, (param, arg)) in parameters(tcx, tr.def_id)
         .zip(tr.args.types().skip(1))
         .enumerate()
     {
+        let mut input = Input::new(arg, syntax);
         if let Some(id) = param {
             let default = tcx.type_of(id).instantiate_identity().skip_norm_wip();
             if adds_evidence(default, tr.args)
@@ -211,17 +251,153 @@ pub(super) fn trait_arguments<'tcx>(
                     }
                 });
                 if count.is_none_or(|n| i >= n) {
-                    arg = default;
+                    input.ty = default;
+                    input.default_index =
+                        Some(tcx.generics_of(tr.def_id).param_def_id_to_index[&id]);
                 }
             }
         }
-        inputs.push(Input::new(arg, syntax));
+        inputs.push(input);
     }
     if supplied == Some(None) {
         // The default itself may be a bare parameter. Mark the inputs
         // that still carry the confirmed symbols, not just the default.
         for input in &mut inputs {
             input.exact = false;
+        }
+    }
+    inputs
+}
+
+// Keep the position of every supplied type. Substituting primitives,
+// lifetimes and consts lets rustc collapse coincident parent references
+// without losing the distinction between e.g. Packed<A, B> and Same<T>.
+fn template<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    principal: ty::PolyExistentialTraitRef<'tcx>,
+    direct: &[Input<'tcx>],
+) -> ty::PolyTraitRef<'tcx> {
+    principal.map_bound(|obj| {
+        let tr = obj.with_self_ty(tcx, tcx.types.unit);
+        let defaults: HashSet<_> = direct.iter().filter_map(|i| i.default_index).collect();
+        let args = ty::GenericArgs::for_item(tcx, tr.def_id, |p, prior| {
+            let arg = tr.args[p.index as usize];
+            let Some(t) = arg.as_type() else { return arg };
+            if defaults.contains(&p.index) {
+                tcx.type_of(p.def_id)
+                    .instantiate(tcx, prior)
+                    .skip_norm_wip()
+                    .into()
+            } else if p.index == 0 || t.is_primitive() {
+                arg
+            } else {
+                tcx.mk_param_from_def(p)
+            }
+        });
+        ty::TraitRef::new_from_args(tcx, tr.def_id, args)
+    })
+}
+
+// An omitted U = Wrap<T> contributes Wrap where U is used. Only
+// keep it on the principal when no selected parent uses that default.
+fn retain_unforwarded<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    tr: ty::TraitRef<'tcx>,
+    parents: &HashSet<DefId>,
+    inputs: &mut Vec<Input<'tcx>>,
+) {
+    if inputs.iter().all(|i| i.default_index.is_none()) {
+        return;
+    }
+    let indices = |t: Ty<'tcx>| {
+        t.walk().filter_map(|a| match a.as_type()?.kind() {
+            ty::Param(p) => Some(p.index),
+            _ => None,
+        })
+    };
+    let root = ty::Binder::dummy(ty::TraitRef::identity(tcx, tr.def_id));
+    let mut used: HashSet<_> = ty::elaborate::supertraits(tcx, root)
+        .filter(|p| parents.contains(&p.def_id()))
+        .flat_map(|p| p.skip_binder().args.types().skip(1).flat_map(indices))
+        .collect();
+    // Defaults can refer to earlier parameters, so visit them backwards.
+    for input in inputs.iter().rev() {
+        if input.default_index.is_some_and(|i| used.contains(&i)) {
+            used.extend(indices(input.ty));
+        }
+    }
+    inputs.retain(|input| input.default_index.is_none_or(|i| !used.contains(&i)));
+}
+
+pub(super) fn object_arguments<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    principal: ty::PolyExistentialTraitRef<'tcx>,
+    projections: impl Iterator<Item = ty::PolyExistentialProjection<'tcx>>,
+    source: &Input<'tcx>,
+    frames: &mut Vec<Forwarding<'tcx>>,
+) -> Vec<Input<'tcx>> {
+    let syntax = source.syntax;
+    let tr = principal.skip_binder().with_self_ty(tcx, tcx.types.unit);
+    let mut inputs = trait_arguments(tcx, tr.def_id, tr, syntax);
+    for input in &mut inputs {
+        if input.default_index.is_none() {
+            input.forwarding = source.forwarding;
+        }
+    }
+    if tcx.fn_trait_kind_from_def_id(tr.def_id).is_some() {
+        return inputs;
+    }
+    let parents: HashSet<_> = projections
+        .map(|p| p.map_bound(|p| p.trait_ref(tcx)))
+        .filter(|p| p.def_id() != tr.def_id)
+        .collect();
+    if parents.is_empty() {
+        return inputs;
+    }
+    let ids: HashSet<_> = parents.iter().map(|p| p.def_id()).collect();
+    let root = template(tcx, principal, &inputs);
+    let selected: Vec<_> = ty::elaborate::supertraits(tcx, root)
+        .filter(|p| ids.contains(&p.def_id()))
+        .collect();
+    if selected.len() != parents.len() {
+        // Substitution merged routes with different parameter sources.
+        // The actual parents still establish which types are visible.
+        let mut confirmed = Vec::new();
+        for parent in parents {
+            let base = parent.skip_binder().with_self_ty(tcx, tcx.types.unit);
+            confirmed.extend(trait_arguments(tcx, tr.def_id, base, None));
+        }
+        // Do not add a principal input again if the resolved parent
+        // already carries it. Separate inputs and results stay intact.
+        let carried: HashSet<_> = confirmed
+            .iter()
+            .flat_map(|input| input.ty.walk())
+            .filter_map(|a| a.as_type())
+            .collect();
+        for (input, actual) in inputs.into_iter().zip(tr.args.types().skip(1)) {
+            if !carried.contains(&actual) {
+                confirmed.push(input);
+            }
+        }
+        for input in &mut confirmed {
+            input.exact = false;
+        }
+        return confirmed;
+    }
+    retain_unforwarded(tcx, tr, &ids, &mut inputs);
+    let frame = frames.len();
+    frames.push(Forwarding {
+        args: tr.args,
+        syntax,
+        outer: source.forwarding,
+        seen: HashSet::new(),
+    });
+    for parent in selected {
+        for mut input in trait_arguments(tcx, tr.def_id, parent.skip_binder(), None) {
+            if input.default_index.is_none() {
+                input.forwarding = Some(frame);
+            }
+            inputs.push(input);
         }
     }
     inputs

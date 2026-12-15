@@ -40,6 +40,18 @@ pub fn pair() -> impl Pair<Input,Extra> {}
 pub fn gat() -> impl Family<Pick<Extra>=Input> {}
 pub async fn future() -> impl Fn(Extra,Extra) -> Input { |_,_| Input }
 pub fn borrowed(_: &dyn Fn(Input,Extra)) {}
+pub trait Read: Fn(Input,Extra) {}
+pub trait Write: FnMut(Input,Extra) {}
+pub trait Take: FnOnce(Input,Extra) {}
+pub trait Group: Fn((Input,Extra)) {}
+impl<T: Fn(Input,Extra)> Read for T {}
+impl<T: FnMut(Input,Extra)> Write for T {}
+impl<T: FnOnce(Input,Extra)> Take for T {}
+impl<T: Fn((Input,Extra))> Group for T {}
+pub fn read(_: &dyn Read) {}
+pub fn write(_: &dyn Write) {}
+pub fn take(_: &dyn Take) {}
+pub fn group(_: &dyn Group) {}
 pub fn pointer(_: Callback) {}
 type Ptr<T> = Option<fn(T)->u8>;
 type Object<T> = Box<dyn Fn(T)>;
@@ -65,9 +77,10 @@ pub fn higher() -> impl for<'a> Fn(&'a Input,&'a Extra)->&'a Extra { |_,v| v }
     draft = subprocess.check_output([cli, "init"], cwd=root).decode("utf-8")
     policy.write_text(reviewed(draft))
     before = check(root, 0, "--strict-waivers")
-    steady = ["tuple", "second", "Pick", "Child", "inherited", "ordinary"]
+    steady = ["tuple", "second", "Pick", "Child", "inherited", "ordinary", "Group", "group"]
     double = ["call", "shaped", "method", "method", "pair", "gat", "borrowed", "pointer", "nested",
-              "pointers", "options", "objects", "object", "boxed", "alias", "delayed", "inner"]
+              "pointers", "options", "objects", "object", "boxed", "alias", "delayed", "inner",
+              "Read", "Write", "Take", "read", "write", "take"]
     triple = ["future", "higher"]
     assert len(before["waiver_counts"]) == len(steady + double + triple)
     assert all((r["observed"], r["allowed"], r["open"]) == (1, 1, 0) for r in before["waiver_counts"])
@@ -92,6 +105,7 @@ pub async fn client() {
     let _: Input = future().await(Input,Input);
     let _: Input = nested().next().unwrap()(Input);
     let _ = higher()(&Input,&Input);
+    read(&|_,_|{}); write(&|_,_|{}); take(&|_,_|{}); group(&|_|{});
     borrowed(&|_,_|{}); pointer(|_,_|{}); needs(pair(), gat()); let _ = hidden();
 }
 """)

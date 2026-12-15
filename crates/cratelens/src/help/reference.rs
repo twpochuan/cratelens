@@ -70,10 +70,14 @@ and function pointers. A tuple is one input, but each callback in
 it has its own inputs and result. In dyn Pair<T, U=T>, writing both
 arguments counts T twice when U is also T. Omitting U counts T once.
 Two associated types on one bound share their parent trait inputs.
-Each result counts separately.
+Each distinct result counts separately. Inherited callbacks count each
+supplied type and each additional input that receives the same argument.
+For example, One<T>: Fn(T, u8) exposes T once through dyn One<T>.
+Two<T>: Fn(T, T) exposes it twice. Fn((T, T)) has one tuple input.
+A forwarded default wrapper counts where it is used.
 Ambiguous argument counts can sometimes be resolved by expanding
-aliases locally or separating parameters. Inherited bounds can still
-lack syntax for exact counts. Simplify aliases that expand past
+aliases locally or separating parameters. Overlapping inherited inputs or
+missing syntax can still prevent exact counts. Simplify aliases that expand past
 4096 nested inputs and results per type. Either gap makes the scan
 INCOMPLETE, even for other rules. Rerun before drafting waivers.
 Bounds written only on an enclosing impl are not yet checked.

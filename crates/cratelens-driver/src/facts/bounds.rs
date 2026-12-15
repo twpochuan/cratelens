@@ -1,4 +1,4 @@
-use super::type_arguments::{Input, arguments, parameters, trait_arguments};
+use super::type_arguments::{Input, arguments, object_arguments, parameters, trait_arguments};
 use rustc_hir as hir;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::ty::{self, TyCtxt, Upcast};
@@ -192,10 +192,12 @@ pub(super) fn signature_types<'tcx>(
     let mut exact = true;
     let mut pending = vec![input];
     let mut opaque = HashSet::new();
+    let mut frames = Vec::new();
     while let Some(input) = pending.pop() {
         exact &= input.exact;
         let syntax = input.syntax;
         let mut symbols = HashSet::new();
+        let mut params = HashSet::new();
         let mut parts = input.ty.walk();
         while let Some(arg) = parts.next() {
             let Some(part) = arg.as_type() else { continue };
@@ -207,6 +209,14 @@ pub(super) fn signature_types<'tcx>(
                 Ok(())
             };
             let target = match *part.kind() {
+                ty::Param(p) => {
+                    if params.insert(p.index)
+                        && let Some(extra) = input.repeated(&mut frames, p.index)
+                    {
+                        schedule(extra)?;
+                    }
+                    continue;
+                }
                 ty::Adt(adt, _) => adt.did(),
                 ty::Foreign(def) => def,
                 ty::FnPtr(sig, _) => {
@@ -217,7 +227,7 @@ pub(super) fn signature_types<'tcx>(
                     sig.skip_binder()
                         .inputs_and_output
                         .iter()
-                        .try_for_each(|ty| schedule(Input::new(ty, syntax)))?;
+                        .try_for_each(|ty| schedule(input.nested(ty, syntax)))?;
                     continue;
                 }
                 ty::Dynamic(predicates, _) => {
@@ -227,38 +237,24 @@ pub(super) fn signature_types<'tcx>(
                         continue;
                     };
                     let tr = principal.skip_binder();
-                    if tcx.fn_trait_kind_from_def_id(tr.def_id).is_some()
-                        && let ty::Tuple(inputs) = tr.args.type_at(0).kind()
-                    {
-                        inputs
-                            .iter()
-                            .try_for_each(|ty| schedule(Input::new(ty, syntax)))?;
-                    } else if usage_only {
-                        // The reachability graph needs the resolved type set,
-                        // independent of how many inputs were written.
-                        tr.args
-                            .types()
-                            .try_for_each(|ty| schedule(Input::new(ty, syntax)))?;
-                    } else {
-                        let base = tr.with_self_ty(tcx, tcx.types.unit);
-                        trait_arguments(tcx, tr.def_id, base, syntax)
-                            .into_iter()
-                            .try_for_each(&mut schedule)?;
-                    }
-                    let parents: HashSet<_> = predicates
+                    object_arguments(
+                        tcx,
+                        principal,
+                        predicates.projection_bounds(),
+                        &input,
+                        &mut frames,
+                    )
+                    .into_iter()
+                    .try_for_each(&mut schedule)?;
+                    let mut results = HashSet::new();
+                    for p in predicates
                         .projection_bounds()
-                        .map(|p| tcx.parent(p.skip_binder().def_id))
-                        .filter(|&id| id != tr.def_id)
-                        .collect();
-                    if !parents.is_empty() {
-                        inherited_arguments(tcx, tr.def_id, |base| parents.contains(&base))
-                            .try_for_each(&mut schedule)?;
-                    }
-                    for p in predicates.projection_bounds() {
+                        .filter(|p| results.insert(*p))
+                    {
                         let p = p.skip_binder();
                         if let Some(ty) = p.term.as_type() {
                             let written = syntax.filter(|_| !implied(tcx, tr.def_id, p.def_id));
-                            schedule(Input::new(ty, written))?;
+                            schedule(input.nested(ty, written))?;
                         }
                     }
                     if pending.len() > before {
@@ -313,7 +309,7 @@ pub(super) fn signature_types<'tcx>(
     status?;
     if !exact && !usage_only {
         return Err(
-            "cannot distinguish implicit trait object arguments or inherited defaults. Inspect aliases and inherited bounds. See cratelens help public_api_forbid",
+            "cannot distinguish implicit trait object arguments or overlapping inherited inputs. Inspect aliases, defaults and supertraits. See cratelens help public_api_forbid",
         );
     }
     Ok(())
