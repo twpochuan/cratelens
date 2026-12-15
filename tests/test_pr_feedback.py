@@ -20,7 +20,7 @@ class Feedback(unittest.TestCase):
     head = "2" * 40
     base = "1" * 40
 
-    def responses(self, deny=False, stale=False, markdown="<script>@owner", verdict="VIOLATION", change=None):
+    def responses(self, deny=False, stale=False, markdown="<script>@owner", verdict="VIOLATION", change=None, title_override=None):
         writes = []
         report, title, sarif = delivery.bundle(verdict, self.head, self.base)
         if verdict == "VIOLATION":
@@ -30,7 +30,7 @@ class Feedback(unittest.TestCase):
                                                        "region": {"startLine": 2}}}]}]
         if change:
             change(report, sarif["runs"][0])
-        markdown = title + markdown
+        markdown = (title_override if title_override is not None else title) + markdown
         buf = io.BytesIO()
         with ZipFile(buf, "w") as archive:
             for name, data in [("cratelens.json", json.dumps(report)), ("cratelens.md", markdown),
@@ -71,7 +71,7 @@ class Feedback(unittest.TestCase):
     def test_preview_keeps_only_complete_lines(self):
         command = "  rustup run stable cargo check --workspace --all-targets --features _extra_"
         for size in (7999, 8000, 8001):
-            markdown = "x" * (size - len(command) - len("## CrateLens VIOLATION\n") - 1) + "\n" + command
+            markdown = "x" * (size - len(command) - len(delivery.bundle("VIOLATION", self.head, self.base)[1]) - 1) + "\n" + command
             provider, writes = self.responses(markdown=markdown)
             self.publish(provider)
             body = writes[0][1]["body"]
@@ -96,6 +96,14 @@ class Feedback(unittest.TestCase):
             lambda doc, run: doc.update(gating=False),
             lambda doc, run: doc.update(schema_version=99),
             lambda doc, run: doc.update(policy_snapshot=None),
+            lambda doc, run: doc.update(policy_snapshot={"scenarios": {}}),
+            lambda doc, run: doc.update(rule_ids=[]),
+            lambda doc, run: doc.update(findings={}),
+            lambda doc, run: doc["coverage"].update(gaps=None),
+            lambda doc, run: doc["execution"]["inputs"][0].update(sha256="not a hash"),
+            lambda doc, run: doc["execution"]["unit_cfg"].update(unit=""),
+            lambda doc, run: doc["execution"]["compiler"].update(commit=" "),
+            lambda doc, run: doc["comparison"].update(gaps=[{"code": "compile_failed"}]),
             lambda doc, run: run["invocations"][0].update(toolExecutionNotifications=[{"level": "error"}]),
             lambda doc, run: run["properties"].update(scenarios={"stale": {}}),
             lambda doc, run: doc.update(exit_code=False),
@@ -114,6 +122,32 @@ class Feedback(unittest.TestCase):
             provider, writes = self.responses(verdict="PASS", change=change)
             with self.assertRaises(ValueError):
                 self.publish(provider, "success")
+            self.assertFalse(writes)
+
+    def test_comparison_must_match_both_verdicts_in_either_layout(self):
+        title = delivery.bundle("PASS", self.head, self.base)[1]
+        legacy = title.replace("Policy, waivers and scope", "Coverage and verdict")
+        provider, writes = self.responses(verdict="PASS", title_override=legacy)
+        self.publish(provider, "success")
+        self.assertEqual(writes[-1][1]["conclusion"], "success")
+        for broken in (title.replace("PASS →", "INCOMPLETE →"), legacy.replace("→ PASS", "→ VIOLATION"),
+                       title.replace("PASS → PASS.", "PASS → PASS.\nCrateLens PASS → PASS."),
+                       title.replace("Policy, waivers and scope", "Unrelated"), "## CrateLens PASS\n"):
+            provider, writes = self.responses(verdict="PASS", title_override=broken)
+            with self.assertRaises(ValueError):
+                self.publish(provider, "success")
+            self.assertFalse(writes)
+
+    def test_completed_failures_need_their_diagnostics(self):
+        for verdict, change in (
+            ("VIOLATION", lambda doc, run: doc.update(findings=[])),
+            ("VIOLATION", lambda doc, run: doc["coverage"].update(gaps=[{"code": "compile_failed"}])),
+            ("INCOMPLETE", lambda doc, run: doc["coverage"].update(gaps=[])),
+            ("CONFIG_ERROR", lambda doc, run: doc.update(configuration_errors=[])),
+        ):
+            provider, writes = self.responses(verdict=verdict, change=change)
+            with self.assertRaises(ValueError):
+                self.publish(provider)
             self.assertFalse(writes)
 
     def test_stale_head_creates_no_feedback(self):

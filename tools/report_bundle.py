@@ -1,56 +1,132 @@
 """Check delivery of reports from one invocation before publishing its result."""
 import json
+import re
+
+CODES = {"PASS": 0, "OBSERVED": 0, "VIOLATION": 1, "INCOMPLETE": 2, "CONFIG_ERROR": 3}
+
+
+def verify_build(execution):
+    def present(text):
+        return isinstance(text, str) and text.strip()
+
+    def digest(value):
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value)
+
+    units, cfg, inputs = execution["units"], execution["unit_cfg"], execution["inputs"]
+    if (not isinstance(units, list) or not units or not isinstance(cfg, dict) or set(units) != set(cfg)
+            or not all(present(unit) and digest(value) for unit, value in cfg.items())
+            or not isinstance(inputs, list) or not inputs
+            or not all(present(row["file"]) and digest(row["sha256"]) for row in inputs)
+            or not present(execution["scenario"])
+            or not all(present(execution["compiler"][k]) for k in ("release", "host", "commit"))
+            or not all(present(execution["configuration"][k]) for k in ("target", "profile"))):
+        raise ValueError("CrateLens lacks evidence of a complete build")
+
+
+def verify_run(run, gated, violations):
+    errors, coverage = run["configuration_errors"], run["coverage"]
+    if not all(isinstance(field, list) for field in (errors, coverage["gaps"], coverage["exclusions"])):
+        raise ValueError("Invalid CrateLens diagnostics")
+    expected = "PASS" if gated else "OBSERVED"
+    if errors:
+        expected = "CONFIG_ERROR"
+    elif coverage["gaps"]:
+        expected = "INCOMPLETE"
+    elif violations:
+        expected = "VIOLATION"
+    if (run["verdict"] != expected or type(run["exit_code"]) is not int
+            or run["exit_code"] != CODES[expected]):
+        raise ValueError("CrateLens diagnostics disagree with the verdict")
+
+
+def verify_policy(report, required, selected):
+    policy, scenarios = report["policy_snapshot"], set(report["scenarios"])
+    if not report["gating"]:
+        if required or policy is not None or any(report[k] for k in ("findings", "rule_ids", "waiver_counts")):
+            raise ValueError("CrateLens did not establish the requested policy")
+        configured = set()
+    else:
+        if (not isinstance(policy, dict) or not isinstance(policy.get("rules"), dict)
+                or set(policy["rules"]) != set(report["rule_ids"])
+                or not isinstance(policy.get("scenarios"), dict)
+                or not isinstance(policy.get("waivers"), list) or not isinstance(policy.get("coverage"), list)):
+            raise ValueError("CrateLens policy snapshot is missing or inconsistent")
+        configured = set(policy["scenarios"])
+    if scenarios != (set(selected) or configured) or not scenarios <= configured:
+        raise ValueError("CrateLens did not check the expected scenarios")
 
 
 def verify_result(report, code, require_policy=False, selected=()):
-    verdict = report["verdict"]
-    codes = {"PASS": 0, "OBSERVED": 0, "VIOLATION": 1, "INCOMPLETE": 2, "CONFIG_ERROR": 3}
-    if report["schema_version"] != 2:
-        raise ValueError("Expected a schema 2 report from check")
-    if (type(report["exit_code"]) is not int or type(report["gating"]) is not bool
-            or codes[verdict] != code or report["exit_code"] != code):
-        raise ValueError("CrateLens verdict and process status disagree")
-    if code == 0:
-        policy = report["policy_snapshot"]
-        if ((require_policy and verdict != "PASS") or report["gating"] is not (verdict == "PASS")
-                or report["gating"] != (policy is not None)
-                or report["configuration_errors"] or report["coverage"]["gaps"]
-                or any(row["severity"] != "warning" for row in report["findings"])):
-            raise ValueError("CrateLens did not establish the requested check")
-        scenarios = report["scenarios"]
-        expected = selected or (policy["scenarios"] if policy is not None else {})
-        if not isinstance(scenarios, dict) or set(scenarios) != set(expected):
-            raise ValueError("CrateLens did not check the expected scenarios")
-        for result in scenarios.values() or (report,):
-            execution = result["execution"]
-            if (result["verdict"] != verdict or type(result["exit_code"]) is not int or result["exit_code"] != 0
-                    or result["coverage"]["gaps"] or result["configuration_errors"]
-                    or execution["checked_sha"] != report["execution"]["checked_sha"]
-                    or not execution["units"] or not execution["inputs"] or not execution["scenario"]
-                    or set(execution["units"]) != set(execution["unit_cfg"])
-                    or not all(execution["compiler"][k] for k in ("release", "host", "commit"))
-                    or not all(execution["configuration"][k] for k in ("target", "profile"))):
-                raise ValueError("CrateLens lacks evidence of a complete build")
+    if report["schema_version"] != 2 or report["exit_code"] != code or type(report["gating"]) is not bool:
+        raise ValueError("Expected a schema 2 report matching the process status")
+    gated, scenarios = report["gating"], report["scenarios"]
+    findings, ids, counts = report["findings"], report["rule_ids"], report["waiver_counts"]
+    if (not isinstance(scenarios, dict) or not all(isinstance(a, list) for a in (findings, ids, counts))
+            or any(not isinstance(row, dict) or row.get("severity") not in ("error", "warning") for row in findings)
+            or (scenarios and any(row["scenario"] not in scenarios for row in findings))):
+        raise ValueError("Invalid CrateLens policy evidence")
+    errors = {row.get("scenario") for row in findings if row["severity"] == "error"}
+    verify_run(report, gated, errors)
+    if code < 2:
+        verify_policy(report, require_policy, selected)
+        if not scenarios:
+            verify_build(report["execution"])
+    for name, run in scenarios.items():
+        verify_run(run, gated, name in errors)
+        sha = run["execution"]["checked_sha"]
+        # A failed scenario can stop before identifying its checkout.
+        if run["exit_code"] > code or ((sha is not None or code < 2) and sha != report["execution"]["checked_sha"]):
+            raise ValueError("CrateLens scenario conflicts with the overall result")
+        if run["exit_code"] < 2:
+            verify_build(run["execution"])
+
+
+def verify_markdown(report, markdown):
+    verdict, comparison = report["verdict"], report["comparison"]
+    lines = markdown.split("\n")
+    if [s for s in lines if s.startswith("## CrateLens ")] != [f"## CrateLens {verdict}"]:
+        raise ValueError("Missing or inconsistent CrateLens heading")
+    changes = [i for i, line in enumerate(lines) if line.startswith("CrateLens ") and " → " in line]
+    if comparison is None:
+        if changes:
+            raise ValueError("Unexpected CrateLens comparison")
+        return
+    # Early schema 2 releases put this line under Coverage and verdict.
+    if len(changes) != 1:
+        raise ValueError("Missing or ambiguous CrateLens comparison")
+    index, = changes
+    base = comparison["base_verdict"]
+    if (comparison["verdict"] != verdict or comparison["head_sha"] != report["execution"]["checked_sha"]
+            or comparison.get("gaps", report["coverage"]["gaps"]) != report["coverage"]["gaps"]
+            or comparison.get("configuration_errors", report["configuration_errors"]) != report["configuration_errors"]
+            or base not in CODES or lines[index] != f"CrateLens {base} → {verdict}."
+            or lines[index-2:index] not in (["## Policy, waivers and scope", ""], ["## Coverage and verdict", ""])):
+        raise ValueError("Missing or inconsistent CrateLens comparison")
 
 
 def verify(report, markdown, sarif, code, require_policy=False, selected=()):
     verify_result(report, code, require_policy, selected)
+    verify_markdown(report, markdown)
     run, = sarif["runs"]
     invocation, = run["invocations"]
     props = run["properties"]
     verdict = report["verdict"]
     sha = report["execution"]["checked_sha"]
     comparison = report["comparison"]
-    titles = {f"## CrateLens {v}" for v in ("PASS", "OBSERVED", "VIOLATION", "INCOMPLETE", "CONFIG_ERROR")}
+    # The first schema 2 releases did not include the build in SARIF.
+    if (props.get("analysisScope") != report.get("analysis_scope")
+            or any(props[k] != report["execution"][k] for k in ("compiler", "configuration", "units")
+                   if "analysis_scope" in report or k in props)
+            or ("ruleIds" in props and props["ruleIds"] != report["rule_ids"])
+            or props.get("waiverCounts") != report.get("waiver_counts")):
+        raise ValueError("CrateLens reports disagree on the build or policy")
     if (type(invocation["exitCode"]) is not int or invocation["exitCode"] != code
             or invocation["executionSuccessful"] is not (code < 2)
             or props["verdict"] != verdict or props["checkedSha"] != sha
             or (code == 0 and any(r["level"] == "error" for r in
                                   run["results"] + invocation.get("toolExecutionNotifications", [])))
             or props["scenarios"] != report["scenarios"]
-            or props["gating"] is not report["gating"] or props["comparison"] != comparison
-            or (comparison is not None and (comparison["verdict"] != verdict or comparison["head_sha"] != sha))
-            or [line for line in markdown.split("\n") if line in titles] != [f"## CrateLens {verdict}"]):
+            or props["gating"] is not report["gating"] or props["comparison"] != comparison):
         raise ValueError("CrateLens reports disagree on the revision or result")
 
 
@@ -59,7 +135,8 @@ def read(directory, process, fmt, require_policy=False, selected=()):
              for key, ext in (("json", "json"), ("markdown", "md"), ("sarif", "sarif"))}
     report = json.loads(files["json"])
     markdown = files["markdown"].decode("utf-8")
-    verify(report, markdown, json.loads(files["sarif"]), process.returncode, require_policy, selected)
+    sarif = json.loads(files["sarif"])
+    verify(report, markdown, sarif, process.returncode, require_policy, selected)
     if fmt == "text":
         matches = process.stdout.partition(b"\n")[0] == report["verdict"].encode("ascii")
     else:

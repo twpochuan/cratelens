@@ -27,8 +27,7 @@ class Delivery(unittest.TestCase):
         (base / "cratelens.toml").write_bytes(b"version=1")
         env = {"GITHUB_OUTPUT": str(root / "output"), "GITHUB_STEP_SUMMARY": str(summary), "CRATELENS_BASE_SHA": "1" * 40, "CRATELENS_HEAD_SHA": "2" * 40}
         before = delivery.bundle(base_verdict, env["CRATELENS_BASE_SHA"])[0]
-        after = delivery.bundle(verdict, env["CRATELENS_HEAD_SHA"], env["CRATELENS_BASE_SHA"])
-        after[0]["comparison"]["base_verdict"] = base_verdict
+        after = delivery.bundle(verdict, env["CRATELENS_HEAD_SHA"], env["CRATELENS_BASE_SHA"], base_verdict)
 
         def check(args, cwd, env, stdout):
             self.assertIn("--strict-waivers", args)
@@ -45,9 +44,11 @@ class Delivery(unittest.TestCase):
             return subprocess.CompletedProcess(args, after[0]["exit_code"], stdout=after[1].encode())
 
         with patch.dict(os.environ, env), patch.object(pr_check, "cli", return_value="cratelens"), \
-             patch("subprocess.run", side_effect=check), patch("sys.stderr"), \
+             patch("subprocess.run", side_effect=check), patch("sys.stderr") as errors, \
              patch("subprocess.check_output", side_effect=[env["CRATELENS_BASE_SHA"], env["CRATELENS_HEAD_SHA"]]):
             code = pr_check.main(base, head, out)
+            if damage and after[0]["exit_code"]:
+                errors.buffer.write.assert_called_once_with(after[1].encode())
             if not damage:
                 with self.assertRaises(ValueError):
                     pr_check.main(base, head, out)
@@ -64,6 +65,12 @@ class Delivery(unittest.TestCase):
             self.assertEqual(code, expected)
             self.assertEqual(summary.read_bytes(), (out / "cratelens.md").read_bytes())
             self.assertEqual(json.loads((out / "cratelens.json").read_bytes())["verdict"], verdict)
+
+    def test_keep_violation_diagnostics_without_publishing_partial_output(self):
+        code, out, summary = self.run_check("VIOLATION", lambda p: (p / "cratelens.sarif").unlink())
+        self.assertEqual(code, 2)
+        self.assertFalse(out.exists())
+        self.assertFalse(summary.exists())
 
     def test_report_must_come_from_this_process(self):
         for damage in (lambda p: (p / "cratelens.sarif").unlink(),

@@ -177,7 +177,7 @@ def main():
             summary = b"CrateLens reports unavailable or inconsistent. See the check diagnostics.\n"
     if complete or command == "diff":
         sys.stdout.buffer.write(result.stdout)
-    elif result.returncode in (2, 3) and result.stdout:
+    elif result.returncode in (1, 2, 3) and result.stdout:
         print("Unverified command output follows. Discard saved reports.", file=sys.stderr)
         sys.stderr.buffer.write(result.stdout)
     if summary and env.get("GITHUB_STEP_SUMMARY"):

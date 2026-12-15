@@ -53,7 +53,8 @@ def analyze(base, head, out):
             raise ValueError("Wrong revision or baseline verdict in the comparison")
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"CrateLens report delivery failed: {error}", file=sys.stderr)
-        if p.returncode in (2, 3):
+        if p.returncode in (1, 2, 3) and p.stdout:
+            print("Unverified command output follows. Discard saved reports.", file=sys.stderr)
             sys.stderr.buffer.write(p.stdout)
         return (3 if p.returncode == 3 else 2), None
     # Preserve completed negative reports too. Never publish a partial bundle.

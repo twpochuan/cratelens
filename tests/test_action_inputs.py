@@ -31,6 +31,7 @@ class ActionInputs(unittest.TestCase):
                 if env.get("CL_SCENARIO"):
                     for name in re.split(r"[,\n]", env["CL_SCENARIO"]):
                         if name.strip():
+                            doc["policy_snapshot"]["scenarios"][name.strip()] = {}
                             doc["scenarios"][name.strip()] = {k: doc[k] for k in
                                 ("execution", "exit_code", "verdict", "configuration_errors", "coverage")}
                     doc["execution"] = {"checked_sha": None}
@@ -43,7 +44,7 @@ class ActionInputs(unittest.TestCase):
             ok = subprocess.CompletedProcess([], status, stdout=stdout, stderr=b"")
             with patch.dict(os.environ, env, clear=True), \
                  patch.object(install, "install", return_value=(Path(folder), manifest)), \
-                 patch("sys.stdout") as log, patch("sys.stderr"), \
+                 patch("sys.stdout") as log, patch("sys.stderr") as errors, \
                  patch("subprocess.run", return_value=ok) as run, \
                  patch("subprocess.check_output", return_value="commit-hash: other"):
                 code = status if expected is None else expected
@@ -59,7 +60,17 @@ class ActionInputs(unittest.TestCase):
                     if command == "check":
                         self.assertNotIn("PASS", summary.read_text(encoding="utf-8"))
                         log.buffer.write.assert_not_called()
+                        if status:
+                            errors.buffer.write.assert_any_call(stdout)
                 return run.call_args.args[0][1:], run.call_args.kwargs["env"]
+
+    def test_mixed_outcome_retains_both_the_violation_and_gap(self):
+        def mixed(report):
+            bad = report["scenarios"]["dev"]
+            bad.update(verdict="VIOLATION", exit_code=1, coverage={"gaps": [], "exclusions": []})
+            report["findings"] = [{"severity": "error", "scenario": "dev"}]
+
+        self.invoke("check", value="INCOMPLETE", status=2, CL_SCENARIO="dev,release", change=mixed)
 
     def test_wrong_named_status_or_scope_cannot_authorize_a_pass(self):
         for field, value in (("exit_code", False), ("verdict", "OBSERVED"), ("exit_code", 2)):
@@ -77,6 +88,8 @@ class ActionInputs(unittest.TestCase):
             self.invoke("check", value=verdict, status=code)
         for ext in ("json", "sarif", "md"):
             self.invoke("check", damage=lambda p: (p / f"cratelens.{ext}").unlink(), expected=2)
+        self.invoke("check", value="VIOLATION", status=1, expected=2,
+                    damage=lambda p: (p / "cratelens.sarif").unlink())
         self.invoke("check", status=2, expected=2)
         self.invoke("check", status=3, expected=3)
         self.invoke("check", value="OBSERVED", CL_CONFIG="cratelens.toml", expected=2)
