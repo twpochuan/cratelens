@@ -92,6 +92,15 @@ pub(crate) struct Rule {
     pub reason: String,
 }
 
+// Only explicit standard library OS namespaces depend on a target family.
+pub(crate) fn target_family(pattern: &str) -> Option<&str> {
+    pattern
+        .strip_prefix("std::os::")?
+        .split("::")
+        .next()
+        .filter(|p| matches!(*p, "windows" | "unix"))
+}
+
 // A terminal recursive wildcard covers the named module itself and its descendants.
 pub(crate) fn matches(pattern: &str, path: &str) -> bool {
     match pattern.strip_suffix("::**") {

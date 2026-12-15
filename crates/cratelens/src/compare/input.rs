@@ -225,15 +225,27 @@ pub(super) fn parse(value: &Value) -> Result<Input, String> {
         {
             return Err("schema 2 report lacks scenarios or required policy snapshot".into());
         }
-        if !d.gating && (!d.findings.is_empty() || d.policy_snapshot.is_some()) {
-            return Err(
-                "a report without a policy cannot have findings or a policy snapshot".into(),
-            );
+        if !d.gating {
+            // An older producer could attach an empty policy to a failed
+            // selection. Keep the diagnostic without assuming any policy.
+            let early = d.overall.exit_code >= 2
+                && d.scenarios.is_empty()
+                && d.overall.execution.scenario.is_none()
+                && d.overall.execution.units.is_empty();
+            if !d.findings.is_empty()
+                || !d.waiver_counts.is_empty()
+                || !d.rule_ids.is_empty()
+                || d.policy_snapshot
+                    .as_ref()
+                    .is_some_and(|s| !early || s["rules"] != json!({}) || s["waivers"] != json!([]))
+            {
+                return Err("a report without a policy cannot claim policy evidence".into());
+            }
         }
     }
     let snapshot = d
         .policy_snapshot
-        .filter(|_| d.schema_version == 2)
+        .filter(|_| d.schema_version == 2 && d.gating)
         .or_else(|| {
             (!d.gating && d.overall.verdict == "OBSERVED" && d.rule_ids.is_empty())
                 .then(|| json!({"rules":{},"waivers":[],"scenarios":{},"coverage":[]}))
@@ -321,7 +333,14 @@ pub(super) fn parse(value: &Value) -> Result<Input, String> {
                 "active" => limit > 0 && n >= limit,
                 "unused_allow" => n < limit,
                 // A failed sibling can leave usage incomplete in a passing run.
-                "incomplete" => n < limit && d.overall.exit_code >= 2,
+                "incomplete" => {
+                    n < limit
+                        && d.overall.exit_code >= 2
+                        && (usage_rules.contains(&count.rule.as_str())
+                            || evidence
+                                .get(&count.scenario)
+                                .is_some_and(|run| run["direct_complete"] != true))
+                }
                 "outside-scenario" => limit > 0 && !evidence.contains_key(&count.scenario),
                 "not-applicable-on-host" => {
                     limit > 0
@@ -355,43 +374,6 @@ pub(super) fn parse(value: &Value) -> Result<Input, String> {
             return Err("unknown count scenario".into());
         }
         counts.insert(id, (count.observed, count.allowed, count.open));
-    }
-    if let Some(s) = &snapshot {
-        // A fully covered finding disappears, but its count may not.
-        // Concrete declarations can apply to several named executions.
-        let mut selected = BTreeMap::<&str, BTreeSet<&str>>::new();
-        for (name, run) in &evidence {
-            if run["direct_complete"] == true {
-                selected.entry(name).or_default().insert(name);
-                if let Some(alias) = run["signature"].as_str() {
-                    selected.entry(alias).or_default().insert(name);
-                }
-            }
-        }
-        for w in s["waivers"].as_array().expect("validated waiver list") {
-            let rule = w["rule"].as_str().ok_or("missing waiver rule")?;
-            let scenario = w["scenario"].as_str().ok_or("missing waiver scenario")?;
-            let key: Key =
-                serde_json::from_value(w["key"].clone()).map_err(|_| "invalid waiver key")?;
-            let count = w["count"]
-                .as_u64()
-                .filter(|n| *n > 0)
-                .ok_or("invalid waiver limit")?;
-            for &name in selected.get(scenario).into_iter().flatten() {
-                let id = (rule.to_owned(), name.to_owned(), key.clone());
-                let actual = counts.get(&id).map(|row| row.1).or_else(|| {
-                    let (status, limit) = unavailable.get(&id)?;
-                    (status == "not-applicable-on-host").then_some(*limit)
-                });
-                if actual != Some(count) {
-                    return Err("missing or inconsistent count for declared waiver".into());
-                }
-            }
-            let id = json!([rule, scenario, key]).to_string();
-            if declared_waivers.insert(id, w.clone()).is_some() {
-                return Err("duplicate waiver declaration".into());
-            }
-        }
     }
     Ok(Input {
         declared_waivers,
