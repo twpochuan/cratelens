@@ -83,6 +83,37 @@ pub(super) struct Input {
     pub gating: bool,
     pub declared_waivers: BTreeMap<String, Value>,
 }
+
+impl Input {
+    pub(super) fn declared(&self, id: &Identity) -> Option<u64> {
+        let (rule, scenario, key) = id;
+        let declaration = |name: &str| {
+            self.declared_waivers
+                .get(&json!([rule, name, key]).to_string())
+                .and_then(|w| w["count"].as_u64())
+        };
+        let signature = self
+            .evidence
+            .get(scenario)
+            .and_then(|r| r["signature"].as_str());
+        let named = declaration(scenario);
+        let alias = signature.filter(|s| s != scenario).and_then(declaration);
+        // An early failure can leave a named build without its concrete
+        // signature. That can hide an older allowance for this key only.
+        let unresolved = signature.is_none()
+            && !scenario.contains(";target=")
+            && self.declared_waivers.values().any(|w| {
+                w["rule"] == rule.as_str()
+                    && w["scenario"]
+                        .as_str()
+                        .is_some_and(|s| s.contains(";target="))
+                    && w["key"] == json!(key)
+            });
+        let known = self.waivers_known && !unresolved && !(named.is_some() && alias.is_some());
+        known.then(|| named.or(alias).unwrap_or_default())
+    }
+}
+
 // An explicit usage gap can preserve a positive result for direct checks.
 // Older reports and runs without actual rule or unit evidence stay partial.
 fn direct_complete(r: &Run, usage_rules: &[&str]) -> bool {
@@ -122,6 +153,12 @@ fn valid_signatures(e: &Execution) -> bool {
 }
 
 fn check_run(r: &Run, schema: u32, aggregate: bool) -> Result<(), String> {
+    if schema == 2
+        && let Some(sha) = &r.execution.checked_sha
+        && (!matches!(sha.len(), 40 | 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err("invalid checked revision".into());
+    }
     let expected = match r.verdict.as_str() {
         "PASS" | "OBSERVED" => 0,
         "VIOLATION" => 1,
@@ -182,11 +219,17 @@ pub(super) fn parse(value: &Value) -> Result<Input, String> {
     {
         return Err("report omits a more severe scenario verdict".into());
     }
-    if d.schema_version == 2
-        && (!value["scenarios"].is_object()
-            || d.gating && d.overall.exit_code < 2 && d.policy_snapshot.is_none())
-    {
-        return Err("schema 2 report lacks scenarios or required policy snapshot".into());
+    if d.schema_version == 2 {
+        if !value["scenarios"].is_object()
+            || d.gating && d.overall.exit_code < 2 && d.policy_snapshot.is_none()
+        {
+            return Err("schema 2 report lacks scenarios or required policy snapshot".into());
+        }
+        if !d.gating && (!d.findings.is_empty() || d.policy_snapshot.is_some()) {
+            return Err(
+                "a report without a policy cannot have findings or a policy snapshot".into(),
+            );
+        }
     }
     let snapshot = d
         .policy_snapshot
@@ -222,6 +265,8 @@ pub(super) fn parse(value: &Value) -> Result<Input, String> {
     if d.scenarios.is_empty() {
         if let Some(name) = &d.overall.execution.scenario {
             evidence.insert(name.clone(), scope(&d.overall, &usage_rules));
+        } else if d.schema_version == 2 && d.overall.exit_code < 2 && !d.findings.is_empty() {
+            return Err("missing scenario for completed findings".into());
         }
     } else {
         let mut errors = BTreeSet::new();
@@ -238,16 +283,19 @@ pub(super) fn parse(value: &Value) -> Result<Input, String> {
                 }
             }
         }
+        let mut revision = d.overall.execution.checked_sha.as_ref();
         for (name, run) in &d.scenarios {
             check_run(run, d.schema_version, false)?;
             if d.schema_version == 2 {
-                if let (Some(sha), Some(expected)) =
-                    (&run.execution.checked_sha, &d.overall.execution.checked_sha)
-                    && sha != expected
+                if let Some(sha) = &run.execution.checked_sha
+                    && revision.replace(sha).is_some_and(|known| known != sha)
                 {
                     return Err(format!("scenario {name} has a different checked revision"));
                 }
-                if run.exit_code < 2 && errors.contains(name.as_str()) != (run.exit_code == 1) {
+                if run.exit_code < 2
+                    && (errors.contains(name.as_str()) != (run.exit_code == 1)
+                        || d.gating == (run.verdict == "OBSERVED"))
+                {
                     return Err(format!("scenario {name} findings contradict its verdict"));
                 }
             }
@@ -258,13 +306,36 @@ pub(super) fn parse(value: &Value) -> Result<Input, String> {
     let mut unavailable = BTreeMap::new();
     let mut counts = BTreeMap::new();
     for count in d.waiver_counts {
-        if count.allowed > 0 {
+        if snapshot.is_none() && count.allowed > 0 {
             let waiver = json!({"rule":count.rule,"scenario":count.scenario,"key":count.key,"count":count.allowed});
             let id = json!([count.rule, count.scenario, count.key]).to_string();
             declared_waivers.insert(id, waiver);
         }
         if count.open != count.observed.saturating_sub(count.allowed) {
             return Err("inconsistent open count".into());
+        }
+        if d.schema_version == 2 {
+            let (n, limit) = (count.observed, count.allowed);
+            let consistent = match count.status.as_str() {
+                "open" => limit == 0 && n > 0,
+                "active" => limit > 0 && n >= limit,
+                "unused_allow" => n < limit,
+                // A failed sibling can leave usage incomplete in a passing run.
+                "incomplete" => n < limit && d.overall.exit_code >= 2,
+                "outside-scenario" => limit > 0 && !evidence.contains_key(&count.scenario),
+                "not-applicable-on-host" => {
+                    limit > 0
+                        && evidence.get(&count.scenario).is_some_and(|run| {
+                            run["exclusions"].as_array().is_some_and(|xs| {
+                                xs.iter().any(|x| x["code"] == "not-applicable-on-host")
+                            })
+                        })
+                }
+                _ => false,
+            };
+            if !consistent {
+                return Err("waiver status contradicts its counts".into());
+            }
         }
         let id = (count.rule, count.scenario, count.key);
         if unavailable.contains_key(&id) || counts.contains_key(&id) {
@@ -286,11 +357,40 @@ pub(super) fn parse(value: &Value) -> Result<Input, String> {
         counts.insert(id, (count.observed, count.allowed, count.open));
     }
     if let Some(s) = &snapshot {
-        // Concrete runs may apply legacy scenario aliases. Preserve the declared spelling.
-        declared_waivers.clear();
+        // A fully covered finding disappears, but its count may not.
+        // Concrete declarations can apply to several named executions.
+        let mut selected = BTreeMap::<&str, BTreeSet<&str>>::new();
+        for (name, run) in &evidence {
+            if run["direct_complete"] == true {
+                selected.entry(name).or_default().insert(name);
+                if let Some(alias) = run["signature"].as_str() {
+                    selected.entry(alias).or_default().insert(name);
+                }
+            }
+        }
         for w in s["waivers"].as_array().expect("validated waiver list") {
-            let id = json!([w["rule"], w["scenario"], w["key"]]).to_string();
-            declared_waivers.insert(id, w.clone());
+            let rule = w["rule"].as_str().ok_or("missing waiver rule")?;
+            let scenario = w["scenario"].as_str().ok_or("missing waiver scenario")?;
+            let key: Key =
+                serde_json::from_value(w["key"].clone()).map_err(|_| "invalid waiver key")?;
+            let count = w["count"]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or("invalid waiver limit")?;
+            for &name in selected.get(scenario).into_iter().flatten() {
+                let id = (rule.to_owned(), name.to_owned(), key.clone());
+                let actual = counts.get(&id).map(|row| row.1).or_else(|| {
+                    let (status, limit) = unavailable.get(&id)?;
+                    (status == "not-applicable-on-host").then_some(*limit)
+                });
+                if actual != Some(count) {
+                    return Err("missing or inconsistent count for declared waiver".into());
+                }
+            }
+            let id = json!([rule, scenario, key]).to_string();
+            if declared_waivers.insert(id, w.clone()).is_some() {
+                return Err("duplicate waiver declaration".into());
+            }
         }
     }
     Ok(Input {

@@ -2,7 +2,7 @@ mod input;
 mod render;
 pub(crate) use render::markdown;
 
-use input::{Identity, Input};
+use input::{Identity, Input, Key};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -107,31 +107,8 @@ fn count(i: &Input, id: &Identity) -> ((u64, u64, u64), bool) {
     if let Some((_, allowed)) = i.unavailable.get(id) {
         return ((0, *allowed, 0), true);
     }
-    let (rule, scenario, key) = id;
-    let declaration = |name: &str| {
-        i.declared_waivers
-            .get(&json!([rule, name, key]).to_string())
-            .and_then(|w| w["count"].as_u64())
-    };
-    let signature = i
-        .evidence
-        .get(scenario)
-        .and_then(|r| r["signature"].as_str());
-    let named = declaration(scenario);
-    let alias = signature.filter(|s| s != scenario).and_then(declaration);
-    // An early failure can leave a named build without its concrete
-    // signature. That can hide an older allowance for this key only.
-    let unresolved = signature.is_none()
-        && !scenario.contains(";target=")
-        && i.declared_waivers.values().any(|w| {
-            w["rule"] == rule.as_str()
-                && w["scenario"]
-                    .as_str()
-                    .is_some_and(|s| s.contains(";target="))
-                && w["key"] == json!(key)
-        });
-    let known = i.waivers_known && !unresolved && !(named.is_some() && alias.is_some());
-    ((0, named.or(alias).unwrap_or_default(), 0), known)
+    let allowance = i.declared(id);
+    ((0, allowance.unwrap_or_default(), 0), allowance.is_some())
 }
 
 fn retained(a: &Input, b: &Input, rule: &str, scenario: &str) -> bool {
@@ -183,13 +160,119 @@ fn witness(i: &Input, id: &Identity) -> Option<Value> {
     })
 }
 
+// Count ordinary open sites exactly. A cycle witness can include closed
+// edges or overlap another witness, so verify its keys without summing it.
+// A configuration error can stop the producer before waiver application.
+fn check_counts(input: &Input, scenario: Option<&str>) -> Result<(), String> {
+    let complete = |name: &str| {
+        input
+            .evidence
+            .get(name)
+            .is_some_and(|r| r["direct_complete"] == true)
+    };
+    let mut seen = BTreeMap::new();
+    for f in &input.findings {
+        let name = f["scenario"]
+            .as_str()
+            .or(scenario)
+            .ok_or("missing finding scenario")?;
+        if scenario
+            .is_some_and(|s| s != name || (!f["scenario"].is_null() && !f["scenario"].is_string()))
+        {
+            return Err("finding contradicts its execution scenario".into());
+        }
+        let kind = f["kind"].as_str().ok_or("missing finding kind")?;
+        if matches!(kind, "rule_target_absent" | "vacuous_rule" | "unused_allow") {
+            continue;
+        }
+        if !complete(name) {
+            continue;
+        }
+        let rule = f["rule"].as_str().ok_or("missing finding rule")?;
+        let origin = f["origin"].as_str().ok_or("missing finding origin")?;
+        let edges = if kind == "cycle" {
+            f["edges"]
+                .as_array()
+                .filter(|v| !v.is_empty())
+                .ok_or("missing cycle edges")?
+                .as_slice()
+        } else {
+            std::slice::from_ref(f)
+        };
+        let mut open = false;
+        let mut component = BTreeSet::new();
+        for edge in edges {
+            let key = Key {
+                source: edge["source"]
+                    .as_str()
+                    .ok_or("missing finding source")?
+                    .into(),
+                target: edge["target"]
+                    .as_str()
+                    .ok_or("missing finding target")?
+                    .into(),
+                kind: kind.into(),
+                origin: origin.into(),
+            };
+            if kind == "cycle" && !component.insert(key.clone()) {
+                return Err("duplicate edge in cycle component".into());
+            }
+            let id = (rule.into(), name.into(), key);
+            let &(observed, _, pending) =
+                input.counts.get(&id).ok_or("missing count for finding")?;
+            if kind == "cycle"
+                && edge["count"]
+                    .as_u64()
+                    .is_none_or(|n| n == 0 || n > observed)
+            {
+                return Err("cycle edge contradicts its count".into());
+            }
+            open |= pending > 0;
+            *seen.entry(id).or_insert(0u64) += 1;
+        }
+        if !open {
+            return Err("finding has no open count".into());
+        }
+    }
+    for (id, &(observed, allowed, pending)) in &input.counts {
+        if !complete(&id.1) {
+            continue;
+        }
+        if observed > 0 && !input.rules.contains_key(&id.0) {
+            return Err("observed count for an unknown rule".into());
+        }
+        if input.snapshot.is_some() && input.declared(id).is_some_and(|n| n != allowed) {
+            return Err("allowance contradicts the policy snapshot".into());
+        }
+        if pending > 0 {
+            let n = seen.get(id).copied().unwrap_or_default();
+            if n == 0 || (id.2.kind != "cycle" && n != pending) {
+                return Err("open count contradicts report findings".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read(value: &Value) -> Result<Input, String> {
+    let input = input::parse(value)?;
+    if value["schema_version"] == 2 {
+        let scenario = value["scenarios"]
+            .as_object()
+            .filter(|s| s.is_empty())
+            .and_then(|_| value["execution"]["scenario"].as_str());
+        check_counts(&input, scenario)?;
+    }
+    Ok(input)
+}
+
 pub(crate) fn changes(
     base: &Value,
     head: &Value,
     expected_base_sha: Option<&str>,
 ) -> Result<Value, String> {
-    let a = input::parse(base)?;
-    let b = input::parse(head)?;
+    let a = read(base)?;
+    let b = read(head)?;
     if let Some(expected) = expected_base_sha
         && (!matches!(expected.len(), 40 | 64)
             || !expected.bytes().all(|c| c.is_ascii_hexdigit())

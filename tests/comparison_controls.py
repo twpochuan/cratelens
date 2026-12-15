@@ -54,6 +54,9 @@ def failures(ws, run, current, failed):
         assert named["after_allowed_known"] == (after is active)
     inactive = copy.deepcopy(active)
     inactive["waiver_counts"][0].update(status="not-applicable-on-host", observed=0)
+    inactive["scenarios"][scenario]["coverage"]["exclusions"] = [
+        {"code": "not-applicable-on-host", "detail": "Target family excluded"}
+    ]
     for before, after in [(active, inactive), (inactive, active)]:
         result = compare(ws, run, before, after)
         assert not result["waivers"]
@@ -206,6 +209,15 @@ pub mod right { pub fn call() { crate::left::call(); } }
     sarif, = json.loads((ws / "bundle/cratelens.sarif").read_bytes())["runs"]
     assert sarif["properties"]["comparison"] == release["comparison"]
     assert release["comparison"] == compare(ws, run, dev, release)
+    for count in (0, 9, None):
+        bad = copy.deepcopy(dev)
+        cycle, = [f for f in bad["findings"] if f["kind"] == "cycle"]
+        if count is None:
+            cycle["edges"].append(cycle["edges"][0])
+        else:
+            cycle["edges"][0]["count"] = count
+        (ws / "edge.json").write_text(json.dumps(bad))
+        run(ws, "diff", "edge.json", "dev.json", status=3)
     config.write_text(policy + '[scenarios.optimized]\nprofile="release"\n')
     named = json.loads(run(ws, "check", "--format", "json", status=1))
     for left, right in [(dev, release), (release, dev), (dev, named), (named, dev)]:
@@ -250,3 +262,86 @@ pub mod right { pub fn call() { crate::left::call(); } }
         (ws / "bad.json").write_text(json.dumps(bad))
         run(ws, "diff", "dev.json", "bad.json", status=3)
         run(ws, "diff", "bad.json", "dev.json", status=3)
+
+
+def integrity(ws, run, policy, src):
+    """Contradict one fact at a time in real schema 2 reports."""
+    (ws / "src").mkdir(parents=True)
+    (ws / "Cargo.toml").write_text('[package]\nname="demo"\nversion="0.1.0"\nedition="2024"\n')
+    cfg = ws / "cratelens.toml"
+    config = policy + '[scenarios.dbg]\nprofile="dev"\n[scenarios.opt]\nprofile="release"\n'
+    cfg.write_text(config)
+    source = ws / "src/lib.rs"
+    code = src.replace("blocked();", "#[cfg(debug_assertions)] { blocked(); blocked(); }")
+    source.write_text(code)
+
+    def check(status=1, *args):
+        return json.loads(run(ws, "check", "--format", "json", *args, status=status))
+
+    good = check()
+    assert len(good["findings"]) == 2 and len(good["waiver_counts"]) == 1
+    assert good["scenarios"]["opt"]["verdict"] == "PASS"
+    reference = ws / "good.json"
+    reference.write_text(json.dumps(good))
+
+    def reject(bad, online=False):
+        (ws / "bad.json").write_text(json.dumps(bad))
+        for a, b in [(reference, "bad.json"), ("bad.json", reference)]:
+            run(ws, "diff", a, b, status=3)
+        if online:
+            failed = check(3, "--base", "bad.json")
+            assert failed["configuration_errors"] and not failed.get("comparison")
+            assert compare(ws, run, good, failed)["verdict"] == "CONFIG_ERROR"
+
+    for size in (40, 64):
+        sample = copy.deepcopy(good)
+        sample["execution"]["checked_sha"] = None
+        for name in ("dbg", "opt"):
+            sample["scenarios"][name]["execution"]["checked_sha"] = "a" * size
+            assert not compare(ws, run, good, sample)["counts"]
+        sample["scenarios"]["dbg"]["execution"]["checked_sha"] = "b" * size
+        reject(sample)
+    bad = copy.deepcopy(good)
+    bad["scenarios"]["opt"]["verdict"] = "OBSERVED"
+    reject(bad)
+    for invalid in ("", "unknown", "z" * 40):
+        reject(dict(good, execution=dict(good["execution"], checked_sha=invalid)))
+
+    row, = good["waiver_counts"]
+    reject(dict(good, waiver_counts=[]), online=True)
+    for changes in ({"scenario": "opt"}, {"observed": 1, "open": 1}, {"status": "unused_allow"},
+                    {"observed": 3, "open": 3}, {"observed": 3, "allowed": 1, "status": "active"}):
+        reject(dict(good, waiver_counts=[dict(row, **changes)]))
+    reject(dict(good, findings=good["findings"][:1]))
+    reject(dict(good, waiver_counts=[row, dict(row, key=dict(row["key"], source="demo::orphan"))]))
+    bad = copy.deepcopy(good)
+    bad["findings"][0]["source"] = "demo::renamed"
+    reject(bad)
+
+    # A failed sibling cannot erase the evidence of a completed run.
+    source.write_text(code + '#[cfg(not(debug_assertions))] compile_error!("partial");\n')
+    partial = check(2)
+    assert not compare(ws, run, good, partial)["counts"]
+    reject(dict(partial, waiver_counts=[]))
+    source.write_text(code)
+    draft = run(ws, "init", status=0)
+    signature = good["scenarios"]["dbg"]["execution"]["scenario"]
+    legacy = draft.replace('scenario = "dbg"', f'scenario = "{signature}"')
+    cfg.write_text(legacy)
+    covered = check(0)
+    assert not compare(ws, run, covered, covered)["counts"]
+    reject(dict(covered, waiver_counts=[]))
+    reject(dict(covered, policy_snapshot=dict(covered["policy_snapshot"], waivers=[])))
+    cfg.write_text(draft)
+    named = check(0)
+    reject(dict(named, waiver_counts=[]))
+    for status in ("outside-scenario", "not-applicable-on-host", "incomplete"):
+        reject(dict(named, waiver_counts=[dict(named["waiver_counts"][0], status=status, observed=0)]))
+    cfg.write_text(legacy + "\n[[waivers]]\n" + draft.split("[[waivers]]", 1)[1])
+    invalid = check(3)
+    assert len(invalid["findings"]) == 2 and not invalid["waiver_counts"]
+    assert not compare(ws, run, invalid, invalid)["counts"]
+    cfg.write_text(policy)
+    unnamed = check()
+    unnamed["findings"][0]["scenario"] = "other"
+    reject(unnamed)

@@ -173,7 +173,9 @@ To compare while checking your edits and keep the current check's exit code
   cratelens check --base target/before/cratelens.json
 
 Exit 0 means the comparison completed, even if a check failed. Exit 3 means
-invalid arguments, invalid or unreadable reports or a base identity mismatch.";
+invalid arguments, invalid or unreadable reports or a base identity mismatch.
+If scenario revisions, verdicts or open counts disagree within a report,
+recover the original JSON or rerun the check for that revision and build.";
 
 const DOCTOR: &str = "Verify the active Rust compiler and the matching CrateLens driver.
 

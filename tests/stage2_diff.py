@@ -275,6 +275,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         offline = Path(tmp)
         failed_policy(offline / "errors")
+        comparison_controls.integrity(offline / "integrity", run, POLICY, SRC)
         comparison_controls.profile_witnesses(offline / "profiles", run, POLICY)
         comparison_controls.preview(offline / "preview", run, POLICY, SRC)
         comparison_controls.cycle_bundle(offline / "cycles", run)
