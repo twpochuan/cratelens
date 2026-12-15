@@ -23,6 +23,8 @@ struct Count {
 struct Execution {
     checked_sha: Option<String>,
     scenario: Option<String>,
+    #[serde(default)]
+    usage_roots: Value,
     configuration: Value,
     compiler: Value,
     units: BTreeSet<String>,
@@ -38,6 +40,8 @@ struct Source {
 }
 #[derive(Deserialize)]
 struct Coverage {
+    #[serde(default)]
+    usage_only_gap: bool,
     gaps: Vec<Value>,
     exclusions: Vec<Value>,
 }
@@ -52,6 +56,7 @@ struct Run {
 #[derive(Deserialize)]
 struct Document {
     schema_version: u32,
+    analyzer_version: Option<String>,
     gating: bool,
     rule_ids: BTreeSet<String>,
     waiver_counts: Vec<Count>,
@@ -65,15 +70,57 @@ struct Document {
 pub(super) type Identity = (String, String, Key);
 pub(super) struct Input {
     pub sha: Option<String>,
+    pub version: Option<String>,
     pub verdict: String,
     pub rules: BTreeMap<String, Value>,
     pub snapshot: Option<Value>,
+    pub policy_known: bool,
+    pub waivers_known: bool,
+    pub unavailable: BTreeMap<Identity, (String, u64)>,
     pub counts: BTreeMap<Identity, (u64, u64, u64)>,
     pub evidence: BTreeMap<String, Value>,
     pub findings: Vec<Value>,
     pub gating: bool,
     pub declared_waivers: BTreeMap<String, Value>,
 }
+// An explicit usage gap can preserve a positive result for direct checks.
+// Older reports and runs without actual rule or unit evidence stay partial.
+fn direct_complete(r: &Run, usage_rules: &[&str]) -> bool {
+    let e = &r.execution;
+    let present = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    r.exit_code < 2
+        || (r.exit_code == 2
+            && r.coverage.usage_only_gap
+            && !r.coverage.gaps.is_empty()
+            && r.coverage.gaps.iter().all(|g| g["code"] == "uncovered_cfg")
+            && !e.units.is_empty()
+            && valid_signatures(e)
+            && e.scenario.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && ["profile", "target"]
+                .iter()
+                .all(|&k| present(&e.configuration[k]))
+            && ["release", "host", "commit"]
+                .iter()
+                .all(|&k| present(&e.compiler[k]))
+            && !usage_rules.is_empty()
+            && usage_rules.iter().all(|&id| {
+                e.usage_roots[id].as_object().is_some_and(|m| {
+                    m.values().all(|reasons| {
+                        reasons
+                            .as_array()
+                            .is_some_and(|a| a.iter().all(Value::is_string))
+                    })
+                })
+            }))
+}
+
+fn valid_signatures(e: &Execution) -> bool {
+    e.unit_cfg.keys().eq(e.units.iter())
+        && e.unit_cfg
+            .values()
+            .all(|v| v.len() == 64 && v.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
 fn check_run(r: &Run, schema: u32, aggregate: bool) -> Result<(), String> {
     let expected = match r.verdict.as_str() {
         "PASS" | "OBSERVED" => 0,
@@ -95,28 +142,19 @@ fn check_run(r: &Run, schema: u32, aggregate: bool) -> Result<(), String> {
     if !valid {
         return Err("report diagnostics contradict its verdict".into());
     }
-    if schema == 2 && !aggregate && r.exit_code < 2 {
-        let cfg = &r.execution.unit_cfg;
-        if cfg.keys().ne(r.execution.units.iter())
-            || cfg
-                .values()
-                .any(|v| v.len() != 64 || !v.bytes().all(|c| c.is_ascii_hexdigit()))
-        {
-            return Err(
-                "complete report lacks a valid cfg signature for each selected unit".into(),
-            );
-        }
+    if schema == 2 && !aggregate && r.exit_code < 2 && !valid_signatures(&r.execution) {
+        return Err("complete report lacks a valid cfg signature for each selected unit".into());
     }
     Ok(())
 }
-fn scope(r: &Run) -> Value {
+fn scope(r: &Run, usage_rules: &[&str]) -> Value {
     let files: BTreeMap<_, _> = r
         .execution
         .inputs
         .iter()
         .map(|input| (&input.file, &input.sha256))
         .collect();
-    json!({"complete":r.exit_code<2,"configuration":r.execution.configuration,"compiler":r.execution.compiler,
+    json!({"signature":r.execution.scenario,"complete":r.exit_code<2,"direct_complete":direct_complete(r, usage_rules),"configuration":r.execution.configuration,"compiler":r.execution.compiler,
         "units":r.execution.units,"unit_cfg":r.execution.unit_cfg,"files":files,"exclusions":r.coverage.exclusions,"gaps":r.coverage.gaps})
 }
 pub(super) fn parse(value: &Value) -> Result<Input, String> {
@@ -175,19 +213,24 @@ pub(super) fn parse(value: &Value) -> Result<Input, String> {
         }
         rules.extend(map.clone());
     }
+    let usage_rules = rules
+        .iter()
+        .filter(|(_, rule)| d.gating && rule["kind"] == "unreferenced")
+        .map(|(id, _)| id.as_str())
+        .collect::<Vec<_>>();
     let mut evidence = BTreeMap::new();
     if d.scenarios.is_empty() {
-        evidence.insert(
-            d.overall.execution.scenario.clone().unwrap_or_default(),
-            scope(&d.overall),
-        );
+        if let Some(name) = &d.overall.execution.scenario {
+            evidence.insert(name.clone(), scope(&d.overall, &usage_rules));
+        }
     } else {
         for (name, run) in &d.scenarios {
             check_run(run, d.schema_version, false)?;
-            evidence.insert(name.clone(), scope(run));
+            evidence.insert(name.clone(), scope(run, &usage_rules));
         }
     }
     let mut declared_waivers = BTreeMap::new();
+    let mut unavailable = BTreeMap::new();
     let mut counts = BTreeMap::new();
     for count in d.waiver_counts {
         if count.allowed > 0 {
@@ -198,22 +241,24 @@ pub(super) fn parse(value: &Value) -> Result<Input, String> {
         if count.open != count.observed.saturating_sub(count.allowed) {
             return Err("inconsistent open count".into());
         }
+        let id = (count.rule, count.scenario, count.key);
+        if unavailable.contains_key(&id) || counts.contains_key(&id) {
+            return Err("ambiguous count identity".into());
+        }
         if matches!(
             count.status.as_str(),
             "outside-scenario" | "not-applicable-on-host"
         ) {
+            if count.observed != 0 {
+                return Err("an inapplicable waiver cannot have observations".into());
+            }
+            unavailable.insert(id, (count.status, count.allowed));
             continue;
         }
-        if !evidence.contains_key(&count.scenario)
-            || counts
-                .insert(
-                    (count.rule, count.scenario, count.key),
-                    (count.observed, count.allowed, count.open),
-                )
-                .is_some()
-        {
-            return Err("ambiguous count or scenario identity".into());
+        if !evidence.contains_key(&id.1) {
+            return Err("unknown count scenario".into());
         }
+        counts.insert(id, (count.observed, count.allowed, count.open));
     }
     if let Some(s) = &snapshot {
         // Concrete runs may apply legacy scenario aliases. Preserve the declared spelling.
@@ -226,7 +271,17 @@ pub(super) fn parse(value: &Value) -> Result<Input, String> {
     Ok(Input {
         declared_waivers,
         sha: d.overall.execution.checked_sha,
+        version: d.analyzer_version,
         verdict: d.overall.verdict,
+        // Schema 1 can identify declared rules and observed allowances
+        // without preserving all their settings. A failed load cannot.
+        policy_known: snapshot.is_some()
+            || (d.schema_version == 1
+                && d.gating
+                && (d.overall.exit_code < 2 || !d.rule_ids.is_empty())),
+        waivers_known: snapshot.is_some()
+            || (d.schema_version == 1 && d.gating && d.overall.exit_code < 2),
+        unavailable,
         rules,
         snapshot,
         counts,

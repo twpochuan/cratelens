@@ -28,6 +28,7 @@ struct Unit {
     refs: Vec<Reference>,
     ambiguous_templates: BTreeSet<u64>,
     unattributed_references: usize,
+    inactive_items: BTreeSet<(String, usize, usize, &'static str)>,
     unmatched_macro: Option<(String, usize, usize)>,
 }
 
@@ -69,6 +70,31 @@ impl Callbacks for Capture {
         let Some(src) = tcx.sess.io.input.opt_path().and_then(|p| canonical(p).ok()) else {
             return Compilation::Continue;
         };
+        // rustc retains some inactive identifiers for diagnostics. Never
+        // publish arbitrary cfg values or treat this as an exhaustive list.
+        let inactive_items = tcx
+            .stripped_cfg_items(LOCAL_CRATE)
+            .iter()
+            .filter_map(|item| {
+                let (cfg, span) = &item.cfg;
+                if span.is_dummy() || span.from_expansion() {
+                    return None;
+                }
+                let (file, line, column) = self.paths.location(tcx.sess.source_map(), *span)?;
+                let condition = match cfg {
+                    rustc_hir::attrs::CfgEntry::NameValue { name, .. } => match name.as_str() {
+                        "windows" => "windows",
+                        "unix" => "unix",
+                        "test" => "test",
+                        "feature" => "feature",
+                        "debug_assertions" => "debug_assertions",
+                        _ => "other",
+                    },
+                    _ => "other",
+                };
+                Some((file, line, column, condition))
+            })
+            .collect();
         let mut collector = Collector::new(tcx, &mut self.paths);
         collector.root_module();
         tcx.hir_walk_toplevel_module(&mut collector);
@@ -96,6 +122,7 @@ impl Callbacks for Capture {
             })
         });
         self.unit = Some(Unit {
+            inactive_items,
             reads: Default::default(),
             package_dir: self.package_dir.clone(),
             src,

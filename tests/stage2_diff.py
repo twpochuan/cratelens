@@ -5,6 +5,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+import comparison_controls
+
 ROOT = Path(__file__).resolve().parents[1]
 BIN = (ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / "debug" /
        ("cratelens.exe" if os.name == "nt" else "cratelens")).resolve()
@@ -67,16 +69,18 @@ def first_use(ws):
     source.write_text(blocked)
     violation = run(ws, "check", "--base", before, "--report-dir", "target/after", status=1)
     assert violation.startswith("VIOLATION\n") and "domain-files" in violation
-    assert "new `domain-files` (error)" in violation
+    assert "new `domain-files` (error)" in violation[:8000]
     assert json.loads(run(ws, "diff", before, after, "--format", "json", status=0))["verdict"] == "VIOLATION"
 
     source.write_text(blocked + 'compile_error!("incomplete build");\n')
     incomplete = run(ws, "check", "--base", after, status=2)
     assert "cargo check --workspace --all-targets" in incomplete
     assert "coverage_changed" in incomplete and "Resolved findings" not in incomplete
+    assert "compile_failed" in incomplete[:8000]
     source.write_text(clean)
     fixed = run(ws, "check", "--base", after, status=0)
-    assert fixed.startswith("PASS\n") and "code_fix" in fixed
+    assert fixed.startswith("PASS\n") and "evidence_changed" in fixed
+    assert "inactive inline cfg" in fixed
     source.write_text(clean + "pub mod infrastructure { fn unused() {} }\n")
     assert "cratelens help rules" in run(ws, "check", status=2)
     owners = guide[guide.index("[modules.app.owners]"):].split("\n\n", 1)[0]
@@ -86,6 +90,88 @@ def first_use(ws):
     warning = run(ws, "check", "--strict-waivers", "--base", before, status=0)
     assert "## New or increased findings" in warning and "new `usage` (warning)" in warning, warning
     assert "CrateLens PASS → PASS." in warning
+
+
+def failed_policy(ws):
+    # A failed policy load says nothing about which rules the author changed.
+    (ws / "src").mkdir(parents=True)
+    (ws / "Cargo.toml").write_text('[package]\nname="demo"\nversion="0.1.0"\nedition="2024"\n')
+    (ws / "src/lib.rs").write_text(SRC)
+    policy = ws / "cratelens.toml"
+    observed, baseline = ws / "observed.json", ws / "baseline.json"
+    observed.write_text(run(ws, "check", "--format", "json", status=0), encoding="utf-8")
+    policy.write_text(POLICY)
+    policy.write_text(run(ws, "init", status=0), encoding="utf-8")
+    baseline.write_text(run(ws, "check", "--format", "json", status=0), encoding="utf-8")
+    expected = json.loads(baseline.read_bytes())
+    assert expected["waiver_counts"][0]["allowed"] == 1
+
+    def compare(before, after):
+        return json.loads(run(ws, "diff", before, after, "--format", "json", status=0))
+
+    def failure(name, *args, cwd=ws, status=3):
+        bundle = ws / name
+        result = json.loads(run(cwd, "check", "--base", baseline, "--format", "json", "--report-dir", bundle,
+                                *args, status=status))
+        record = bundle / "cratelens.json"
+        assert result["comparison"] == compare(baseline, record)
+        assert result["comparison"]["verdict"] == result["verdict"]
+        assert not result["scenarios"] and not result["execution"]["units"]
+        assert not any(r["id"] == "" for r in result["comparison"]["scope"])
+        assert not compare(observed, record)["initial_adoption"]
+        diagnostic = (result["configuration_errors"] or [g["detail"] for g in result["coverage"]["gaps"]])[0]
+        assert diagnostic
+        if name == "unknown":
+            assert diagnostic == "unknown scenario missing"
+            assert (bundle / "cratelens.md").read_text(encoding="utf-8").count(diagnostic) == 1
+            assert run(ws, "diff", record, record, status=0).count(diagnostic) == 1
+        return record, result
+
+    empty = ws.parent / "no-workspace"
+    empty.mkdir()
+    for saved, result in (failure("unknown", "--scenario", "missing"),
+                          failure("no-root", "--config", policy, cwd=empty, status=2)):
+        assert result["policy_snapshot"] == expected["policy_snapshot"]
+        assert result["gating"] and result["rule_ids"] == expected["rule_ids"] == ["store"]
+        for change in [compare(baseline, saved), compare(saved, baseline)]:
+            assert change["policy_history_complete"] and not change["rules"] and not change["waivers"]
+            assert {r["change"] for r in change["counts"]} == {"coverage_changed"}
+    comparison_controls.failures(ws, run, expected, result)
+    policy.write_text(POLICY.replace('"store"', '"other"'))
+    renamed, _ = failure("renamed", "--scenario", "missing")
+    policy.write_text("version=1\n")
+    none, _ = failure("none", "--scenario", "missing")
+    for path in [renamed, none]:
+        for before, after in [(baseline, path), (path, baseline)]:
+            comparison = compare(before, after)
+            side = "before" if before == path else "after"
+            row, = comparison["counts"]
+            assert row[side + "_unavailable"] == "rule-absent" and not row[side + "_complete"]
+            assert row["change"] == ("rule_added" if before == path else "rule_removed")
+            rendered = run(ws, "diff", before, after, status=0)
+            assert "unknown scenario missing" in rendered and "rule-absent" in rendered
+            assert "Evidence keys with more open" not in rendered
+    # Older, internally contradictory reports still require a fresh check.
+    result["rule_ids"] = []
+    invalid = ws / "broken.json"
+    invalid.write_text(json.dumps(result))
+    run(ws, "diff", baseline, invalid, status=3)
+    policy.write_text("invalid")
+    for saved, result in (failure("invalid"), failure("absent", "--config", "absent.toml"),
+                          failure("undiscovered", cwd=empty, status=2)):
+        assert result["policy_snapshot"] is None
+        for change in [compare(baseline, saved), compare(saved, baseline)]:
+            assert not change["initial_adoption"] and not change["policy_history_complete"]
+            assert not change["rules"] and not change["waivers"] and not change["scenarios"]
+            assert {r["change"] for r in change["counts"]} == {"policy_unknown"}
+    sentinel = json.loads(observed.read_bytes())
+    sentinel.update(schema_version=1, execution={"units": [], "compiler": None, "configuration": None})
+    observed.write_text(json.dumps(sentinel))
+    assert compare(observed, baseline)["initial_adoption"]
+    sentinel["rule_ids"] = ["store"]
+    observed.write_text(json.dumps(sentinel))
+    unknown = compare(observed, baseline)
+    assert not unknown["initial_adoption"] and not unknown["policy_history_complete"]
 
 
 def policy_examples(ws):
@@ -186,6 +272,9 @@ def main():
         ["rustup", "show", "active-toolchain"], cwd=ROOT, encoding="utf-8").split()[0])
     with tempfile.TemporaryDirectory() as tmp:
         offline = Path(tmp)
+        failed_policy(offline / "errors")
+        comparison_controls.preview(offline / "preview", run, POLICY, SRC)
+        comparison_controls.cycle_bundle(offline / "cycles", run)
         first_use(offline / "first use")
         policy_examples(offline / "policy examples")
         w = offline / "workspace"
@@ -222,8 +311,11 @@ def main():
             return diff
 
         source.write_text(SRC.replace("blocked();", ""))
-        fixed = probe(0, "code_fix")
+        fixed = probe(0, "evidence_changed")
         assert fixed["counts"][0]["before"]["open"] == 1 and fixed["counts"][0]["after"]["open"] == 0
+        source.write_text(SRC.replace("blocked();", "#[cfg(any())] { blocked(); }"))
+        hidden = probe(0, "evidence_changed")
+        assert not hidden["scope"] and hidden["counts"][0]["witness_side"] == "base", hidden
         source.write_text(SRC.replace("blocked();", "blocked(); blocked();"))
         probe(1, "increased")
         source.write_text(SRC)
@@ -235,7 +327,31 @@ def main():
                        json.dumps(orig["execution"]["scenario"]) +
                        '\nkey={source="demo::caller",target="demo::blocked",kind="call",origin="source"}\n')
         assert probe(0, "waived")["waivers"][0]["change"] == "added"
+        summary = run(offline, "diff", base, head, status=0)
+        assert "Waivers with changes: 1" in summary[:8000] and "VIOLATION → PASS" in summary[:8000]
         waived = json.loads(head.read_text(encoding="utf-8"))
+        # Fewer references, but one more open violation. Classification
+        # alone cannot tell a reviewer which direction the open count moved.
+        source.write_text(SRC.replace("blocked();", "blocked(); blocked();"))
+        cfg.write_text(cfg.read_text().replace("count=1", "count=2"))
+        covered = json.loads(run(w, "check", "--format", "json", status=0))
+        assert covered["waiver_counts"][0]["observed"] == 2
+        base.write_text(json.dumps(covered))
+        head.write_text(json.dumps(orig))
+        paired = run(offline, "diff", base, head, status=0)
+        increases = paired.split("## New or increased findings")[1].split("## Other")[0]
+        assert "open 0 → 1, observed 2 → 1, allowed 2 → 0" in increases, paired
+        assert "Representative head evidence" in increases and "code_fix" not in paired
+        # Version metadata and shifted diagnostic samples are explanatory.
+        changed = {**orig, "analyzer_version": "0.0.0-preview"}
+        base.write_text(json.dumps(changed))
+        result = json.loads(run(offline, "diff", base, head, "--format", "json", status=0))
+        assert result["base_analyzer_version"] == "0.0.0-preview" and not result["scope"] and not result["counts"]
+        assert "Analyzer changed" in run(offline, "diff", base, head, status=0)
+        changed.pop("analyzer_version")
+        base.write_text(json.dumps(changed))
+        assert "Analyzer changed" not in run(offline, "diff", base, head, status=0)
+        head.write_text(json.dumps(waived))
         historical_waiver = {**waived, "schema_version": 1}
         for field in ("scenarios", "policy_snapshot", "comparison"):
             historical_waiver.pop(field, None)

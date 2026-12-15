@@ -260,7 +260,7 @@ cratelens check --config cratelens.toml --report-dir target/cratelens-before
 cratelens check --config cratelens.toml --base target/cratelens-before/cratelens.json
 ```
 
-The comparison shows which findings appeared or disappeared and whether any rules or waivers changed. You can also compare two saved reports offline with `cratelens diff`.
+Look for new open findings and changes to rules, waivers, or build coverage. If fewer references appear, inspect the edit. Moving a call behind an inactive `#[cfg]` can look just like deleting it. Compare saved reports offline with `cratelens diff` or see `cratelens help diff` for how to read incomplete results.
 
 ## Optional CI
 
@@ -299,7 +299,7 @@ cratelens check --config cratelens.toml --strict-waivers --report-dir cratelens-
 
 CrateLens runs `cargo check` with a matching compiler driver. It uses the definitions, inferred types, and expanded code that `rustc` sees. That's how it follows a renamed error type back to SQLite, identifies an inferred method call, or spots a reference introduced by a macro.
 
-When a check can't cover a required build, it reports `INCOMPLETE` and keeps any confirmed findings. When comparing two reports, it shows changes to rules, waivers, and coverage first so you can tell why a finding disappeared.
+A `PASS` on macOS can miss a call inside `#[cfg(windows)]`. Check the host, target, profile, and features in the report. CrateLens shows examples of inactive items when rustc provides locations. Even an empty list can miss whole branches. Run the relevant build to check them. A missing required build yields `INCOMPLETE` and keeps confirmed findings.
 
 ### Costs and limits
 

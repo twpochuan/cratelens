@@ -152,6 +152,14 @@ Usage: cratelens diff BASE.json HEAD.json [--format markdown|json]
 
 Use the earlier JSON report first. Review policy, waiver and coverage
 changes. A lower count marked coverage_changed cannot confirm a fix.
+Even evidence_changed can mean a call moved behind an inactive cfg.
+Inspect that edit and rerun the relevant builds with the same policy.
+
+For each JSON counts row, check before_complete and after_complete.
+If false, positive observations are minimums and zero can mean unknown.
+Read *_unavailable for inapplicable rows and *_allowed_known before
+using an allowance. For a cycle, use witness_side and the witness's
+finding_index to find the complete path in the corresponding report.
   --format FORMAT   Print markdown (default) or json.
   CRATELENS_BASE_SHA, if set, requires the base report's full Git commit ID
   (40 or 64 hexadecimal characters). Git HEAD alone cannot identify edits.

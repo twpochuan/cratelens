@@ -53,12 +53,15 @@ def offline_help(directory):
         "doctor": ["--probe", f"rustup toolchain install {channel}", "rustc-dev",
                    f"rustup run {channel} cratelens doctor", f"rustup run {channel} cratelens check"],
         "init": ["--strict-direct-deps", "cratelens.draft.toml", "waiver"],
-        "diff": ["BASE.json HEAD.json", "--format", "CRATELENS_BASE_SHA"],
+        "diff": ["BASE.json HEAD.json", "--format", "CRATELENS_BASE_SHA",
+                 "before_complete", "after_complete", "evidence_changed", "allowed_known"],
         "check": ["rule_ids", "VIOLATION", "INCOMPLETE", "CONFIG_ERROR"],
     }.items():
         text = invoke("help", name)
         assert text == invoke(name, "-h") == invoke(name, "--help")
         assert f"Usage: cratelens {name}" in text and all(word in text for word in required)
+    assert "inactive_items" in invoke("help", "reports")
+    assert "inline statements" in invoke("help", "coverage")
     for args in [("unknown",), ("help", "unknown"), ("unknown", "--help"), ("init", "--bad")]:
         assert "--help" in invoke(*args, status=3)
     assert "doctor --help" in invoke("doctor", status=2)

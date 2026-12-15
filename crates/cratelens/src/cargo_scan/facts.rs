@@ -9,6 +9,7 @@ use std::path::Path;
 pub(crate) struct Scan {
     pub unit_cfg: BTreeMap<String, BTreeSet<String>>,
     pub inputs: Vec<crate::report::Input>,
+    pub inactive_items: BTreeSet<crate::report::InactiveItem>,
     pub refs: Vec<Reference>,
     pub gaps: Vec<String>,
     pub units: Vec<String>,
@@ -189,7 +190,10 @@ pub(super) fn reconcile(
                     }
                 });
                 match trusted_inputs(&unit, root, &build_dir) {
-                    Ok(inputs) => scan.inputs.extend(inputs),
+                    Ok(inputs) => {
+                        unit.sample_inactive(&inputs, &label, &mut scan.inactive_items);
+                        scan.inputs.extend(inputs);
+                    }
                     Err(reason) => {
                         scan.gaps
                             .push(format!("driver_io_error: {label}: {reason}"));

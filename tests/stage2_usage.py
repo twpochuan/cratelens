@@ -1,4 +1,5 @@
 """Check root discovery and feature-dependent reachability against native Cargo units."""
+import copy
 import json
 import os
 from pathlib import Path
@@ -58,25 +59,99 @@ def qualify(ws):
     assert usage_findings(check(ws, 0, "--features", "app/extra")).keys() == common
     cfg.write_text(base + '\nseverity = "error"\n', encoding="utf-8")
     assert {f["severity"] for f in usage_findings(check(ws, 1)).values()} == {"error"}
-    cfg.write_text(base + SCENARIOS, encoding="utf-8")
+    cfg.write_text(base + SCENARIOS + """
+[[rules.forbid]]
+id = "direct"
+from = "app::main"
+to = ["internal::cross_crate"]
+""", encoding="utf-8")
     subset = check(ws, 2, "--scenario", "default")
     assert not usage_findings(subset)
     assert any(g["code"] == "uncovered_cfg" and "extended" in g["detail"]
                for g in subset["coverage"]["gaps"]), subset
-    aggregate = check(ws, 0)
+    aggregate = check(ws, 1)
     # Enabling the extra feature changes the compiler ordinal of Stable::shifted.
     assert usage_findings(aggregate).keys() == common, aggregate["findings"]
     assert aggregate["scenarios"].keys() == {"default", "extended"}
     for scope in aggregate["scenarios"].values():
         assert_roots(scope["execution"])
     app = ws / "app/src/main.rs"
-    app.write_text(app.read_text(encoding="utf-8") +
+    twice = app.read_text(encoding="utf-8").replace(
+        "internal::cross_crate();", "internal::cross_crate(); internal::cross_crate();")
+    app.write_text(twice, encoding="utf-8")
+    subset = check(ws, 2, "--scenario", "default")
+    selected = cfg.read_text(encoding="utf-8")
+    cfg.write_text(selected.replace("internal::explicit_root", "internal::absent"), encoding="utf-8")
+    no_root = check(ws, 2)
+    assert all("explicit root" in g["detail"] for g in no_root["coverage"]["gaps"])
+    cfg.write_text(selected + '\n[coverage]\nrequired_files=["absent.rs"]\n', encoding="utf-8")
+    unread = check(ws, 2, "--scenario", "default")
+    assert not unread["scenarios"]["default"]["coverage"].get("usage_only_gap")
+    cfg.write_text(selected, encoding="utf-8")
+    app.write_text(twice +
                    '\n#[cfg(feature = "extra")]\ncompile_error!("Unavailable user");\n',
                    encoding="utf-8")
     partial = check(ws, 2)
     assert partial["scenarios"]["default"]["coverage"]["gaps"] == []
     assert partial["scenarios"]["extended"]["coverage"]["gaps"]
     assert not usage_findings(partial), partial["findings"]
+
+    def compare(before, after):
+        for path, doc in [("before", before), ("after", after)]:
+            (ws / path).write_text(json.dumps(doc), encoding="utf-8")
+        return json.loads(subprocess.check_output(
+            [CLI, "diff", "before", "after", "--format", "json"], cwd=ws, encoding="utf-8"))
+
+    # Absence in the default scenario still depends on the extended build.
+    # A confirmed direct reference in the default build remains comparable.
+    for incomplete in [partial, subset]:
+        for before, after in [(aggregate, incomplete), (incomplete, aggregate)]:
+            result = compare(before, after)
+            usage = [c for c in result["counts"] if c["rule"] == "usage"]
+            assert usage and all(c["change"] == "coverage_changed" for c in usage), result
+            assert all(c["before_complete"] == (before is aggregate)
+                       and c["after_complete"] == (after is aggregate) for c in usage)
+    def direct(a, b):
+        row, = [c for c in compare(a, b)["counts"]
+                if c["rule"] == "direct" and c["scenario"] == "default"]
+        return row
+
+    for incomplete in [partial, subset, no_root]:
+        inc = direct(aggregate, incomplete)
+        assert inc["change"] == "increased" and inc["after_complete"], inc
+        assert inc["before"]["open"] == 1 and inc["after"]["open"] == 2
+        dec = direct(incomplete, aggregate)
+        assert dec["before_complete"] and dec["after_complete"]
+    assert not direct(aggregate, unread)["after_complete"]
+    assert not direct(unread, aggregate)["before_complete"]
+    # Only current, coherent runs with evidence of usage checks may
+    # distinguish a usage-only gap from lost direct evidence.
+    for mutation in ["old", "legacy", "absent", "other", "empty", "no-roots", "no-cfg",
+                     "compiler", "configuration", "scenario"]:
+        copy_of_run = copy.deepcopy(subset)
+        run = copy_of_run["scenarios"]["default"]
+        assert run["coverage"]["usage_only_gap"]
+        if mutation == "old":
+            del run["coverage"]["usage_only_gap"]
+        elif mutation == "legacy":
+            copy_of_run["schema_version"] = 1
+        elif mutation == "absent":
+            copy_of_run["policy_snapshot"]["rules"]["usage"]["kind"] = "forbid"
+        elif mutation == "other":
+            run["coverage"]["gaps"][0]["code"] = "compile_failed"
+        elif mutation == "empty":
+            run["execution"].update(units=[], unit_cfg={})
+        elif mutation == "no-roots":
+            del run["execution"]["usage_roots"]
+        elif mutation == "no-cfg":
+            run["execution"]["unit_cfg"] = {}
+        elif mutation == "scenario":
+            run["execution"]["scenario"] = " "
+        else:
+            key = "commit" if mutation == "compiler" else "profile"
+            run["execution"][mutation][key] = " "
+        item = direct(aggregate, copy_of_run)
+        assert not item["after_complete"] and item["change"] == "coverage_changed", (mutation, item)
 
 
 def derive_and_test_usage(ws):

@@ -280,6 +280,13 @@ A read does not establish that every cfg branch ran. Select the relevant
 features and targets. A file exclusive to one build cannot meet a shared
 requirement across two builds.
 
+A PASS on one host can miss code such as #[cfg(windows)] on Linux.
+Check the host, target, profile and feature options. Inspect the first two
+inactive examples in the summary or up to twelve per build in JSON.
+An empty list can still miss inline statements and other regions.
+Run the appropriate native build or enable the missing feature, for example
+  cratelens check --config cratelens.toml --features my_feature
+
 Inspect coverage.gaps and execution.inputs for the affected build. For
 named builds these fields are under scenarios.NAME.
 An uncovered_cfg gap makes the result INCOMPLETE. coverage.exclusions
@@ -349,6 +356,8 @@ Prefer cratelens.json for automation. Check schema_version before parsing.
   execution.configuration Profile, target and feature selection
   execution.units         Compilation units, with cfg digests in unit_cfg
   execution.inputs        Observed paths and SHA-256 hashes
+  execution.inactive_items  Sampled locations and broad cfg conditions
+  execution.inactive_items_truncated  More than twelve samples available
   scenarios.NAME          Named build verdict, execution and coverage
   findings                Rule, source, target, kind, severity and location
                           when available. Inspect via, origin and reason.
@@ -363,6 +372,8 @@ cycle edge use findings[].edges[].location in the original report.
 
 Check configuration_errors first, then coverage.gaps, then error findings.
 An incomplete run retains confirmed findings. Review warnings even on PASS.
+If coverage.usage_only_gap is true, direct checks in that build completed.
+Run all required scenarios and check the entry points for unreferenced.
 rule_target_absent can indicate a typo or inactive code. vacuous_rule can
 signal a rule that allows everything. Health checks cannot verify every
 external path. Exercise the rule with a known violation before trusting it.

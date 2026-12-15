@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 fn safe(s: &str) -> String {
@@ -44,51 +45,84 @@ fn lines(out: &mut String, v: &Value, group: &str) {
         }
     }
 }
+fn increased(row: &Value) -> bool {
+    row["before_complete"] == true
+        && row["after_unavailable"].is_null()
+        && row["change"] != "policy_unknown"
+        && row["after"]["open"].as_u64() > row["before"]["open"].as_u64()
+}
+
+fn number(row: &Value, side: &str, key: &str) -> String {
+    let n = &row[side][key];
+    if key == "allowed" {
+        if row[format!("{side}_allowed_known")] == true {
+            return n.to_string();
+        }
+    } else if let Some(status) = row[format!("{side}_unavailable")].as_str() {
+        return safe(status);
+    } else if row[format!("{side}_complete")] == true {
+        return n.to_string();
+    } else if n.as_u64().is_some_and(|n| n > 0) {
+        return format!("at least {n}");
+    }
+    "unknown".into()
+}
+
 fn counts(out: &mut String, v: &Value, increases: bool) {
     for row in v["counts"].as_array().into_iter().flatten() {
         let change = field(row, "change");
-        if matches!(change.as_str(), "new" | "increased" | "allowance_reduced") != increases {
+        if increased(row) != increases {
             continue;
         }
         writeln!(
             out,
-            "- {} `{}`{} in `{}`: `{}` → `{}` (open {} → {}, observed {} → {}, allowed {} → {})",
+            "- {} `{}`{} in `{}`: `{}` → `{}` ({}) from origin `{}` (open {} → {}, observed {} → {}, allowed {} → {})",
             change,
             field(row, "rule"),
             severity(&row["witness"]),
             field(row, "scenario"),
             field(&row["key"], "source"),
             field(&row["key"], "target"),
-            row["before"]["open"],
-            row["after"]["open"],
-            row["before"]["observed"],
-            row["after"]["observed"],
-            row["before"]["allowed"],
-            row["after"]["allowed"]
+            field(&row["key"], "kind"),
+            field(&row["key"], "origin"),
+            number(row, "before", "open"),
+            number(row, "after", "open"),
+            number(row, "before", "observed"),
+            number(row, "after", "observed"),
+            number(row, "before", "allowed"),
+            number(row, "after", "allowed")
         )
         .unwrap();
-        if change == "coverage_changed" {
+        if change == "coverage_changed" && !increases {
             out.push_str("  - Coverage changed. Recheck the same build before concluding the issue is fixed.\n");
         }
         let f = &row["witness"];
         if !f.is_null() {
-            write!(out, "  - {}", field(f, "reason")).unwrap();
-            if f["location"].is_object() {
+            write!(
+                out,
+                "  - Representative {} evidence",
+                field(row, "witness_side")
+            )
+            .unwrap();
+            if !field(f, "reason").is_empty() {
+                write!(out, " — {}", field(f, "reason")).unwrap();
+            }
+            let location = &f["location"];
+            if location.is_object() {
                 write!(
                     out,
                     " at `{}:{}:{}`",
-                    field(&f["location"], "file"),
-                    f["location"]["line"],
-                    f["location"]["column"]
+                    field(location, "file"),
+                    location["line"],
+                    location["column"]
                 )
                 .unwrap();
             }
-            for hop in f["hops"].as_array().into_iter().flatten() {
+            if let Some(index) = f["finding_index"].as_u64() {
                 write!(
                     out,
-                    " · `{}` → `{}`",
-                    field(hop, "source"),
-                    field(hop, "target")
+                    " (matching edge, see findings[{index}] for the {}-hop cycle)",
+                    f["hop_count"]
                 )
                 .unwrap();
             }
@@ -97,14 +131,119 @@ fn counts(out: &mut String, v: &Value, increases: bool) {
     }
 }
 
+fn diagnostics(out: &mut String, v: &Value) -> String {
+    let mut details = String::new();
+    for (kind, name) in [
+        ("configuration_errors", "Configuration errors"),
+        ("gaps", "Coverage gaps"),
+    ] {
+        let messages = |key: &str| {
+            v[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|item| {
+                    if let Some(error) = item.as_str() {
+                        format!("Configuration error: {}", safe(error))
+                    } else {
+                        format!("{}: {}", field(item, "code"), field(item, "detail"))
+                    }
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        let base = messages(&format!("base_{kind}"));
+        let head = messages(kind);
+        if base.is_empty() && head.is_empty() {
+            continue;
+        }
+        writeln!(
+            out,
+            "- {name}: {} base, {} head, {} new.",
+            base.len(),
+            head.len(),
+            head.difference(&base).count()
+        )
+        .unwrap();
+        // Keep both sides visible in short PR previews, even after a large failure.
+        let mut show = |side: &str, message: &str, first: bool| {
+            if first {
+                let end = message.floor_char_boundary(500);
+                if end == message.len() {
+                    writeln!(out, "- {side} — {message}").unwrap();
+                    return;
+                }
+                writeln!(out, "- {side} — {}…", &message[..end]).unwrap();
+            }
+            writeln!(details, "- {side} — {message}").unwrap();
+        };
+        for (i, m) in head.difference(&base).enumerate() {
+            show("Head", m, i == 0);
+        }
+        for (i, m) in head.intersection(&base).enumerate() {
+            show("Base and head", m, i == 0);
+        }
+        for (i, m) in base.difference(&head).enumerate() {
+            show("Base", m, i == 0);
+        }
+    }
+    details
+}
+
 pub(crate) fn markdown(v: &Value) -> String {
     let mut out = String::from("## Policy, waivers and scope\n\n");
+    writeln!(
+        out,
+        "CrateLens {} → {}.\n",
+        field(v, "base_verdict"),
+        field(v, "verdict")
+    )
+    .unwrap();
+    if v["base_analyzer_version"].is_string()
+        && v["analyzer_version"].is_string()
+        && v["base_analyzer_version"] != v["analyzer_version"]
+    {
+        writeln!(
+            out,
+            "Analyzer changed from `{}` to `{}`. This can affect the findings.\n",
+            field(v, "base_analyzer_version"),
+            field(v, "analyzer_version")
+        )
+        .unwrap();
+    }
+    let changes = |k: &str| v[k].as_array().map_or(0, Vec::len);
+    for (kind, label) in [
+        ("rules", "Rules"),
+        ("waivers", "Waivers"),
+        ("scenarios", "Scenarios"),
+        ("scope", "Execution scopes"),
+    ] {
+        let count = changes(kind);
+        if count > 0 {
+            writeln!(out, "- {label} with changes: {count}").unwrap();
+        }
+    }
+    if v["coverage_policy"]["before"] != v["coverage_policy"]["after"] {
+        out.push_str("- Required coverage changed.\n");
+    }
+    let more = v["counts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| increased(row))
+        .count();
+    if more != 0 {
+        writeln!(out, "Evidence keys with more open findings: {more}.\n").unwrap();
+    }
+    let details = diagnostics(&mut out, v);
     if v["initial_adoption"] == true {
         out.push_str("Initial policy adoption.\n\n");
     }
     if v["policy_history_complete"] == false {
         out.push_str("Full policy history is unavailable for this comparison.\n\n");
     }
+    out.push_str("\n## New or increased findings\n\n");
+    counts(&mut out, v, true);
+    out.push_str("\n## Policy changes\n\n");
     for section in ["rules", "waivers", "scenarios"] {
         lines(&mut out, v, section);
     }
@@ -117,6 +256,8 @@ pub(crate) fn markdown(v: &Value) -> String {
         )
         .unwrap();
     }
+    out.push_str("\n## Coverage and verdict\n\n");
+    out.push_str(&details);
     for row in v["scope"].as_array().into_iter().flatten() {
         writeln!(
             out,
@@ -135,9 +276,15 @@ pub(crate) fn markdown(v: &Value) -> String {
             .unwrap();
         }
     }
-    out.push_str("\n## New or increased findings\n\n");
-    counts(&mut out, v, true);
     out.push_str("\n## Other finding and waiver changes\n\n");
+    if v["counts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|row| row["change"] == "evidence_changed")
+    {
+        out.push_str("Fewer references were observed. An inactive inline cfg can also hide a reference. Review the source change.\n\n");
+    }
     counts(&mut out, v, false);
     for row in v["health"].as_array().into_iter().flatten() {
         writeln!(
@@ -149,18 +296,6 @@ pub(crate) fn markdown(v: &Value) -> String {
             field(row, "reason")
         )
         .unwrap();
-    }
-    writeln!(
-        out,
-        "\n## Coverage and verdict\n\nCrateLens {} → {}.",
-        field(v, "base_verdict"),
-        field(v, "verdict")
-    )
-    .unwrap();
-    for row in v["scope"].as_array().into_iter().flatten() {
-        for gap in row["after"]["gaps"].as_array().into_iter().flatten() {
-            writeln!(out, "- `{}` {}", field(row, "id"), field(gap, "detail")).unwrap();
-        }
     }
     out
 }
