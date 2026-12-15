@@ -1,5 +1,6 @@
+use super::diagnostic::{Diagnostic, cargo_failure};
 use super::invocation::{
-    Error, RunDir, cargo, feature_args, missing_lock_message, selection_error,
+    Error, RunDir, cargo, missing_lock_message, selection_error, workspace_check,
 };
 use crate::{launcher::Toolchain, selection::Selection};
 use serde::Deserialize;
@@ -88,11 +89,6 @@ enum Message {
     #[serde(other)]
     Other,
 }
-#[derive(Deserialize)]
-struct Diagnostic {
-    level: String,
-    message: String,
-}
 
 #[derive(Default)]
 pub(super) struct Build {
@@ -151,21 +147,10 @@ fn check_command(
     wrapper: &Path,
     compiler: &Path,
 ) -> Command {
-    let mut command = cargo();
+    let mut command = workspace_check(s, &tc.host);
     command
         .current_dir(root)
-        .args([
-            "check",
-            "--workspace",
-            "--all-targets",
-            "--keep-going",
-            "--message-format=json",
-            "--color=never",
-            "--profile",
-        ])
-        .arg(&s.profile)
-        .arg("--target")
-        .arg(s.target.as_ref().unwrap_or(&tc.host))
+        .args(["--message-format=json", "--color=never"])
         .arg("--target-dir")
         .arg(output)
         .env("CARGO_TARGET_DIR", output)
@@ -185,7 +170,6 @@ fn check_command(
         .env("CRATELENS_FACTS_DIR", facts)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    feature_args(&mut command, s);
     command
 }
 
@@ -204,7 +188,7 @@ impl CargoResult {
     }
 }
 
-fn collect(mut command: Command) -> Result<CargoResult, Error> {
+fn collect(root: &Path, mut command: Command) -> Result<CargoResult, Error> {
     let mut child = command
         .spawn()
         .map_err(|e| Error::Incomplete(format!("compile_failed: cargo check: {e}")))?;
@@ -221,10 +205,7 @@ fn collect(mut command: Command) -> Result<CargoResult, Error> {
             Ok(Message::Artifact(artifact)) => build.artifacts.push(artifact),
             Ok(Message::Finished { success }) => build.finished = Some(success),
             Ok(Message::Diagnostic { target, message }) if message.level == "error" => {
-                build.gaps.push(format!(
-                    "compile_failed: {}: {}",
-                    target.name, message.message
-                ));
+                build.gaps.push(message.summary(root, &target.name));
             }
             Ok(_) => {}
             Err(e) => build.gaps.push(format!(
@@ -271,13 +252,14 @@ pub(super) fn build(
     // Let Cargo resolve its configured lock (including inherited or included config) read-only.
     let mut locked = command();
     locked.arg("--locked");
-    let mut outcome = collect(locked)?;
-    if outcome.missing_lock() {
+    let mut outcome = collect(root, locked)?;
+    let private_lock = outcome.missing_lock();
+    if private_lock {
         // Cargo distinguishes absent locks from existing locks that need updating. Only
         // the absent case may resolve a new graph, using an entirely private lockfile.
         let mut isolated = command();
         isolated.env("CARGO_RESOLVER_LOCKFILE_PATH", run.0.join("Cargo.lock"));
-        outcome = collect(isolated)?;
+        outcome = collect(root, isolated)?;
     }
     let CargoResult {
         mut build,
@@ -301,13 +283,26 @@ pub(super) fn build(
             .iter()
             .any(|s| s.starts_with("compile_failed:") || s.starts_with("toolchain_mismatch:"))
         {
-            let reason = diagnostics
-                .lines()
-                .find(|s| s.starts_with("error: "))
-                .unwrap_or("Cargo did not complete");
+            let reason = cargo_failure(&diagnostics);
             build
                 .gaps
                 .push(format!("compile_failed: {reason} ({result})"));
+        }
+        // A lib and its test harness can emit identical compiler diagnostics.
+        build.gaps.sort();
+        build.gaps.dedup();
+        if let Some(first) = build
+            .gaps
+            .iter_mut()
+            .find(|g| g.starts_with("compile_failed:"))
+        {
+            first.push('\n');
+            first.push_str(&super::invocation::reproduce(
+                s,
+                &tc.release,
+                &tc.host,
+                private_lock,
+            ));
         }
     } else if build.finished != Some(true) {
         build

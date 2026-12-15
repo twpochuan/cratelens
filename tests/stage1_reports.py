@@ -228,6 +228,66 @@ def nested_uris(parent, validator):
     assert locations == {"call": rel, "limits.file_lines": rel}, locations
 
 
+def compiler_diagnostics(ws, validator):
+    (ws / "src").mkdir(parents=True)
+    manifest = ws / "Cargo.toml"
+    package = ('[package]\nname="legacy"\nversion="0.1.0"\nedition="2021"\n'
+               'rust-version="1.80"\n[features]\nfast=[]\nother=[]\n')
+    manifest.write_text(package, encoding="utf-8")
+    source = ws / "src/lib.rs"
+    code = ("#![deny(warnings)]\n"
+            "pub fn bytes(buf: &[u8]) -> std::slice::Iter<u8> { buf.iter() } // private excerpt\n")
+    source.write_text(code, encoding="utf-8")
+    (ws / "cratelens.toml").write_text('version=1\n', encoding="utf-8")
+    lock = ws / "Cargo.lock"
+    first = check(ws, "text", 2)
+    assert "disposable copy" in first and "--locked" not in first and not lock.exists(), first
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=ws, check=True)
+    before = lock.read_bytes()
+    opts = ["--profile", "release", "--features", "other,fast", "--no-default-features"]
+    bundle = ws / "reports"
+    text = check(ws, "text", 2, "--report-dir", bundle, *opts)
+    report = json.loads((bundle / "cratelens.json").read_bytes())
+    markdown = (bundle / "cratelens.md").read_text(encoding="utf-8")
+    sarif = json.loads((bundle / "cratelens.sarif").read_bytes())
+    validator.validate(sarif)
+    gap, = report["coverage"]["gaps"]
+    assert gap["code"] == "compile_failed"
+    compiler = report["execution"]["compiler"]
+    command = ["rustup", "run", compiler["release"], "cargo", "check", "--workspace",
+               "--all-targets", "--keep-going", "--profile", "release", "--target", compiler["host"],
+               "--no-default-features", "--features", "fast,other", "--locked"]
+    notice, = sarif["runs"][0]["invocations"][0]["toolExecutionNotifications"]
+    for output in (gap["detail"], notice["message"]["text"], markdown, text):
+        for part in ("legacy", "src/lib.rs:2:19", "src/lib.rs:2:29", "mismatched_lifetime_syntaxes",
+                     "deny(warnings)", "help", "'_", " ".join(command)):
+            assert part in output, (part, output)
+        assert "private excerpt" not in output and str(ws) not in output
+    # Run only the independently assembled argv, never shell text from a report.
+    replay = subprocess.run(command, capture_output=True, cwd=ws, text=True)
+    assert replay.returncode != 0 and "mismatched_lifetime_syntaxes" in replay.stderr, replay.stderr
+    for fixed in (code.replace("Iter<u8>", "Iter<'_, u8>"), code.replace("deny", "warn")):
+        source.write_text(fixed, encoding="utf-8")
+        assert check(ws, "json", 0, *opts)["verdict"] == "PASS"
+    manifest.write_text(package.replace("1.80", "1.999"), encoding="utf-8")
+    failure = check(ws, "json", 2)
+    detail = next(g["detail"] for g in failure["coverage"]["gaps"] if g["code"] == "compile_failed")
+    assert compiler["release"] in detail and detail.count("legacy@0.1.0 requires rustc 1.999") == 1, detail
+    assert lock.read_bytes() == before
+
+    # Large dependency graphs can report each requirement multiple times.
+    manifest.write_text('[workspace]\nmembers=["pkg*"]\nresolver="3"\n', encoding="utf-8")
+    for index in range(6):
+        child = ws / f"pkg{index}"
+        (child / "src").mkdir(parents=True)
+        (child / "src/lib.rs").write_text("", encoding="utf-8")
+        (child / "Cargo.toml").write_text(package.replace("legacy", child.name).replace("1.80", "1.999"))
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=ws, check=True)
+    failure = check(ws, "json", 2)
+    detail = next(g["detail"] for g in failure["coverage"]["gaps"] if g["code"] == "compile_failed")
+    assert detail.count(" requires rustc 1.999") == 5 and "And 1 more." in detail, detail
+
+
 def main():
     os.environ.setdefault("RUSTUP_TOOLCHAIN", subprocess.check_output(
         ["rustup", "show", "active-toolchain"], cwd=ROOT, text=True).split()[0])
@@ -235,6 +295,7 @@ def main():
     with tempfile.TemporaryDirectory() as nested:
         nested_uris(Path(nested), validator)
     with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory(prefix="relocated check ") as b:
+        compiler_diagnostics(Path(a) / "diagnostics", validator)
         verdicts(Path(a) / "coverage", validator)
         first = portable(Path(a), b"\n", validator)
         other = portable(Path(b), b"\r\n", validator)

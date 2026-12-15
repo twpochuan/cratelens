@@ -141,15 +141,23 @@ def failed_policy(ws):
     renamed, _ = failure("renamed", "--scenario", "missing")
     policy.write_text("version=1\n")
     none, _ = failure("none", "--scenario", "missing")
-    # An older producer attached the empty snapshot before setting gating.
+    # An older producer could attach a policy with stale declarations
+    # before setting gating. Neither snapshot establishes policy history.
     legacy = json.loads(none.read_bytes())
     legacy["gating"] = False
     old = ws / "early-error.json"
-    old.write_text(json.dumps(legacy))
-    for before, after in [(old, baseline), (baseline, old)]:
-        delta = compare(before, after)
-        assert not delta["policy_history_complete"] and not delta["rules"]
-        assert (delta["base_configuration_errors"] or delta["configuration_errors"]) == ["unknown scenario missing"]
+    for stale in [[], expected["policy_snapshot"]["waivers"]]:
+        legacy["policy_snapshot"]["waivers"] = stale
+        old.write_text(json.dumps(legacy))
+        for before, after in [(old, baseline), (baseline, old)]:
+            delta = compare(before, after)
+            assert not delta["policy_history_complete"] and not delta["rules"] and not delta["waivers"]
+            assert (delta["base_configuration_errors"] or delta["configuration_errors"]) == ["unknown scenario missing"]
+            row, = delta["counts"]
+            assert row["before_allowed_known"] == (before == baseline)
+            assert row["after_allowed_known"] == (after == baseline)
+    old.write_text(json.dumps(dict(legacy, waiver_counts=expected["waiver_counts"])))
+    run(ws, "diff", old, baseline, status=3)
     for path in [renamed, none]:
         for before, after in [(baseline, path), (path, baseline)]:
             comparison = compare(before, after)

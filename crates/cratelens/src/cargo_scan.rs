@@ -1,5 +1,6 @@
 mod build;
 mod cache;
+mod diagnostic;
 mod facts;
 mod invocation;
 mod metadata;

@@ -177,7 +177,7 @@ pub(super) fn text(r: &Report, mut out: impl Write) -> io::Result<()> {
             "Run 'cratelens doctor' and see 'cratelens doctor --help' for setup."
         }
         "INCOMPLETE" if gap("compile_failed") => {
-            "For diagnostics, run 'cargo check --workspace --all-targets' with the same profile, target and features."
+            "Check the failing build with the analysis compiler. See 'cratelens check --help'."
         }
         "INCOMPLETE" if gap("unowned_module") => {
             "Review module ownership. See 'cratelens help rules' for an example."
