@@ -63,7 +63,10 @@ impl Callbacks for Capture {
         self.reads.install(config);
     }
     fn after_expansion<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
+        #[cfg(not(rustc_100))]
         self.sites.expanded(&tcx.resolver_for_lowering().borrow().1);
+        #[cfg(rustc_100)]
+        self.sites.expanded(&tcx.resolver_for_lowering().1.borrow());
         Compilation::Continue
     }
     fn after_analysis<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
@@ -82,16 +85,16 @@ impl Callbacks for Capture {
                 }
                 let (file, line, column) = self.paths.location(tcx.sess.source_map(), *span)?;
                 let condition = match cfg {
-                    rustc_hir::attrs::CfgEntry::NameValue { name, value, .. } => {
-                        match (name.as_str(), value) {
-                            ("windows", None) => "windows",
-                            ("unix", None) => "unix",
-                            ("test", None) => "test",
-                            ("feature", Some(_)) => "feature",
-                            ("debug_assertions", None) => "debug_assertions",
-                            _ => "other",
-                        }
-                    }
+                    rustc_ast::attr::data_structures::CfgEntry::NameValue {
+                        name, value, ..
+                    } => match (name.as_str(), value) {
+                        ("windows", None) => "windows",
+                        ("unix", None) => "unix",
+                        ("test", None) => "test",
+                        ("feature", Some(_)) => "feature",
+                        ("debug_assertions", None) => "debug_assertions",
+                        _ => "other",
+                    },
                     _ => "other",
                 };
                 Some((file, line, column, condition))

@@ -163,7 +163,7 @@ impl<'tcx> Substitutions<'_, 'tcx> {
             .chain(self.tcx.hir_parent_id_iter(id))
             .take_while(|&node| node != self.call)
             .any(|node| {
-                hir::find_attr!(self.tcx.hir_attrs(node), CfgTrace(..) | CfgAttrTrace)
+                crate::compiler::conditional(self.tcx.hir_attrs(node))
                     || !self.guarded.is_empty()
                         && call_chain(self.tcx.hir_span_with_body(node))
                             .take_while(|span| span.from_expansion())

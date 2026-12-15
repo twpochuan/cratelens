@@ -30,10 +30,9 @@ pub(crate) fn declaration(tcx: TyCtxt<'_>, id: DefId) -> Option<Declaration> {
             | DefKind::Struct
             | DefKind::Enum
             | DefKind::Union
-            | DefKind::AssocConst { .. }
             | DefKind::AssocTy
             | DefKind::Macro(..)
-    ) || (matches!(kind, DefKind::Const { .. })
+    ) || (crate::compiler::constant(kind)
         && tcx
             .opt_item_name(id)
             .is_some_and(|name| name != kw::Underscore));

@@ -1,0 +1,301 @@
+// Normalize differences between the two supported rustc_private interfaces.
+// Policy decisions and reference counting stay with the shared visitors.
+#[cfg(rustc_100)]
+pub(crate) use rustc_attr_ir::LangItem;
+#[cfg(not(rustc_100))]
+pub(crate) use rustc_hir::LangItem;
+#[cfg(not(rustc_100))]
+pub(crate) use rustc_middle::metadata::{ModChild, Reexport};
+#[cfg(rustc_100)]
+pub(crate) use rustc_middle::middle::resolve::{ModChild, Reexport};
+
+use rustc_hir::def::{DefKind, Namespace, Res};
+use rustc_hir::def_id::{DefId, LocalDefId};
+use rustc_hir::{self as hir, HirId, ItemKind, UseKind};
+use rustc_middle::ty::{self, TyCtxt};
+use rustc_span::{Ident, Symbol, kw};
+use std::collections::HashMap;
+
+pub(crate) fn constant(kind: DefKind) -> bool {
+    #[cfg(rustc_100)]
+    return matches!(kind, DefKind::Const | DefKind::AssocConst);
+    #[cfg(not(rustc_100))]
+    matches!(kind, DefKind::Const { .. } | DefKind::AssocConst { .. })
+}
+
+pub(crate) fn cfg_attr(attrs: &[hir::Attribute]) -> bool {
+    #[cfg(rustc_100)]
+    return hir::find_attr!(attrs, CfgAttrTrace(..));
+    #[cfg(not(rustc_100))]
+    hir::find_attr!(attrs, CfgAttrTrace)
+}
+
+pub(crate) fn conditional(attrs: &[hir::Attribute]) -> bool {
+    cfg_attr(attrs) || hir::find_attr!(attrs, CfgTrace(..))
+}
+
+pub(crate) fn alias_id(kind: ty::AliasTyKind<'_>) -> DefId {
+    match kind {
+        ty::AliasTyKind::Projection { def_id }
+        | ty::AliasTyKind::Inherent { def_id }
+        | ty::AliasTyKind::Opaque { def_id }
+        | ty::AliasTyKind::Free { def_id } => def_id,
+    }
+}
+
+// A bound argument cannot be passed to Instance::try_resolve as a free
+// parameter. Keep the declared target in that case.
+pub(crate) fn function(ty: ty::Ty<'_>) -> Option<(DefId, Option<ty::GenericArgsRef<'_>>)> {
+    let ty::FnDef(def, args) = *ty.kind() else {
+        return None;
+    };
+    #[cfg(rustc_100)]
+    let args = args.no_bound_vars();
+    #[cfg(not(rustc_100))]
+    let args = Some(args);
+    Some((def, args))
+}
+
+#[derive(Clone)]
+pub(crate) struct Import<'tcx> {
+    pub id: HirId,
+    pub def: LocalDefId,
+    pub path: &'tcx hir::UsePath<'tcx>,
+    pub alias: Option<Ident>,
+    pub prefix: Vec<&'tcx hir::PathSegment<'tcx>>,
+}
+
+impl Import<'_> {
+    pub fn inputs(&self) -> impl Iterator<Item = rustc_span::Span> {
+        self.prefix
+            .iter()
+            .copied()
+            .chain(self.path.segments)
+            .map(|s| s.ident.span)
+            .chain(self.alias.map(|a| a.span))
+    }
+
+    pub fn label(&self, ns: Option<Namespace>) -> String {
+        let name = self.alias.as_ref().map_or("*", |alias| alias.name.as_str());
+        let namespace = match ns {
+            Some(Namespace::TypeNS) => "type",
+            Some(Namespace::ValueNS) => "value",
+            Some(Namespace::MacroNS) => "macro",
+            None => "other",
+        };
+        format!("{namespace} {name}")
+    }
+}
+
+#[cfg(not(rustc_100))]
+pub(crate) fn imports<'tcx>(item: &'tcx hir::Item<'tcx>) -> Vec<Import<'tcx>> {
+    let ItemKind::Use(path, kind) = item.kind else {
+        return vec![];
+    };
+    let alias = match kind {
+        UseKind::Single(name) => Some(name),
+        UseKind::Glob => None,
+        UseKind::ListStem => return vec![],
+    };
+    vec![Import {
+        id: item.hir_id(),
+        def: item.owner_id.def_id,
+        path,
+        alias,
+        prefix: Vec::new(),
+    }]
+}
+
+// Rust 1.100 keeps intermediate prefixes on the use tree. HIR parent
+// links can jump straight to the root and lose a module such as "mem"
+// in std::{mem::{forget as dispose}}.
+#[cfg(rustc_100)]
+pub(crate) fn imports<'tcx>(item: &'tcx hir::Item<'tcx>) -> Vec<Import<'tcx>> {
+    fn collect<'tcx>(
+        tree: &hir::UseTree<'tcx>,
+        id: HirId,
+        def: LocalDefId,
+        prefix: &mut Vec<&'tcx hir::PathSegment<'tcx>>,
+        out: &mut Vec<Import<'tcx>>,
+    ) {
+        let alias = match tree.kind {
+            // A bare terminal self binds the preceding name. Retain the
+            // location of the leaf and honor explicit renames.
+            UseKind::Single(name) if name.name == rustc_span::kw::SelfLower => Some(
+                prefix
+                    .last()
+                    .map_or(name, |s| Ident::new(s.ident.name, name.span)),
+            ),
+            UseKind::Single(name) => Some(name),
+            UseKind::Glob => None,
+            UseKind::Nested { items } => {
+                let start = prefix.len();
+                prefix.extend(tree.prefix.segments);
+                for (child, child_id, child_def) in items {
+                    collect(child, *child_id, *child_def, prefix, out);
+                }
+                prefix.truncate(start);
+                return;
+            }
+        };
+        out.push(Import {
+            id,
+            def,
+            path: tree.prefix,
+            alias,
+            prefix: prefix.clone(),
+        });
+    }
+    let mut out = Vec::new();
+    if let ItemKind::Use(tree) = &item.kind {
+        collect(
+            tree,
+            item.hir_id(),
+            item.owner_id.def_id,
+            &mut Vec::new(),
+            &mut out,
+        );
+    }
+    out
+}
+
+// A reference can precede its block import. Index a grouped import on
+// first use so each reference does not visit all its sibling leaves.
+pub(crate) fn imported<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def: LocalDefId,
+    index: &mut HashMap<LocalDefId, Import<'tcx>>,
+) -> Option<Import<'tcx>> {
+    if !index.contains_key(&def) {
+        let owner = tcx.local_def_id_to_hir_id(def).owner;
+        let hir::Node::Item(item) = tcx.hir_node_by_def_id(owner.def_id) else {
+            return None;
+        };
+        index.extend(imports(item).into_iter().map(|leaf| (leaf.def, leaf)));
+    }
+    index.get(&def).cloned()
+}
+
+// In 2015 a use with no explicit prefix starts at the crate root.
+// An explicit :: resolves there in 2015 but uses the extern prelude
+// in newer editions. Respect the edition of the token, including macros.
+pub(crate) fn path_scope(
+    tcx: TyCtxt<'_>,
+    id: HirId,
+    segments: &mut Vec<&hir::PathSegment<'_>>,
+) -> Option<HirId> {
+    let first = segments.first()?;
+    if first.ident.name == kw::PathRoot {
+        // A 2015 macro in a newer crate can consult the root before
+        // the extern prelude without resolving the :: segment itself.
+        // import_chain still requires the exact selected definition.
+        let local_root = first.ident.span.is_rust_2015();
+        segments.remove(0);
+        return local_root.then_some(hir::CRATE_HIR_ID);
+    }
+    if !first.ident.is_path_segment_keyword()
+        && first.ident.span.is_rust_2015()
+        && tcx.def_kind(id.owner) == DefKind::Use
+    {
+        return Some(hir::CRATE_HIR_ID);
+    }
+    Some(id)
+}
+
+// rustc leaves "super" segments unresolved. Use its enclosing modules
+// to collapse any leading "self::super::..." to one resolved parent.
+pub(crate) fn path_root(
+    tcx: TyCtxt<'_>,
+    id: HirId,
+    segments: &mut Vec<&hir::PathSegment<'_>>,
+) -> Option<DefId> {
+    let first = segments.first()?;
+    let start = usize::from(first.ident.name == kw::SelfLower);
+    let count = segments[start..]
+        .iter()
+        .take_while(|s| s.ident.name == kw::Super)
+        .count();
+    if count == 0 {
+        return first.res.opt_def_id();
+    }
+    let mut module = tcx.parent_module(id);
+    for _ in 0..count {
+        module = tcx.parent_module_from_def_id(module.to_local_def_id());
+    }
+    segments.drain(..start + count - 1);
+    Some(module.to_def_id())
+}
+
+// A rename only describes the first hop. Each producer supplies the
+// spelling for the next one, including on rustc versions that retain
+// multiple links in downstream metadata.
+pub(crate) fn direct(child: &ModChild) -> Option<Reexport> {
+    child.reexport_chain.first().copied()
+}
+
+pub(crate) fn children<'tcx>(tcx: TyCtxt<'tcx>, module: DefId) -> &'tcx [ModChild] {
+    match module.as_local() {
+        Some(local) => tcx.module_children_local(local),
+        None => tcx.module_children(module),
+    }
+}
+
+pub(crate) fn prelude_bindings(tcx: TyCtxt<'_>) -> HashMap<(Symbol, DefId), String> {
+    let mut prelude_bindings = HashMap::new();
+    for item_id in tcx.hir_root_module().item_ids {
+        let item = tcx.hir_item(*item_id);
+        if !hir::find_attr!(tcx.hir_attrs(item.hir_id()), PreludeImport) {
+            continue;
+        }
+        if let Some(Import {
+            path, alias: None, ..
+        }) = imports(item).first()
+        {
+            // rustc keeps the injected glob in HIR but leaves its per-namespace
+            // Res entries empty. Follow its actual extern crate and module bindings.
+            let mut segments = path
+                .segments
+                .iter()
+                .filter(|s| s.ident.name != kw::PathRoot);
+            let prefix = segments
+                .clone()
+                .map(|s| s.ident.name.as_str())
+                .collect::<Vec<_>>()
+                .join("::");
+            let Some(first) = segments.next() else {
+                continue;
+            };
+            let Some(root) = tcx.hir_root_module().item_ids.iter().find_map(|i| {
+                let i = tcx.hir_item(*i);
+                if let ItemKind::ExternCrate(_, name) = i.kind
+                    && name.name == first.ident.name
+                {
+                    tcx.extern_mod_stmt_cnum(i.owner_id.def_id)
+                } else {
+                    None
+                }
+            }) else {
+                continue;
+            };
+            let module = segments.try_fold(root.as_def_id(), |module, segment| {
+                tcx.module_children(module)
+                    .iter()
+                    .find(|c| {
+                        c.ident.name == segment.ident.name
+                            && matches!(c.res, Res::Def(DefKind::Mod, _))
+                    })
+                    .and_then(|c| c.res.opt_def_id())
+            });
+            let Some(module) = module else { continue };
+            for child in children(tcx, module) {
+                if let Some(def) = child.res.opt_def_id() {
+                    prelude_bindings.insert(
+                        (child.ident.name, def),
+                        format!("{prefix}::{}", child.ident.name),
+                    );
+                }
+            }
+        }
+    }
+    prelude_bindings
+}

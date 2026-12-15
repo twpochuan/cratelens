@@ -17,6 +17,31 @@ Create a `backend` crate defining `Connection` and an `adapter` crate that uses 
 
 Repeat the alias case with `#[doc(hidden)]`. The result follows the configured `include_doc_hidden` policy. Keep the underlying definition and the externally visible declaration as separate fields so a reviewer can locate the leak through either name.
 
+## Compiler compatibility
+
+Exercise the same [compiler fixtures](../tests/compiler_ports.py) on each supported compiler. A nested `use std::{mem::{forget as dispose}}` preserves `std::mem::forget` at both the import and the call. A rule against `std::forget` must see neither. Verify renamed and bare `self`, block imports before the declaration, a shadowed name, public and restricted aliases and a macro-generated re-export.
+
+A three-crate chain of glob or named re-exports must carry the selected binding to consumers. Check a type and a function with the same name, a shadowed value, a test-only export and aliases of the same definition reached through different paths. Count each import of a tuple struct or enum variant once. When both namespaces use the same binding, a constructor and a type use must preserve that path.
+
+The import controls use a shared macro argument to expose one, two and
+three aliases. Each real leaf counts once for direct, gateway and cycle
+rules, even if the alias is anonymous. Swapping a name after a glob cannot
+select its old sibling. A type and constructor reaching the same import
+through separate globs keep independent paths at the consumer. Only the
+direct export contributes the visibility and location of a public alias.
+
+Match shared calls through different facades before merging path evidence.
+Compare crate-relative Rust 2015 imports with newer absolute and relative
+paths. Check public aliases through private intermediate modules separately
+from the modules that are themselves re-exported. Only the exposed
+members of a private import become public roots. Compare a bare module
+alias with a shadowing block import and a 2015 macro using an absolute
+path inside a newer crate. Alternate two restricted imports between test
+and ordinary units. Repeating the same module argument at a second input
+location must spend a second slot even under a shared terminal name.
+
+Compare an override with a default method and concrete calls with generic and dynamic dispatch. Retain the declaration when the implementation is unknown. Check that taking a function value contributes a reference. Include a higher-ranked function pointer, a tuple constructor, foreign declarations and calls, named associated constants and anonymous constants.
+
 ## Module access and cycles
 
 In a pair of crates, allow `app::client` to use `store::open` and forbid `app::input` from using it. A facade re-exports `open`. A call through the facade from `client` passes. Adding the same call to `input` must identify the forbidden source and the definition in `store`. Both variants should compile. A bad import that merely breaks the build exercises `compile_failed` instead.

@@ -122,7 +122,7 @@ impl Expansions {
             indirect |= std::iter::once(call)
                 .chain(tcx.hir_parent_id_iter(call))
                 .any(|node| {
-                    hir::find_attr!(tcx.hir_attrs(node), CfgTrace(..) | CfgAttrTrace)
+                    crate::compiler::conditional(tcx.hir_attrs(node))
                         && emitted_by(tcx.hir_span_with_body(node), expn)
                 });
             let direct = inputs.get_or_insert_with(|| {

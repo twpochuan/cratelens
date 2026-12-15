@@ -259,7 +259,9 @@ pub mod infra {
                    and f["source"] == "app::domain::load"
                    and "std::process::Command::new" in f.get("via", []) for f in findings), findings
         leaked = {f["target"] for f in findings if f["rule"] == "portable-api"}
-        assert leaked == {"std::io::error::Error"}, leaked
+        compiler = violations["scenarios"][name]["execution"]["compiler"]["release"]
+        expected_root = {"1.97.1": "std", "1.100.1": "core"}[compiler]
+        assert leaked == {expected_root + "::io::error::Error"}, leaked
         assert all(path in api_help for path in leaked)
         found = {f["rule"] for f in findings}
         assert found == {"direction", "module-cycles", "modules.app", "process-access",

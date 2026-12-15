@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 
+import compiler_ports
 import cycle_sites
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -281,6 +282,72 @@ pub mod external {
     check(ws, rule.replace("app::external::**", "app::external::qualified"), 0)
 
 
+def legacy_roots(ws):
+    (ws / "src").mkdir(parents=True)
+    manifest = ws / "Cargo.toml"
+    manifest.write_text('[package]\nname="legacy"\nversion="0.1.0"\nedition="2015"\n')
+    code = ws / "src/lib.rs"
+    code.write_text("""extern crate core;
+pub use std::mem::drop as selected;
+pub mod child {
+    use core::mem::drop as selected;
+    pub use selected as ordinary;
+    pub use ::selected as explicit;
+    pub fn aliases() { ordinary(1); explicit(2); }
+    pub fn relative() { selected(3); }
+    pub fn absolute() { ::selected(4); }
+    pub fn block() { use selected as local; local(5); }
+}
+""")
+    rule = '[[rules.forbid]]\nid="leak"\nfrom="legacy::child::**"\nto=["std::mem::drop"]'
+    found = check(ws, rule, 1)
+    calls = [f for f in found["findings"] if f["kind"] == "call"]
+    assert sorted(f["location"]["line"] for f in calls) == [7, 7, 9, 10], found
+    assert all("legacy::selected" in f["via"] for f in calls), calls
+    assert not any("legacy::std::mem::drop" in f["via"] for f in calls), calls
+    manifest.write_text(manifest.read_text().replace("2015", "2024"))
+    code.write_text("""pub mod child {
+        use std::mem as core;
+        pub fn absolute() { ::core::mem::drop(1); }
+        pub fn relative() { core::drop(2); }
+    }""")
+    # A newer :: path must bypass local aliases.
+    found = check(ws, rule, 1)
+    assert [f["source"] for f in found["findings"] if f["kind"] == "call"] == ["legacy::child::relative"], found
+
+    code.write_text("""pub use std::mem::drop as red;
+pub fn bare() { red(1); }
+pub fn qualified() { self::red(2); }
+pub fn block() { use std::mem::drop as red; red(3); }
+pub mod alternate { pub use core::mem::drop as red; }
+pub fn shadow() { use crate::alternate::*; red(4); }
+pub fn rename() { use crate::alternate::red as red; red(5); }
+""")
+    alias = check(ws, '[[rules.forbid]]\nfrom="legacy::**"\nto=["legacy::red"]', 1)
+    assert sorted(f["source"] for f in alias["findings"]) == ["legacy::bare", "legacy::qualified"], alias
+
+    # A 2015 macro can resolve ::selected in a 2024 consumer.
+    (ws / "old/src").mkdir(parents=True)
+    (ws / "old/Cargo.toml").write_text('[package]\nname="old"\nversion="0.1.0"\nedition="2015"\n')
+    (ws / "old/src/lib.rs").write_text("""
+#[macro_export] macro_rules! call { () => { ::selected(0); } }
+#[macro_export] macro_rules! alias { () => {{ use ::selected as go; go(1); }} }
+#[macro_export] macro_rules! param { ($n:ident) => { ::$n(2); } }
+""")
+    with manifest.open("a") as file:
+        file.write('[dependencies]\nold={path="old"}\n')
+    code.write_text("""pub use std::mem::drop as selected;
+pub mod child {
+    use core::mem::drop as selected;
+    pub fn nested() { old::call!(); old::alias!(); old::param!(selected); }
+    pub fn regular() { selected(0); }
+}""")
+    found = check(ws, rule, 1)
+    calls = [f for f in found["findings"] if f["kind"] == "call"]
+    assert len(calls) == 3 and all("legacy::selected" in f["via"] for f in calls), found
+    assert {f["source"] for f in calls} == {"legacy::child::nested"}, found
+
+
 def main():
     if "RUSTUP_TOOLCHAIN" not in os.environ:
         os.environ["RUSTUP_TOOLCHAIN"] = subprocess.check_output(
@@ -290,7 +357,9 @@ def main():
         ws = Path(tmp) / "workspace"
         shutil.copytree(ROOT / "tests/corpus/boundaries", ws)
         qualification(ws)
+        legacy_roots(Path(tmp) / "legacy")
         cross_crate_facades(ws)
+        compiler_ports.imports(Path(tmp) / "ports", check)
         cycle_sites.verify(Path(tmp) / "cycles", CLI)
     print(
         "Native ownership, compatible cycles, gateway, construction and API controls passed."

@@ -17,6 +17,9 @@ Add this to a version = 1 policy for a crate named app. Use one source
 module or item and one or more destinations. Use ::** to include children.
 Imports, aliases, type uses and function values can count even without a
 call. Calling a helper outside domain that reads the file is indirect.
+To cover all routes to a definition, include its resolved target. An
+alias behind a dependency outside the workspace can be missing from via
+when compiler metadata omits the upstream binding.
 
 In a disposable copy, call std::fs::read("input") from app::domain::load.
 Run 'cratelens check --config cratelens.toml'. Expect domain-files at the
@@ -53,7 +56,7 @@ Special targets for gateway only
 [[rules.public_api_forbid]]
 id = "portable-api"
 crate = "app"
-forbid_types = ["std::io::**"]
+forbid_types = ["std::io::**", "core::io::**"]
 include_doc_hidden = true
 ```
 
@@ -67,9 +70,9 @@ public items.
 To narrow this example to one type, expose it in a disposable copy. Start
 with a broad selector and run 'cratelens check --format json'. Read target
 on the matching finding. The compiler can resolve the public spelling
-std::io::Error to std::io::error::Error. If even the module selector misses
-the type, try ["**"] on a tiny example. A type imported through std can
-live in core. Use the reported definition path and repeat the failing test.
+std::io::Error to std::io::error::Error or core::io::error::Error. If both
+module selectors miss the type, try ["**"] on a tiny example. Use the
+reported definition path and repeat the failing test.
 Recheck exact paths after compiler upgrades."#,
     ),
     (

@@ -241,7 +241,7 @@ def run(cli: Path):
             diagnosis = subprocess.run([instrumented, "doctor"], cwd=workspace, env=mismatch,
                                        capture_output=True, text=True)
             assert diagnosis.returncode == 2 and "expected " in diagnosis.stderr, diagnosis
-            marker = "facts-v4" if field == "legacy" else "intentionally-different-" + field
+            marker = "facts-v6" if field == "legacy" else "intentionally-different-" + field
             assert host in diagnosis.stderr and "got " in diagnosis.stderr and marker in diagnosis.stderr, diagnosis
             advice = "Select the compiler" if field in ("commit", "host") else "same archive"
             assert advice in diagnosis.stderr, diagnosis

@@ -120,7 +120,7 @@ pub(crate) fn occurrence_site(tcx: TyCtxt<'_>, id: HirId, kind: &str, span: Span
         {
             expr.span
         }
-        "call" | "method" | "value" | "field" | "type" | "trait" => {
+        "call" | "method" | "value" | "field" | "type" | "trait" | "import" | "reexport" => {
             let node = tcx.hir_span_with_body(id);
             if kind == "call" && node.ctxt().is_root() {
                 // An expr fragment can preserve the name even on the callee.
@@ -182,7 +182,7 @@ pub(crate) fn template(
                 }
                 // A direct cfg spans the entire #[...] attribute. A cfg
                 // emitted by cfg_attr spans just its inner meta item.
-                if hir::find_attr!(attrs, CfgAttrTrace)
+                if crate::compiler::cfg_attr(attrs)
                     && map
                         .span_to_snippet(*attr)
                         .is_ok_and(|text| !text.starts_with('#'))

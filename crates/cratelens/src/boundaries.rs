@@ -130,8 +130,7 @@ impl BoundaryPolicy {
         for rule in &self.acyclic {
             graph::cycles(self, rule, refs, &mut result.findings);
         }
-        result.findings.sort();
-        result.findings.dedup();
+        result.findings = crate::judge::distinct(result.findings);
         result.gaps.sort();
         result.gaps.dedup();
         result

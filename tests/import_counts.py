@@ -1,0 +1,213 @@
+"""Count static imports and calls across units with different compiler-resolved routes."""
+
+import json
+
+
+def shared_routes(ws, cli, run):
+    # The same call and imports have two routes to one definition. A rule
+    # that matches just one route must not borrow evidence from the other.
+    (ws / "src").mkdir(parents=True)
+    (ws / "Cargo.toml").write_text('[package]\nname="app"\nversion="0.1.0"\nedition="2024"\n')
+    src = """#[cfg(test)] pub use std::mem::drop as selected;
+pub mod other { pub use core::mem::drop; }
+#[cfg(not(test))] pub use other::drop as selected;
+pub mod nested {
+    pub fn go() { super::selected(1); }
+    macro_rules! aliases { ($t:ident) => { use super::{$t as _, $t as _}; }; }
+    pub fn binding() { aliases!(selected); }
+    pub fn separate() {
+        #[cfg(test)] super::selected(2);
+        #[cfg(not(test))] super::selected(3);
+    }
+}
+"""
+    source = ws / "src/lib.rs"
+    source.write_text(src)
+    policy = """[[rules.forbid]]
+id="direct"
+from="app::nested::**"
+to=["core::mem::drop"]
+[[rules.gateway]]
+id="gate"
+targets=["core::mem::drop"]
+only_from=["app", "app::other"]
+[[rules.forbid]]
+id="std"
+from="app::nested::**"
+to=["std::mem::drop"]
+"""
+    (ws / "cratelens.toml").write_text("version = 1\n" + policy)
+    result = json.loads(run([cli, "check", "--format", "json"], ws, 1))
+    for rule in ("direct", "gate", "std"):
+        counts = {w["key"]["source"].split("::")[-1]: w["observed"]
+                  for w in result["waiver_counts"] if w["rule"] == rule}
+        assert counts == {"go": 1, "binding": 2, "separate": 1 if rule == "std" else 2}, result
+        row, = [hit for hit in result["findings"] if hit["rule"] == rule and hit["source"].endswith("::go")]
+        assert "std::mem::drop" in row["via"], row
+        assert ("app::other::drop" in row["via"]) == (rule != "std"), row
+    (ws / "cratelens.toml").write_text(run([cli, "init"], ws))
+    command = [cli, "check", "--strict-waivers", "--format", "json"]
+    assert json.loads(run(command, ws))["verdict"] == "PASS"
+    source.write_text(src.replace("selected(1);", "selected(1); super::selected(4);"))
+    rerun = json.loads(run(command, ws, 1))
+    rows = [w for w in rerun["waiver_counts"] if w["key"]["source"].endswith("::go")]
+    assert len(rows) == 3 and all((r["observed"], r["allowed"], r["open"]) == (2, 1, 1) for r in rows), rows
+    # The original two paths collapse. A draft based on paths would
+    # already allow the extra call, even in strict mode.
+    source.write_text(source.read_text().replace("std::mem::drop", "core::mem::drop"))
+    changed = json.loads(run(command, ws, 1))
+    for rule in ("direct", "gate"):
+        go, = [w for w in changed["waiver_counts"]
+               if w["rule"] == rule and w["key"]["source"].endswith("::go")]
+        assert (go["observed"], go["allowed"], go["open"]) == (2, 1, 1), go
+        assert any(f["rule"] == rule and f["kind"] == "call" for f in changed["findings"]), changed
+
+
+def repeated_imports(ws, cli, run):
+    # All imports below use one token supplied by the caller. Neither a
+    # second compilation nor the constructor of Ticket spends another slot.
+    source = """#![allow(unused)]
+pub mod api { pub struct Ticket(pub i32); pub fn back() { crate::facade::body(); } }
+macro_rules! expose { ($t:ident, $a:ident, $b:ident) => { pub use crate::api::{$t as $a}; }; }
+macro_rules! local { ($t:ident) => { use crate::api::{$t as _}; }; }
+pub mod facade { expose!(Ticket, First, Second); pub fn body() { local!(Ticket); } }
+"""
+    policy = ws / "cratelens.toml"
+    policy.write_text("""version=1
+[[rules.forbid]]
+id="export"
+from="macro_waiver::facade::**"
+to=["macro_waiver::api::Ticket"]
+[[rules.gateway]]
+id="gate"
+targets=["macro_waiver::api::Ticket"]
+only_from=[]
+[[rules.acyclic]]
+id="modules"
+scope="module"
+[[rules.acyclic]]
+id="owners"
+scope="owner"
+[modules.macro_waiver]
+allow_internal={""=[],api=[],facade=["api"]}
+""")
+    unwaived = policy.read_text()
+    code = ws / "src/lib.rs"
+    code.write_text(source)
+    policy.write_text(run([cli, "init"], ws))
+    baseline, current = ws / "base.json", ws / "current.json"
+    command = [cli, "check", "--strict-waivers", "--format", "json"]
+    for n in (1, 2, 3, 1):
+        names = ", ".join("$t as " + name for name in ["$a", "$b", "Third"][:n])
+        code.write_text(source.replace("$t as $a", names).replace("$t as _", ", ".join(["$t as _"] * n)))
+        result = json.loads(run(command, ws, int(n > 1)))
+        if n == 1:
+            baseline.write_text(json.dumps(result))
+        assert not result["coverage"]["gaps"], result
+        for rule in ("export", "gate"):
+            for kind in ("import", "reexport"):
+                rows = [w for w in result["waiver_counts"] if w["rule"] == rule and w["key"]["kind"] == kind]
+                assert [sum(row[key] for row in rows) for key in ("observed", "allowed", "open")] == [
+                    n, 1, n - 1
+                ], rows
+        for rule in ("modules", "owners"):
+            rows = {row["key"]["source"]: row for row in result["waiver_counts"] if row["rule"] == rule}
+            edge = rows["macro_waiver::facade"]
+            assert (edge["observed"], edge["allowed"], edge["open"]) == (2 * n, 2, 2 * n - 2), edge
+            assert rows["macro_waiver::api"]["observed"] == 1, rows
+    # Both cfg arms spell the same anonymous import at one call. Counting
+    # only the maximum imports in a compilation would miss the second arm.
+    code.write_text(source.replace("use crate::api::{$t as _};", """
+        #[cfg(not(test))] use crate::api::{$t as _};
+        #[cfg(test)] use crate::api::{$t as _};
+    """))
+    result = json.loads(run(command, ws, 1))
+    for rule in ("export", "gate"):
+        row, = [w for w in result["waiver_counts"] if w["rule"] == rule and w["key"]["kind"] == "import"]
+        assert (row["observed"], row["allowed"], row["open"]) == (2, 1, 1), row
+    # Both terms supply the same alias, at different caller positions.
+    guarded = source.replace("$a:ident, $b:ident", "$($c:meta => $a:ident),+").replace(
+        "pub use crate::api::{$t as $a};", "$(#[cfg_attr($c, cfg(any()))] pub use crate::api::{$t as $a};)+")
+    replaced = guarded.replace("First, Second", "test=>First, not(test)=>First")
+    code.write_bytes(("\n" + replaced).replace("\n", "\r\n").encode())
+    current.write_text(run([*command, "--base", baseline], ws, 1), encoding="utf-8")
+    result = json.loads(current.read_bytes())
+    delta = json.loads(run([cli, "diff", baseline, current, "--format", "json"], ws))
+    assert result["comparison"] == delta, delta
+    for rule in ("export", "gate"):
+        rows = [w for w in result["waiver_counts"] if w["rule"] == rule and w["key"]["kind"] == "reexport"]
+        assert [sum(w[field] for w in rows) for field in ("observed", "allowed", "open")] == [2, 1, 1], rows
+    assert not result["coverage"]["gaps"], result
+    for rule in ("modules", "owners"):
+        change, = [c for c in delta["counts"] if c["rule"] == rule]
+        assert change["key"]["source"] == "macro_waiver::facade", change
+        assert change["key"]["target"] == "macro_waiver::api", change
+        reverse, = [w for w in result["waiver_counts"]
+                    if w["rule"] == rule and w["key"]["source"] == "macro_waiver::api"]
+        assert (reverse["observed"], reverse["allowed"], reverse["open"]) == (1, 1, 0), reverse
+        assert change["before"] == {"observed": 2, "allowed": 2, "open": 0}, change
+        assert change["after"] == {"observed": 3, "allowed": 2, "open": 1}, change
+    # Each module prefix comes from a distinct input, even when both
+    # prefixes name the same module. The literal alias supplies no evidence.
+    guarded = source.replace("macro_rules! local { ($t:ident) => { use crate::api::{$t as _}; }; }",
+        """pub use crate::api as alt;
+macro_rules! local { ($($skip:meta => $p:ident),+) => {
+    $(#[cfg_attr($skip, cfg(any()))] use crate::$p::{Ticket as _};)+
+}; }""")
+    policy.write_text(unwaived)
+    code.write_text(guarded.replace("local!(Ticket)", "local!(any()=>api)"))
+    policy.write_text(run([cli, "init"], ws))
+    assert json.loads(run(command, ws))["verdict"] == "PASS"
+    for other in ("api", "alt"):
+        code.write_text(guarded.replace("local!(Ticket)", "local!(test=>api, not(test)=>" + other + ")"))
+        result = json.loads(run(command, ws, 1))
+        assert not result["coverage"]["gaps"], result
+        for rule in ("export", "gate", "modules", "owners"):
+            row, = [w for w in result["waiver_counts"] if w["rule"] == rule and (
+                w["key"]["kind"] == "import" and w["key"]["source"].endswith("::body")
+                or w["key"]["source"] == "macro_waiver::facade" and w["key"]["target"] == "macro_waiver::api"
+            )]
+            n = 3 if rule in ("modules", "owners") else 2
+            assert (row["observed"], row["allowed"], row["open"]) == (n, n - 1, 1), row
+    policy.unlink()
+
+
+def alternating_routes(ws, cli, run):
+    # Both leaves expand at the same terminal token. Exactly one takes
+    # the restricted route in each build, but it is a different leaf.
+    (ws / "src").mkdir(parents=True)
+    (ws / "Cargo.toml").write_text('[package]\nname="zz"\nversion="0.1.0"\nedition="2021"\n')
+    policy = ws / "cratelens.toml"
+    policy.write_text("""version=1
+[[rules.forbid]]
+id="deny"
+from="zz::inner::**"
+to=["std::mem::drop"]
+[[rules.gateway]]
+id="guard"
+targets=["std::mem::drop"]
+only_from=["zz::y","zz::z"]
+""")
+    source = """pub mod y {
+    #[cfg(test)] pub use std::mem::drop;
+    #[cfg(not(test))] pub use core::mem::drop;
+}
+pub mod z {
+    #[cfg(test)] pub use core::mem::drop;
+    #[cfg(not(test))] pub use std::mem::drop;
+}
+macro_rules! grab { ($t:ident, $($p:ident),+) => { $(use crate::$p::{$t as _};)+ } }
+pub mod inner { pub fn run() { grab!(drop, y); } }
+"""
+    code = ws / "src/lib.rs"
+    code.write_text(source)
+    policy.write_text(run([cli, "init"], ws))
+    command = [cli, "check", "--strict-waivers", "--format", "json"]
+    assert json.loads(run(command, ws))["verdict"] == "PASS"
+    for spelling in ("{$t as _}", "$t as _"):
+        code.write_text(source.replace("drop, y", "drop, y, z").replace("{$t as _}", spelling))
+        doc = json.loads(run(command, ws, 1))
+        assert not doc["coverage"]["gaps"], doc
+        assert {(r["rule"], r["observed"], r["allowed"], r["open"]) for r in doc["waiver_counts"]} == {
+            ("deny", 2, 1, 1), ("guard", 2, 1, 1)
+        }, doc
