@@ -139,13 +139,19 @@ def verify(files, code=None, require_policy=False, selected=()):
             or props.get("waiverCounts") != report.get("waiver_counts")):
         raise ValueError("CrateLens reports disagree on the build or policy")
     results, notices = run["results"], invocation.get("toolExecutionNotifications", [])
-    if (not isinstance(results, list) or not isinstance(notices, list)
-            or [r["level"] for r in results] != [f["severity"] for f in report["findings"]]):
-        raise ValueError("CrateLens reports disagree on the findings")
+    findings = report["findings"]
+    if (not isinstance(results, list) or len(results) != len(findings)
+            or not isinstance(notices, list) or sum(n["level"] == "error" for n in notices)
+            != len(report["configuration_errors"]) + len(report["coverage"]["gaps"])):
+        raise ValueError("CrateLens reports disagree on diagnostic counts")
+    for result, finding in zip(results, findings):
+        details = result.get("properties", {}) if isinstance(result, dict) else None
+        if (not isinstance(details, dict) or result["ruleId"] != finding["rule"]
+                or result["level"] != finding["severity"] or details.get("scenario") != finding.get("scenario")):
+            raise ValueError("CrateLens reports disagree on the findings")
     if (type(invocation["exitCode"]) is not int or invocation["exitCode"] != code
             or invocation["executionSuccessful"] is not (code < 2)
             or props["verdict"] != verdict or props["checkedSha"] != sha
-            or (code == 0 and any(r["level"] == "error" for r in notices))
             or props["scenarios"] != report["scenarios"]
             or props["gating"] is not report["gating"] or props["comparison"] != comparison):
         raise ValueError("CrateLens reports disagree on the revision or result")
@@ -162,4 +168,4 @@ def read(directory, process, fmt, require_policy=False, selected=()):
         matches = process.stdout == files[fmt]
     if not matches:
         raise ValueError("CrateLens stdout disagrees with the saved report")
-    return report, markdown
+    return report, markdown, sarif["runs"][0]["properties"]

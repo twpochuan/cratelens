@@ -45,7 +45,7 @@ def analyze(base, head, out):
                         "--base", out / "base.json", "--base-sha", env["CRATELENS_BASE_SHA"], "--report-dir", out],
                        cwd=head, env=env, stdout=subprocess.PIPE)
     try:
-        report, markdown = report_bundle.read(out, p, "markdown", require_policy=True)
+        report, markdown, _ = report_bundle.read(out, p, "markdown", require_policy=True)
         comparison = report["comparison"]
         if (report["execution"]["checked_sha"] != env["CRATELENS_HEAD_SHA"]
                 or comparison["base_sha"] != env["CRATELENS_BASE_SHA"]

@@ -171,7 +171,12 @@ def confirm_violations(ws, data):
             caller, callee = [hop[k].split("::")[-1] for k in ("source", "target")]
             source = lines[at["line"] - 1]
             assert f"pub mod {caller} " in source and f"crate::{callee}::leaf()" in source, hop
-    assert any(f["kind"] == "unused_allow" and f["severity"] == "error" for f in findings)
+    assert {f["rule"] for f in findings if f["kind"] == "call" and f["location"] == {
+        "file": DRIVER_LIB.as_posix(), "line": 1, "column": 29
+    }} == {"crate-direction", "modules.cratelens_driver"}
+    retired, = (f for f in findings if f["kind"] == "unused_allow")
+    assert (retired["rule"], retired["severity"], retired["source"], retired["target"]) == (
+        "pure-judge", "error", "cratelens::judge::retired", "std::fs::read")
     assert not data["coverage"]["gaps"], data["coverage"]
 
 

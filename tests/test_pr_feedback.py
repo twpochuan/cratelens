@@ -26,7 +26,7 @@ class Feedback(unittest.TestCase):
         report, title, sarif = delivery.bundle(verdict, self.head, self.base)
         if verdict == "VIOLATION":
             sarif["runs"][0]["results"] = [
-                {"ruleId": "bad-call", "level": "error", "message": {"text": "use gateway"},
+                {"ruleId": "sample", "level": "error", "message": {"text": "use gateway"},
                  "locations": [{"physicalLocation": {"artifactLocation": {"uri": "src/lib.rs"},
                                                        "region": {"startLine": 2}}}]}]
         if change:
@@ -186,6 +186,10 @@ class Feedback(unittest.TestCase):
 
     def test_bad_annotations_cannot_leave_a_partial_check(self):
         for verdict, change in (
+            ("INCOMPLETE", lambda doc, run: run["invocations"][0].pop("toolExecutionNotifications")),
+            ("CONFIG_ERROR", lambda doc, run: run["invocations"][0]["toolExecutionNotifications"][0].update(level="note")),
+            ("VIOLATION", lambda doc, run: run["results"][0].update(ruleId="other")),
+            ("VIOLATION", lambda doc, run: run["results"][0].update(properties={"scenario": "other"})),
             ("VIOLATION", lambda doc, run: run.pop("results")),
             ("VIOLATION", lambda doc, run: run["results"].clear()),
             ("VIOLATION", lambda doc, run: run["results"][0].update(level="warning")),

@@ -4,6 +4,11 @@ from pathlib import Path
 import sys
 
 
+def results(report):
+    return [{"ruleId": f["rule"], "level": f["severity"], "properties": {"scenario": f.get("scenario")}}
+            for f in report["findings"]]
+
+
 def bundle(verdict, head=None, base=None, base_verdict="PASS"):
     code = {"PASS": 0, "OBSERVED": 0, "VIOLATION": 1, "INCOMPLETE": 2, "CONFIG_ERROR": 3}[verdict]
     comparison = {"base_sha": base, "head_sha": head, "verdict": verdict,
@@ -24,8 +29,9 @@ def bundle(verdict, head=None, base=None, base_verdict="PASS"):
     properties = {"waiverCounts": report["waiver_counts"],
                   "scenarios": report["scenarios"], "verdict": verdict, "gating": gating, "checkedSha": head, "comparison": comparison}
     invocation = {"exitCode": code, "executionSuccessful": code < 2}
-    results = [{"level": f["severity"]} for f in report["findings"]]
-    sarif = {"runs": [{"properties": properties, "invocations": [invocation], "results": results}]}
+    if code >= 2:
+        invocation["toolExecutionNotifications"] = [{"level": "error"}]
+    sarif = {"runs": [{"properties": properties, "invocations": [invocation], "results": results(report)}]}
     title = f"## Policy, waivers and scope\n\nCrateLens {base_verdict} → {verdict}.\n\n" if base else ""
     return report, title + f"## CrateLens {verdict}\n", sarif
 

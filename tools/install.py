@@ -163,12 +163,18 @@ def main():
         summary = result.stdout if env["CL_FORMAT"] == "markdown" else b""
     else:
         try:
-            report, markdown = report_bundle.read(
+            report, markdown, _ = report_bundle.read(
                 reports, result, env["CL_FORMAT"], bool(env.get("CL_CONFIG")), selected_names)
-            if env.get("CL_BASE") and (code == 0 or report["comparison"] is not None):
+            if env.get("CL_BASE"):
                 base = env.get("CL_BASE_SHA") or env.get("CRATELENS_BASE_SHA")
-                if not report["comparison"] or (base and report["comparison"]["base_sha"] != base):
-                    raise ValueError("Missing or mismatched comparison for the selected base")
+                comparison = report["comparison"]
+                if comparison is None:
+                    # Even a policy error can be compared with a readable baseline.
+                    if code != 3 or not any(isinstance(e, str) and e.startswith("base comparison: ")
+                                            for e in report["configuration_errors"]):
+                        raise ValueError("Missing comparison for the selected base")
+                elif base and comparison["base_sha"] != base:
+                    raise ValueError("Mismatched comparison for the selected base")
             summary = markdown.encode("utf-8")
             complete = True
         except (OSError, ValueError, KeyError, TypeError) as error:
