@@ -134,6 +134,7 @@ def failed_policy(ws):
     empty.mkdir()
     for saved, result in (failure("unknown", "--scenario", "missing"),
                           failure("no-root", "--config", policy, cwd=empty, status=2)):
+        assert "baseline check failed" in run(ws, "diff", saved, baseline, status=0)[:500]
         assert result["policy_snapshot"] == expected["policy_snapshot"]
         assert result["gating"] and result["rule_ids"] == expected["rule_ids"] == ["store"]
         for change in [compare(baseline, saved), compare(saved, baseline)]:
@@ -197,6 +198,7 @@ def failed_policy(ws):
     sentinel.update(schema_version=1, execution={"units": [], "compiler": None, "configuration": None})
     observed.write_text(json.dumps(sentinel))
     assert compare(observed, baseline)["initial_adoption"]
+    assert "No gated baseline" in run(ws, "diff", observed, baseline, status=0)[:500]
     sentinel["rule_ids"] = ["store"]
     observed.write_text(json.dumps(sentinel))
     unknown = compare(observed, baseline)
@@ -363,6 +365,7 @@ def main():
         summary = run(offline, "diff", base, head, status=0)
         assert "Waivers with changes: 1" in summary[:8000] and "VIOLATION → PASS" in summary[:8000]
         assert "New or increased waiver allowances: 1" in summary
+        assert "Review both reports for unchanged scope" in summary
         assert "1 observed, 1 waived, 0 open" in run(w, "check", "--strict-waivers", status=0)
         waived = json.loads(head.read_text(encoding="utf-8"))
         # Fewer references, but one more open violation. Classification
@@ -374,6 +377,9 @@ def main():
         increased = run(w, "check", "--base", head, "--format", "markdown", status=0)
         assert "New or increased waiver allowances: 1" in increased
         assert "2 observed, 2 waived, 0 open" in increased.split("## New or increased findings")[0]
+        source.write_text(SRC)
+        strict = run(w, "check", "--strict-waivers", "--base", head, "--format", "markdown", status=1)
+        assert "Unused allowances: 1 (error)." in strict[:1000] and "1 waived, 0 open" in strict[:1000]
         comparison_controls.allowance_example(offline, run, orig, waived, covered)
         base.write_text(json.dumps(covered))
         head.write_text(json.dumps(orig))

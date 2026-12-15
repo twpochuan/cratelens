@@ -46,4 +46,4 @@ def require_no_increase(comparison):
             raise ValueError(f"Review increased allowance for {row['id']}")
 ```
 
-A new allowance cannot be offset by removing another. This example checks allowance changes between completed checks, including violations. A required job still needs a passing candidate and process exit 0. Review rule removals, weaker selectors and omitted builds separately. Protect both the policy and the job that enforces these expectations.
+This checks declared counts. Adding a scenario with the same configuration can apply a shared allowance again without changing its declaration. Check the scenario list and actual per-build counts too. A new allowance cannot be offset by removing another. This example checks allowance changes between completed checks, including violations. A required job still needs a passing candidate and process exit 0. Review rule removals, weaker selectors and omitted builds separately. Protect both the policy and the job that enforces these expectations.

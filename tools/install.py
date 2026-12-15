@@ -14,6 +14,8 @@ import tempfile
 from urllib.request import urlopen
 import zipfile
 
+import report_bundle
+
 
 VERSION_TAG = re.compile(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
 
@@ -142,9 +144,9 @@ def main():
             args.extend(["--base-sha", base_sha])
         if strict == "true":
             args.append("--strict-waivers")
-        for name in re.split(r"[,\n]", env.get("CL_SCENARIO", "")):
-            if name.strip():
-                args.extend(["--scenario", name.strip()])
+        selected_names = [s.strip() for s in re.split(r"[,\n]", env.get("CL_SCENARIO", "")) if s.strip()]
+        for name in selected_names:
+            args.extend(["--scenario", name])
         reports = binary / "reports"
         args += ["--report-dir", reports]
     elif command == "diff" and env.get("CL_BASE") and env.get("CL_HEAD"):
@@ -154,22 +156,39 @@ def main():
     else:
         raise ValueError("Select check or provide base and head reports for diff")
     result = subprocess.run([*args, "--format", env["CL_FORMAT"]], cwd=workspace, env=env, capture_output=True)
-    sys.stdout.buffer.write(result.stdout)
     sys.stderr.buffer.write(result.stderr)
-    if summary := env.get("GITHUB_STEP_SUMMARY"):
-        content = (reports / "cratelens.md") if command == "check" else None
-        if content and content.is_file():
-            with open(summary, "ab") as out:
-                out.write(content.read_bytes())
-        elif env["CL_FORMAT"] == "markdown":
-            with open(summary, "ab") as out:
-                out.write(result.stdout)
+    code = result.returncode
+    complete = False
+    if command == "diff":
+        summary = result.stdout if env["CL_FORMAT"] == "markdown" else b""
+    else:
+        try:
+            report, markdown = report_bundle.read(
+                reports, result, env["CL_FORMAT"], bool(env.get("CL_CONFIG")), selected_names)
+            if env.get("CL_BASE") and (code == 0 or report["comparison"] is not None):
+                base = env.get("CL_BASE_SHA") or env.get("CRATELENS_BASE_SHA")
+                if not report["comparison"] or (base and report["comparison"]["base_sha"] != base):
+                    raise ValueError("Missing or mismatched comparison for the selected base")
+            summary = markdown.encode("utf-8")
+            complete = True
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f"CrateLens report delivery failed: {error}", file=sys.stderr)
+            code = 3 if code == 3 else 2
+            summary = b"CrateLens reports unavailable or inconsistent. See the check diagnostics.\n"
+    if complete or command == "diff":
+        sys.stdout.buffer.write(result.stdout)
+    elif result.returncode in (1, 2, 3) and result.stdout:
+        print("Unverified command output follows. Discard saved reports.", file=sys.stderr)
+        sys.stderr.buffer.write(result.stdout)
+    if summary and env.get("GITHUB_STEP_SUMMARY"):
+        with open(env["GITHUB_STEP_SUMMARY"], "ab") as out:
+            out.write(summary)
     if output := env.get("GITHUB_OUTPUT"):
         with open(output, "a", encoding="utf-8") as out:
-            out.write(f"bin={binary}\nexit-code={result.returncode}\n")
-            if command == "check":
+            out.write(f"bin={binary}\nexit-code={code}\n")
+            if complete:
                 out.write(f"report-dir={reports}\n")
-    return result.returncode
+    return code
 
 
 if __name__ == "__main__":

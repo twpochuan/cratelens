@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import sys
 from zipfile import ZIP_DEFLATED, ZipFile
 from review_waivers import reviewed
 
@@ -18,10 +19,8 @@ def compare(ws, run, left, right, label="json"):
 
 
 def allowance_guard():
-    guide = (Path(__file__).resolve().parents[1] / "docs/CHECKING.md").read_text(encoding="utf-8")
-    example = {}
-    exec(guide.split("```python\n")[1].split("\n```")[0], example)
-    return example["require_no_increase"]
+    root = Path(__file__).resolve().parents[1]
+    return runpy.run_path(root / "tools/check-docs.py")["allowance_guard"](root)
 
 
 def allowance_example(ws, run, original, one, two):
@@ -132,7 +131,9 @@ def cycle_bundle(ws, run):
     with ZipFile(archive, "w", ZIP_DEFLATED) as bundle:
         for item in (ws / "bundle").iterdir():
             bundle.write(item, item.name)
-    feedback = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/pr-feedback.py"))
+    tools = Path(__file__).resolve().parents[1] / "tools"
+    sys.path.insert(0, str(tools))
+    feedback = runpy.run_path(str(tools / "pr-feedback.py"))
     head, markdown, sarif = feedback["report_files"](archive.getvalue())
     offline = run(ws, "diff", "base", "bundle/cratelens.json", "--format", "json", status=0)
     result = json.loads(offline)

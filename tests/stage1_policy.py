@@ -216,8 +216,10 @@ def waiver_counts(top):
     result = check(ws, 1)
     assert "debt::other" in result and "unused_allow" in result, result
     write(ws, "src/lib.rs", source.replace("first();", ""))
-    assert "unused_allow" in check(ws, 0)
-    assert "unused_allow" in run([CLI, "check", "--strict-waivers"], ws, 1)
+    warning = check(ws, 0)
+    assert "unused_allow" in warning and "Unused allowances: 1 (warning)." in warning[:500]
+    error = run([CLI, "check", "--strict-waivers"], ws, 1)
+    assert "unused_allow" in error and "Unused allowances: 1 (error)." in error[:500]
     write(ws, "src/lib.rs", source.replace("first();", ""))
     absent = policy.replace("debt::other", "debt::missing")
     write(ws, "cratelens.toml", absent)

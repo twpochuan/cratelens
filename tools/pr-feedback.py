@@ -9,6 +9,8 @@ import sys
 from urllib.parse import unquote
 from zipfile import ZipFile
 
+import report_bundle
+
 
 def api(path, data=None, method=None, binary=False):
     command = ["gh", "api", path]
@@ -44,12 +46,13 @@ def annotations(sarif):
 def report_files(archive):
     with ZipFile(io.BytesIO(archive)) as bundle:
         data = {}
-        for name in ("cratelens.json", "cratelens.md", "cratelens.sarif"):
+        for key, ext in report_bundle.REPORTS.items():
+            name = f"cratelens.{ext}"
             entries = [x for x in bundle.infolist() if x.filename == name]
             if len(entries) != 1 or entries[0].file_size > 16 * 1024 * 1024:
                 raise ValueError("Missing, ambiguous or oversized review report")
-            data[name] = bundle.read(entries[0]).decode("utf-8")
-    return json.loads(data["cratelens.json"]), data["cratelens.md"], json.loads(data["cratelens.sarif"])
+            data[key] = bundle.read(entries[0])
+    return report_bundle.verify(data, require_policy=True)
 
 
 def publish(repo, run, event_pr, request=api):
@@ -67,11 +70,11 @@ def publish(repo, run, event_pr, request=api):
     raw = request(f"{prefix}/actions/artifacts/{int(artifacts[0]['id'])}/zip", binary=True)
     head, markdown, sarif = report_files(raw)
     diff = head.get("comparison") or {}
-    invocation = sarif["runs"][0]["invocations"][0]
-    if (head["execution"]["checked_sha"] != pr["head"]["sha"] or diff.get("base_sha") != pr["base"]["sha"]
-            or diff.get("head_sha") != pr["head"]["sha"] or invocation["exitCode"] != head["exit_code"]
-            or sarif["runs"][0]["properties"]["verdict"] != head["verdict"]):
-        raise ValueError("Review reports disagree with the pull request identities or verdict")
+    if head["execution"]["checked_sha"] != pr["head"]["sha"] or diff.get("base_sha") != pr["base"]["sha"]:
+        raise ValueError("Review reports disagree with the pull request identities")
+    if head["exit_code"] == 0 and run.get("conclusion") != "success":
+        return "No passing feedback for an unsuccessful source workflow. See the original run."
+    notes = list(annotations(sarif))
     url = f"https://github.com/{repo}/actions/runs/{run_id}"
     # Treat artifact text as plain text when a privileged identity posts it.
     # Never turn a recovery command into a different command by cutting off flags.
@@ -91,7 +94,6 @@ def publish(repo, run, event_pr, request=api):
     review = request(f"{prefix}/check-runs", {"name": "CrateLens annotations", "head_sha": pr["head"]["sha"],
                      "status": "in_progress", "details_url": url, "output": summary}, "POST")
     endpoint = f"{prefix}/check-runs/{int(review['id'])}"
-    notes = list(annotations(sarif))
     for i in range(0, len(notes), 50):
         request(endpoint, {"output": {**summary, "annotations": notes[i:i+50]}}, "PATCH")
     request(endpoint, {"status": "completed", "conclusion": "success" if head["exit_code"] == 0 else "failure",

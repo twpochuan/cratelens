@@ -118,21 +118,12 @@ impl Input {
 // Older reports and runs without actual rule or unit evidence stay partial.
 fn direct_complete(r: &Run, usage_rules: &[&str]) -> bool {
     let e = &r.execution;
-    let present = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
     r.exit_code < 2
         || (r.exit_code == 2
             && r.coverage.usage_only_gap
             && !r.coverage.gaps.is_empty()
             && r.coverage.gaps.iter().all(|g| g["code"] == "uncovered_cfg")
-            && !e.units.is_empty()
-            && valid_signatures(e)
-            && e.scenario.as_deref().is_some_and(|s| !s.trim().is_empty())
-            && ["profile", "target"]
-                .iter()
-                .all(|&k| present(&e.configuration[k]))
-            && ["release", "host", "commit"]
-                .iter()
-                .all(|&k| present(&e.compiler[k]))
+            && has_build(e)
             && !usage_rules.is_empty()
             && usage_rules.iter().all(|&id| {
                 e.usage_roots[id].as_object().is_some_and(|m| {
@@ -145,11 +136,25 @@ fn direct_complete(r: &Run, usage_rules: &[&str]) -> bool {
             }))
 }
 
-fn valid_signatures(e: &Execution) -> bool {
-    e.unit_cfg.keys().eq(e.units.iter())
+fn has_build(e: &Execution) -> bool {
+    let present = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    let digest = |s: &str| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit());
+    !e.units.is_empty()
+        && e.unit_cfg.keys().eq(e.units.iter())
         && e.unit_cfg
-            .values()
-            .all(|v| v.len() == 64 && v.bytes().all(|c| c.is_ascii_hexdigit()))
+            .iter()
+            .all(|(unit, cfg)| !unit.is_empty() && digest(cfg))
+        && !e.inputs.is_empty()
+        && e.inputs
+            .iter()
+            .all(|i| !i.file.is_empty() && digest(&i.sha256))
+        && e.scenario.as_deref().is_some_and(|s| !s.trim().is_empty())
+        && ["profile", "target"]
+            .iter()
+            .all(|&k| present(&e.configuration[k]))
+        && ["release", "host", "commit"]
+            .iter()
+            .all(|&k| present(&e.compiler[k]))
 }
 
 fn check_run(r: &Run, schema: u32, aggregate: bool) -> Result<(), String> {
@@ -179,8 +184,10 @@ fn check_run(r: &Run, schema: u32, aggregate: bool) -> Result<(), String> {
     if !valid {
         return Err("report diagnostics contradict its verdict".into());
     }
-    if schema == 2 && !aggregate && r.exit_code < 2 && !valid_signatures(&r.execution) {
-        return Err("complete report lacks a valid cfg signature for each selected unit".into());
+    if schema == 2 && !aggregate && r.exit_code < 2 && !has_build(&r.execution) {
+        return Err(
+            "completed build needs compiler, scenario, input hashes and unit cfg signatures".into(),
+        );
     }
     Ok(())
 }

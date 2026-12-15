@@ -262,6 +262,16 @@ impl Report {
         if warnings > 0 {
             notice.push_str(&format!(" Warnings: {warnings}."));
         }
+        for (severity, level) in [(Severity::Error, "error"), (Severity::Warning, "warning")] {
+            let unused = self
+                .findings
+                .iter()
+                .filter(|f| f.kind == "unused_allow" && f.severity == severity)
+                .count();
+            if unused > 0 {
+                notice.push_str(&format!(" Unused allowances: {unused} ({level})."));
+            }
+        }
         if exclusions > 0 {
             notice.push_str(&format!(" Exclusions: {exclusions}."));
         }
@@ -274,7 +284,7 @@ impl Report {
             notice.push_str(" Some rules permit every candidate.");
         }
         if self.findings.iter().any(|f| f.kind == "rule_target_absent") {
-            notice.push_str(" Some targets were absent from this selection.");
+            notice.push_str(" Some rule targets were absent in at least one selected build.");
         }
         if declared > self.scenarios.len() {
             notice.push_str(&format!(

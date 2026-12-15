@@ -29,30 +29,45 @@ fn prepare(opts: &Options, policy: &mut Option<Policy>) -> Result<PathBuf, cargo
     Ok(root)
 }
 
+fn save_reports(r: &Report, dir: &Path) -> Result<(), String> {
+    use io::Write;
+    std::fs::create_dir_all(dir).map_err(|e| format!("create --report-dir: {e}"))?;
+    // Save the automation input last. Callers must still use a fresh
+    // directory and verify the process result before reading the files.
+    for (name, format) in [
+        ("cratelens.md", Format::Markdown),
+        ("cratelens.sarif", Format::Sarif),
+        ("cratelens.json", Format::Json),
+    ] {
+        let save = || -> io::Result<()> {
+            let mut output = io::BufWriter::new(std::fs::File::create(dir.join(name))?);
+            r.write(format, &mut output)?;
+            output.flush()
+        };
+        save().map_err(|e| format!("write {name}: {e}"))?;
+    }
+    Ok(())
+}
+
 fn emit(mut r: Report, fmt: Format, directory: Option<&Path>) -> ExitCode {
     r.finish();
-    let bundle = || -> io::Result<()> {
-        if let Some(dir) = directory {
-            std::fs::create_dir_all(dir)?;
-            for (name, format) in [
-                ("cratelens.json", Format::Json),
-                ("cratelens.md", Format::Markdown),
-                ("cratelens.sarif", Format::Sarif),
-            ] {
-                let file = std::fs::File::create(dir.join(name))?;
-                r.write(format, file)?;
-            }
-        }
-        Ok(())
-    };
-    let saved = bundle();
+    if let Some(dir) = directory
+        && let Err(error) = save_reports(&r, dir)
+    {
+        let detail = format!("{error}. Discard the bundle and retry with a fresh --report-dir.");
+        eprintln!("driver_io_error: {detail}");
+        r.coverage.gaps.push(crate::report::Diagnostic {
+            code: "driver_io_error".into(),
+            detail,
+        });
+        r.coverage.usage_only_gap = false;
+        // The comparison contains the verdict before the delivery failure.
+        r.comparison = None;
+        r.finish();
+    }
     if let Err(e) = r.write(fmt, io::stdout().lock()) {
         eprintln!("driver_io_error: write report: {e}");
-        return ExitCode::from(2);
-    }
-    if let Err(e) = saved {
-        eprintln!("driver_io_error: write report directory: {e}");
-        return ExitCode::from(2);
+        return ExitCode::from(r.exit_code.max(2));
     }
     ExitCode::from(r.exit_code)
 }
