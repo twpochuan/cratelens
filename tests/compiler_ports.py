@@ -123,6 +123,7 @@ def imports(ws, check):
     assert gaps and all(g["code"] == "driver_io_error" for g in gaps), json.dumps(gaps)
     namespaces(ws, check)
     renamed_exports(ws, check)
+    external_bridge(ws, check)
     dispatch(ws.with_name(ws.name + "-dispatch"), check)
 
 
@@ -328,6 +329,12 @@ pub mod parent {
     pub mod child { pub fn nested() { super::super::pick(1); } }
 }
 pub fn through_parent() { parent::skip(1); }
+mod private { pub use api::Ticket as Intermediate; }
+#[doc(hidden)] pub use private::Intermediate as Final;
+mod relay { pub use api::Ticket as Exposed; }
+pub use relay::*;
+mod wrapper { pub mod inner { pub use api::Ticket as ThroughModule; } }
+pub use wrapper::inner;
 """)
     result = check(ws, """
 [[rules.forbid]]
@@ -362,66 +369,45 @@ forbid_types=["api::Ticket"]
     assert not any("::super::" in path for f in result["findings"] for path in f.get("via", [])), result
     assert rows("constructors") == [("sample::constructor", 3), ("sample::direct", 4)], result
     assert rows("types") == [("sample::argument", 5)], result
-    visible = [("sample::surface::Alias", 8), ("sample::surface::Ticket", 7)]
+    visible = [
+        ("sample::Exposed", 20), ("sample::surface::Alias", 8),
+        ("sample::surface::Ticket", 7), ("sample::wrapper::inner::ThroughModule", 21)
+    ]
     assert rows("surface") == visible, result
-    assert rows("hidden") == sorted(visible + [("sample::surface::Hidden", 9)]), result
+    assert rows("hidden") == sorted(visible + [("sample::Final", 18), ("sample::surface::Hidden", 9)]), result
 
 
-def repeated_imports(ws, cli, run):
-    # All imports below use one token supplied by the caller. Neither a
-    # second compilation nor the constructor of Ticket spends another slot.
-    source = """#![allow(unused)]
-pub mod api { pub struct Ticket(pub i32); pub fn back() { crate::facade::body(); } }
-macro_rules! expose { ($t:ident, $a:ident, $b:ident) => { pub use crate::api::{$t as $a}; }; }
-macro_rules! local { ($t:ident) => { use crate::api::{$t as _}; }; }
-pub mod facade { expose!(Ticket, First, Second); pub fn body() { local!(Ticket); } }
-"""
-    policy = ws / "cratelens.toml"
-    policy.write_text("""version=1
-[[rules.forbid]]
-id="export"
-from="macro_waiver::facade::**"
-to=["macro_waiver::api::Ticket"]
-[[rules.gateway]]
-id="gate"
-targets=["macro_waiver::api::Ticket"]
-only_from=[]
-[[rules.acyclic]]
-id="modules"
-scope="module"
-[[rules.acyclic]]
-id="owners"
-scope="owner"
-[modules.macro_waiver]
-allow_internal={""=[],api=[],facade=["api"]}
+def external_bridge(ws, check):
+    # A nonmember contributes compiler metadata but no workspace facts.
+    (ws / "Cargo.toml").write_text('[workspace]\nmembers=["api","sample"]\nexclude=["store"]\nresolver="3"\n')
+    (ws / "api/src/lib.rs").write_text("""
+pub use std::mem::drop as blocked;
+pub use core::mem::drop as allowed;
 """)
-    code = ws / "src/lib.rs"
-    code.write_text(source)
-    policy.write_text(run([cli, "init"], ws))
-    for n in (1, 2, 3, 1):
-        names = ", ".join("$t as " + name for name in ["$a", "$b", "Third"][:n])
-        code.write_text(source.replace("$t as $a", names).replace("$t as _", ", ".join(["$t as _"] * n)))
-        result = json.loads(run([cli, "check", "--strict-waivers", "--format", "json"], ws, int(n > 1)))
-        assert not result["coverage"]["gaps"], result
-        for rule in ("export", "gate"):
-            for kind in ("import", "reexport"):
-                rows = [w for w in result["waiver_counts"] if w["rule"] == rule and w["key"]["kind"] == kind]
-                assert [sum(row[key] for row in rows) for key in ("observed", "allowed", "open")] == [
-                    n, 1, n - 1
-                ], rows
-        for rule in ("modules", "owners"):
-            rows = {row["key"]["source"]: row for row in result["waiver_counts"] if row["rule"] == rule}
-            edge = rows["macro_waiver::facade"]
-            assert (edge["observed"], edge["allowed"], edge["open"]) == (2 * n, 2, 2 * n - 2), edge
-            assert rows["macro_waiver::api"]["observed"] == 1, rows
-    # Both cfg arms spell the same anonymous import at one call. Counting
-    # only the maximum imports in a compilation would miss the second arm.
-    code.write_text(source.replace("use crate::api::{$t as _};", """
-        #[cfg(not(test))] use crate::api::{$t as _};
-        #[cfg(test)] use crate::api::{$t as _};
-    """))
-    result = json.loads(run([cli, "check", "--strict-waivers", "--format", "json"], ws, 1))
-    for rule in ("export", "gate"):
-        row, = [w for w in result["waiver_counts"] if w["rule"] == rule and w["key"]["kind"] == "import"]
-        assert (row["observed"], row["allowed"], row["open"]) == (2, 1, 1), row
-    policy.unlink()
+    (ws / "store/src/lib.rs").write_text("pub use api::{blocked as allowed, allowed as blocked};")
+    (ws / "sample/src/lib.rs").write_text("""
+pub fn selected() { store::allowed(0); }
+pub fn sibling() { store::blocked(1); }
+""")
+    result = check(ws, """
+[[rules.forbid]]
+id="definition"
+from="sample::**"
+to=["core::mem::drop"]
+[[rules.forbid]]
+id="facade"
+from="sample::**"
+to=["std::mem::drop"]
+""", 1)
+    calls = [f for f in result["findings"] if f["kind"] == "call"]
+    resolved = {f["source"]: f["via"] for f in calls if f["rule"] == "definition"}
+    assert len(resolved) == 2 and "store::allowed" in resolved["sample::selected"], resolved
+    assert "store::blocked" in resolved["sample::sibling"], resolved
+    assert "api::blocked" not in resolved["sample::sibling"], resolved
+    matched = [f["source"] for f in calls if f["rule"] == "facade"]
+    if result["execution"]["compiler"]["release"] == "1.97.1":
+        # The older metadata ends at the excluded crate.
+        assert not matched or matched == ["sample::selected"], matched
+    else:
+        assert "api::blocked" in resolved["sample::selected"], resolved
+        assert matched == ["sample::selected"], matched

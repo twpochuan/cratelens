@@ -88,30 +88,30 @@ impl<'tcx> Collector<'_, 'tcx> {
         format!("{:?}/{namespace:?}", self.tcx.def_path_hash(id))
     }
 
-    // A glob exports a module path and the selected member's own import
-    // chain. The latter can be shorter in downstream rustc metadata.
-    fn upstream_bindings(
-        &self,
-        reexport: Reexport,
-        name: Symbol,
-        namespace: Option<Namespace>,
-        tail: &str,
-    ) -> Vec<(String, String)> {
-        let Some(id) = reexport.id() else {
-            return vec![];
-        };
-        let key = self.binding_key(id, namespace);
-        if matches!(reexport, Reexport::Glob(_)) {
-            vec![
-                (
-                    self.binding_key(id, Some(Namespace::TypeNS)),
-                    format!("::{name}{tail}"),
-                ),
-                (format!("{key}/{name}"), tail.to_owned()),
-            ]
-        } else {
-            vec![(key, tail.to_owned())]
+    fn upstream_bindings(&self, child: &compiler::ModChild, tail: &str) -> Vec<(String, String)> {
+        let mut links = Vec::new();
+        let name = child.ident.name;
+        let ns = child.res.ns();
+        // Some rustc versions retain named links beyond the first crate.
+        // Use those exact IDs even if an intermediate crate was not scanned.
+        // A later glob needs an earlier spelling that a rename can erase.
+        for (index, &link) in child.reexport_chain.iter().enumerate() {
+            match link {
+                Reexport::Single(id) => links.push((self.binding_key(id, ns), tail.to_owned())),
+                Reexport::Glob(id) if index == 0 => {
+                    links.push((
+                        self.binding_key(id, Some(Namespace::TypeNS)),
+                        format!("::{name}{tail}"),
+                    ));
+                    links.push((
+                        format!("{}/{name}", self.binding_key(id, ns)),
+                        tail.to_owned(),
+                    ));
+                }
+                _ => {}
+            }
         }
+        links
     }
 
     fn glob_members(&self, import: &compiler::Import<'tcx>, origin: DefId) -> Vec<Export> {
@@ -135,11 +135,11 @@ impl<'tcx> Collector<'_, 'tcx> {
                 continue;
             }
             let ns = child.res.ns();
-            if let Some(link) = compiler::direct(child) {
+            if !child.reexport_chain.is_empty() {
                 links.push(Export {
                     key: format!("{}/{name}", self.binding_key(id, ns)),
                     paths: Vec::new(),
-                    upstream: self.upstream_bindings(link, name, ns, ""),
+                    upstream: self.upstream_bindings(child, ""),
                 });
             }
         }
@@ -163,7 +163,7 @@ impl<'tcx> Collector<'_, 'tcx> {
             if let Some(local) = link.id().and_then(|d| d.as_local()) {
                 imports.push((local, name, selected, tail.to_owned()));
             } else {
-                upstream.extend(self.upstream_bindings(link, name, binding.res.ns(), tail));
+                upstream.extend(self.upstream_bindings(binding, tail));
             }
         }
     }
@@ -185,10 +185,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         {
             segments.pop();
         }
-        let absolute = segments
-            .first()
-            .is_some_and(|s| s.ident.name == kw::PathRoot);
-        segments.retain(|s| s.ident.name != kw::PathRoot);
+        let scope = compiler::path_scope(self.tcx, id, &mut segments);
         let root = compiler::path_root(self.tcx, id, &mut segments);
         let Some((first, rest)) = segments.split_first() else {
             return Vec::new();
@@ -219,13 +216,17 @@ impl<'tcx> Collector<'_, 'tcx> {
         let Some(first_def) = first_def else {
             return via;
         };
-        let mut imports: Vec<_> = self
-            .import_chain(id, first.ident.name, first_def)
+        let mut imports: Vec<_> = scope
             .into_iter()
+            .flat_map(|scope| self.import_chain(scope, first.ident.name, first_def))
             .map(|import| (import, first.ident.name, first_def, suffix.clone()))
             .collect();
+        if scope == Some(hir::CRATE_HIR_ID) && !imports.is_empty() {
+            let krate = self.tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE);
+            via.push(format!("{krate}::{}{suffix}", first.ident.name));
+        }
         if imports.is_empty()
-            && !absolute
+            && scope == Some(id)
             && let Some(binding) = self.prelude_bindings.get(&(first.ident.name, first_def))
             && !self
                 .tcx
@@ -393,11 +394,16 @@ impl<'tcx> Collector<'_, 'tcx> {
             let mut links = Vec::new();
             let paths = self.provenance(&selected, prefix, id, &mut HashSet::new(), &mut links);
             if let Some(public) = public {
+                let alias = public.alias.filter(|a| a.name != kw::Underscore).map(|a| {
+                    let module = self.tcx.parent_module(id).to_def_id();
+                    format!("{}::{}", definition_path(self.tcx, module), a.name)
+                });
                 exports.push(Export {
                     key: self.binding_key(public.def.to_def_id(), res.ns()),
                     paths: paths
                         .iter()
                         .cloned()
+                        .chain(alias)
                         .chain([definition_path(self.tcx, self.nominal(target))])
                         .collect(),
                     upstream: links.clone(),
@@ -418,14 +424,17 @@ impl<'tcx> Collector<'_, 'tcx> {
             upstream.dedup();
             reference.upstream = upstream;
             reference.import_leaf = leaf.map(|leaf| {
-                let name = leaf.alias.as_ref().map_or("*", |alias| alias.name.as_str());
-                let namespace = match path.res.ns() {
-                    Some(Namespace::TypeNS) => "type",
-                    Some(Namespace::ValueNS) => "value",
-                    Some(Namespace::MacroNS) => "macro",
-                    None => "other",
-                };
-                format!("{namespace} {name}")
+                // Two cfg_attr iterations can supply the same alias at
+                // different input positions. Never put positions in waivers.
+                let label = leaf.label(path.res.ns());
+                let pos = leaf
+                    .alias
+                    .filter(|a| !a.span.is_dummy())
+                    .and_then(|a| self.paths.location(self.tcx.sess.source_map(), a.span));
+                match pos {
+                    Some((file, line, col)) => format!("{label} {file}:{line}:{col}"),
+                    None => label,
+                }
             });
             reference.exports = exports;
         }

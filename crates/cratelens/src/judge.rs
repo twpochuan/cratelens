@@ -1,6 +1,6 @@
 use crate::report::{Finding, Location, Severity};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Default, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Declaration {
@@ -105,8 +105,26 @@ pub(crate) fn matches(pattern: &str, path: &str) -> bool {
     }
 }
 
+// Match the rule in each unit first. A shared reference can reach the
+// same target through different paths. Keep just the matching paths as
+// evidence, without spending another allowance for each route.
+pub(crate) fn distinct(findings: Vec<Finding>) -> Vec<Finding> {
+    let mut sites = BTreeMap::<Finding, BTreeSet<String>>::new();
+    for mut hit in findings {
+        let via = std::mem::take(&mut hit.via);
+        sites.entry(hit).or_default().extend(via);
+    }
+    sites
+        .into_iter()
+        .map(|(mut hit, via)| {
+            hit.via = via.into_iter().collect();
+            hit
+        })
+        .collect()
+}
+
 pub(crate) fn direct(rules: &[Rule], refs: &[Reference]) -> Vec<Finding> {
-    let mut findings = BTreeSet::new();
+    let mut findings = Vec::new();
     for rule in rules {
         for r in refs {
             if matches!(
@@ -128,7 +146,7 @@ pub(crate) fn direct(rules: &[Rule], refs: &[Reference]) -> Vec<Finding> {
                     .iter()
                     .any(|t| matches(t, &r.target) || r.via.iter().any(|v| matches(t, v)))
             {
-                findings.insert(Finding {
+                findings.push(Finding {
                     rule: rule.id.clone(),
                     source: r.source.clone(),
                     target: r.target.clone(),
@@ -148,7 +166,7 @@ pub(crate) fn direct(rules: &[Rule], refs: &[Reference]) -> Vec<Finding> {
             }
         }
     }
-    findings.into_iter().collect()
+    distinct(findings)
 }
 
 #[cfg(test)]

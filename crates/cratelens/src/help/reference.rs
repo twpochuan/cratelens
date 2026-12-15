@@ -17,6 +17,9 @@ Add this to a version = 1 policy for a crate named app. Use one source
 module or item and one or more destinations. Use ::** to include children.
 Imports, aliases, type uses and function values can count even without a
 call. Calling a helper outside domain that reads the file is indirect.
+To cover all routes to a definition, include its resolved target. An
+alias behind a dependency outside the workspace can be missing from via
+when compiler metadata omits the upstream binding.
 
 In a disposable copy, call std::fs::read("input") from app::domain::load.
 Run 'cratelens check --config cratelens.toml'. Expect domain-files at the

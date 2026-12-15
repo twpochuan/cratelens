@@ -63,6 +63,13 @@ pub(super) fn reconcile(
                 (instance, forwarded).hash(&mut hash);
                 r.occurrence.0 = hash.finish();
             }
+            // A macro can use one argument for several aliases. Keep
+            // effective leaf names, never rustc's per-unit binding IDs.
+            if let Some(leaf) = &r.import_leaf {
+                let mut hash = DefaultHasher::new();
+                (r.occurrence.0, leaf).hash(&mut hash);
+                r.occurrence.0 = hash.finish();
+            }
             for (kind, value) in evidence {
                 local
                     .entry((r.occurrence.0, kind, r.file.clone(), r.line, r.column))
@@ -78,34 +85,12 @@ pub(super) fn reconcile(
                 name.clone_from(&label);
             }
         }
-        refs.sort_unstable();
-        for group in refs.chunk_by_mut(|a, b| a == b) {
+        // Two references in one unit can have the same displayed location
+        // and different routes. Preserve both before combining units.
+        refs.sort_unstable_by(|a, b| site(a).cmp(&site(b)).then_with(|| a.cmp(b)));
+        for group in refs.chunk_by_mut(|a, b| site(a) == site(b)) {
             for (rank, r) in group.iter_mut().enumerate() {
                 r.occurrence.1 = rank;
-            }
-        }
-        // A shared macro argument can give several import leaves the same
-        // location. Use their effective bindings across units, never the
-        // compiler's per-unit import IDs. Even repeated "as _" counts.
-        let mut leaves = BTreeMap::new();
-        for r in refs {
-            if let Some(leaf) = &r.import_leaf {
-                let mut hash = DefaultHasher::new();
-                (r.occurrence.0, leaf).hash(&mut hash);
-                r.occurrence.0 = hash.finish();
-                let key = (
-                    &r.file,
-                    r.line,
-                    r.column,
-                    &r.source,
-                    &r.target,
-                    &r.kind,
-                    &r.origin,
-                    r.occurrence.0,
-                );
-                let rank = leaves.entry(key).or_insert(0);
-                r.occurrence.1 = *rank;
-                *rank += 1;
             }
         }
     }
@@ -116,4 +101,17 @@ pub(super) fn reconcile(
             ));
         }
     }
+}
+
+fn site(r: &Reference) -> (&str, usize, usize, &str, &str, &str, &str, u64) {
+    (
+        &r.file,
+        r.line,
+        r.column,
+        &r.source,
+        &r.target,
+        &r.kind,
+        &r.origin,
+        r.occurrence.0,
+    )
 }

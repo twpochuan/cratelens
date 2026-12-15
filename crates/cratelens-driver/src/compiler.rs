@@ -9,7 +9,7 @@ pub(crate) use rustc_middle::metadata::{ModChild, Reexport};
 #[cfg(rustc_100)]
 pub(crate) use rustc_middle::middle::resolve::{ModChild, Reexport};
 
-use rustc_hir::def::{DefKind, Res};
+use rustc_hir::def::{DefKind, Namespace, Res};
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::{self as hir, HirId, ItemKind, UseKind};
 use rustc_middle::ty::{self, TyCtxt};
@@ -63,6 +63,19 @@ pub(crate) struct Import<'tcx> {
     pub path: &'tcx hir::UsePath<'tcx>,
     pub alias: Option<Ident>,
     pub prefix: Vec<&'tcx hir::PathSegment<'tcx>>,
+}
+
+impl Import<'_> {
+    pub fn label(&self, ns: Option<Namespace>) -> String {
+        let name = self.alias.as_ref().map_or("*", |alias| alias.name.as_str());
+        let namespace = match ns {
+            Some(Namespace::TypeNS) => "type",
+            Some(Namespace::ValueNS) => "value",
+            Some(Namespace::MacroNS) => "macro",
+            None => "other",
+        };
+        format!("{namespace} {name}")
+    }
 }
 
 #[cfg(not(rustc_100))]
@@ -152,6 +165,29 @@ pub(crate) fn imported<'tcx>(
         index.extend(imports(item).into_iter().map(|leaf| (leaf.def, leaf)));
     }
     index.get(&def).cloned()
+}
+
+// In 2015 a use with no explicit prefix starts at the crate root.
+// An explicit :: resolves there in 2015 but uses the extern prelude
+// in newer editions. Respect the edition of the token, including macros.
+pub(crate) fn path_scope(
+    tcx: TyCtxt<'_>,
+    id: HirId,
+    segments: &mut Vec<&hir::PathSegment<'_>>,
+) -> Option<HirId> {
+    let first = segments.first()?;
+    if first.ident.name == kw::PathRoot {
+        let local_root = first.res.opt_def_id().is_some_and(|d| d.is_local());
+        segments.remove(0);
+        return local_root.then_some(hir::CRATE_HIR_ID);
+    }
+    if !first.ident.is_path_segment_keyword()
+        && first.ident.span.is_rust_2015()
+        && tcx.def_kind(id.owner) == DefKind::Use
+    {
+        return Some(hir::CRATE_HIR_ID);
+    }
+    Some(id)
 }
 
 // rustc leaves "super" segments unresolved. Use its enclosing modules

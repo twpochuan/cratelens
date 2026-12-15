@@ -124,7 +124,15 @@ impl<'tcx> Collector<'_, 'tcx> {
         let Some(kind) = api_kind(self.tcx, def) else {
             return;
         };
-        let module = definition_path(self.tcx, self.tcx.parent_module(id).to_def_id());
+        // An export can be a private intermediate hop to a different
+        // public alias. Only a public destination exposes this leaf.
+        let destination = self.tcx.parent_module(id).to_local_def_id();
+        let kind = self
+            .tcx
+            .effective_visibilities(())
+            .is_exported(destination)
+            .then_some(kind);
+        let module = definition_path(self.tcx, destination.to_def_id());
         for res in path.res.present_items() {
             let Some(target) = res.opt_def_id() else {
                 continue;
@@ -138,7 +146,6 @@ impl<'tcx> Collector<'_, 'tcx> {
                     kind,
                 ),
                 None if self.tcx.def_kind(target) == DefKind::Mod => {
-                    let destination = self.tcx.parent_module(id).to_local_def_id();
                     for child in self.tcx.module_children_local(destination) {
                         if child.vis.is_public()
                             && crate::compiler::direct(child).and_then(|link| link.id())
@@ -166,9 +173,10 @@ impl<'tcx> Collector<'_, 'tcx> {
         source: String,
         target: DefId,
         span: Span,
-        kind: &'static str,
+        kind: Option<&'static str>,
     ) {
         self.api_record(id, &source, target, span, "usage_export");
+        let Some(kind) = kind else { return };
         match self.tcx.def_kind(target) {
             DefKind::Struct
             | DefKind::Union

@@ -21,7 +21,19 @@ Repeat the alias case with `#[doc(hidden)]`. The result follows the configured `
 
 Exercise the same [compiler fixtures](../tests/compiler_ports.py) on each supported compiler. A nested `use std::{mem::{forget as dispose}}` preserves `std::mem::forget` at both the import and the call. A rule against `std::forget` must see neither. Verify renamed and bare `self`, block imports before the declaration, a shadowed name, public and restricted aliases and a macro-generated re-export.
 
-A three-crate chain of glob or named re-exports must carry the selected binding to consumers. Check a type and a function with the same name, a shadowed value, a test-only export and aliases of the same definition reached through different paths. Count each import of a tuple struct or enum variant once. Its constructor must preserve the same access path as a type use.
+A three-crate chain of glob or named re-exports must carry the selected binding to consumers. Check a type and a function with the same name, a shadowed value, a test-only export and aliases of the same definition reached through different paths. Count each import of a tuple struct or enum variant once. When both namespaces use the same binding, a constructor and a type use must preserve that path.
+
+The import controls use a shared macro argument to expose one, two and
+three aliases. Each real leaf counts once for direct, gateway and cycle
+rules, even if the alias is anonymous. Swapping a name after a glob cannot
+select its old sibling. A type and constructor reaching the same import
+through separate globs keep independent paths at the consumer. Only the
+direct export contributes the visibility and location of a public alias.
+
+Match shared calls through different facades before merging path evidence.
+Compare crate-relative Rust 2015 imports with newer absolute and relative
+paths. Check public aliases through private intermediate modules separately
+from the modules that are themselves re-exported.
 
 Compare an override with a default method and concrete calls with generic and dynamic dispatch. Retain the declaration when the implementation is unknown. Check that taking a function value contributes a reference. Include a higher-ranked function pointer, a tuple constructor, foreign declarations and calls, named associated constants and anonymous constants.
 
@@ -44,10 +56,3 @@ Within one compilation unit, let `writer` import `reader`. Adding a reverse refe
 ## Release evidence
 
 Use equivalent, host-independent fixtures for byte comparisons across operating systems and checkout paths. Preserve differences caused by genuinely different build configurations. Validate SARIF locations against the relative paths used in each fixture. Record installation and runtime behavior separately on clean machines using the packaged tools. These cases describe planned checks. Product measurements belong in the release evidence. [Cost and adoption measures](ASSESSMENT.md)
-
-The import controls use a shared macro argument to expose one, two and
-three aliases. Each real leaf counts once for direct, gateway and cycle
-rules, even if the alias is anonymous. Swapping a name after a glob cannot
-select its old sibling. A type and constructor reaching the same import
-through separate globs keep independent paths at the consumer. Only the
-direct export contributes the visibility and location of a public alias.

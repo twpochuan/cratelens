@@ -282,6 +282,39 @@ pub mod external {
     check(ws, rule.replace("app::external::**", "app::external::qualified"), 0)
 
 
+def legacy_roots(ws):
+    (ws / "src").mkdir(parents=True)
+    manifest = ws / "Cargo.toml"
+    manifest.write_text('[package]\nname="legacy"\nversion="0.1.0"\nedition="2015"\n')
+    code = ws / "src/lib.rs"
+    code.write_text("""extern crate core;
+pub use std::mem::drop as selected;
+pub mod child {
+    use core::mem::drop as selected;
+    pub use selected as ordinary;
+    pub use ::selected as explicit;
+    pub fn aliases() { ordinary(1); explicit(2); }
+    pub fn relative() { selected(3); }
+    pub fn absolute() { ::selected(4); }
+    pub fn block() { use selected as local; local(5); }
+}
+""")
+    rule = '[[rules.forbid]]\nid="leak"\nfrom="legacy::child::**"\nto=["std::mem::drop"]'
+    found = check(ws, rule, 1)
+    calls = [f for f in found["findings"] if f["kind"] == "call"]
+    assert sorted(f["location"]["line"] for f in calls) == [7, 7, 9, 10], found
+    assert all("legacy::selected" in f["via"] for f in calls), calls
+    manifest.write_text(manifest.read_text().replace("2015", "2024"))
+    code.write_text("""pub mod child {
+        use std::mem as core;
+        pub fn absolute() { ::core::mem::drop(1); }
+        pub fn relative() { core::drop(2); }
+    }""")
+    # A newer :: path must bypass local aliases.
+    found = check(ws, rule, 1)
+    assert [f["source"] for f in found["findings"] if f["kind"] == "call"] == ["legacy::child::relative"], found
+
+
 def main():
     if "RUSTUP_TOOLCHAIN" not in os.environ:
         os.environ["RUSTUP_TOOLCHAIN"] = subprocess.check_output(
@@ -291,6 +324,7 @@ def main():
         ws = Path(tmp) / "workspace"
         shutil.copytree(ROOT / "tests/corpus/boundaries", ws)
         qualification(ws)
+        legacy_roots(Path(tmp) / "legacy")
         cross_crate_facades(ws)
         compiler_ports.imports(Path(tmp) / "ports", check)
         cycle_sites.verify(Path(tmp) / "cycles", CLI)
