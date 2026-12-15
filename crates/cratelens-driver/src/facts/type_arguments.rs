@@ -298,17 +298,14 @@ fn template<'tcx>(
     })
 }
 
-// An omitted U = Wrap<T> contributes Wrap where U is used. Only
-// keep it on the principal when no selected parent uses that default.
-fn retain_unforwarded<'tcx>(
+// Follow parameter positions only through parents that contribute
+// inputs to this object. A marker without a projection is not one.
+fn forwarded<'tcx>(
     tcx: TyCtxt<'tcx>,
     tr: ty::TraitRef<'tcx>,
     parents: &HashSet<DefId>,
-    inputs: &mut Vec<Input<'tcx>>,
-) {
-    if inputs.iter().all(|i| i.default_index.is_none()) {
-        return;
-    }
+    inputs: &[Input<'tcx>],
+) -> HashSet<u32> {
     let indices = |t: Ty<'tcx>| {
         t.walk().filter_map(|a| match a.as_type()?.kind() {
             ty::Param(p) => Some(p.index),
@@ -326,7 +323,7 @@ fn retain_unforwarded<'tcx>(
             used.extend(indices(input.ty));
         }
     }
-    inputs.retain(|input| input.default_index.is_none_or(|i| !used.contains(&i)));
+    used
 }
 
 pub(super) fn object_arguments<'tcx>(
@@ -374,8 +371,15 @@ pub(super) fn object_arguments<'tcx>(
             .flat_map(|input| input.ty.walk())
             .filter_map(|a| a.as_type())
             .collect();
-        for (input, actual) in inputs.into_iter().zip(tr.args.types().skip(1)) {
-            if !carried.contains(&actual) {
+        let used = forwarded(tcx, tr, &ids, &inputs);
+        let positions = tr
+            .args
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(i, arg)| arg.as_type().map(|ty| (i as u32, ty)));
+        for (input, (index, actual)) in inputs.into_iter().zip(positions) {
+            if !used.contains(&index) || !carried.contains(&actual) {
                 confirmed.push(input);
             }
         }
@@ -384,7 +388,11 @@ pub(super) fn object_arguments<'tcx>(
         }
         return confirmed;
     }
-    retain_unforwarded(tcx, tr, &ids, &mut inputs);
+    if inputs.iter().any(|i| i.default_index.is_some()) {
+        // An omitted U = Wrap<T> contributes Wrap where U is used.
+        let used = forwarded(tcx, tr, &ids, &inputs);
+        inputs.retain(|input| input.default_index.is_none_or(|i| !used.contains(&i)));
+    }
     let frame = frames.len();
     frames.push(Forwarding {
         args: tr.args,

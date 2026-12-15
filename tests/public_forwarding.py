@@ -108,23 +108,26 @@ pub fn client() {
 pub struct Out;
 pub trait Parent<A,B> { type Item; }
 impl<T> Parent<T,Input> for () {type Item=();}
-pub trait Combined<T>: Parent<Out,Input,Item=()> + Parent<T,Input,Item=()> {}
-impl<T> Combined<T> for () {}
-pub fn direct(_: &dyn Combined<Out>) {}
+pub trait Combined<X,Y>: Parent<Out,Input,Item=()> + Parent<X,Input,Item=()> {}
+impl<X,Y> Combined<X,Y> for () {}
+pub fn direct(_: (&dyn Combined<Out,Extra>, fn(Input)->Input)) {}
 """
-    code.write_text(collision)
-    caller.write_text("pub fn run(){ demo::direct(&()); }")
-    subprocess.run(cargo, cwd=caller.parents[1], check=True)
-    partial = check(root, 2, "--strict-waivers")
-    assert partial["verdict"] == "INCOMPLETE"
-    assert any("demo::direct" in gap["detail"] and "inherited inputs" in gap["detail"]
-               for gap in partial["coverage"]["gaps"])
-    assert sorted((c["key"]["target"], c["observed"]) for c in partial["waiver_counts"]
-                  if c["key"]["source"].endswith("::direct") and c["observed"]) == [
-                      ("demo::Input", 1), ("demo::Out", 1)]
-    assert all(f["kind"] != "unused_allow" for f in partial["findings"])
-    failed = subprocess.run([cli, "init"], cwd=root, capture_output=True)
-    assert failed.returncode == 2 and b"[[waivers]]" not in failed.stdout
+    # Y has the same type as a fixed parent argument but is never
+    # forwarded. The sibling function pointer adds two separate sites.
+    caller.write_text("pub fn run(){ demo::direct((&(), |i| i)); }")
+    for extra, observed in [("u8", 3), ("Input", 4)]:
+        code.write_text(collision.replace("Extra", extra))
+        subprocess.run(cargo, cwd=caller.parents[1], check=True)
+        partial = check(root, 2, "--strict-waivers")
+        assert partial["verdict"] == "INCOMPLETE"
+        assert any("demo::direct" in gap["detail"] and "inherited inputs" in gap["detail"]
+                   for gap in partial["coverage"]["gaps"])
+        rows = sorted((c["key"]["target"], c["observed"]) for c in partial["waiver_counts"]
+                      if c["key"]["source"].endswith("::direct") and c["observed"])
+        assert rows == [("demo::Input", observed), ("demo::Out", 1)], rows
+        assert all(f["kind"] != "unused_allow" for f in partial["findings"])
+        failed = subprocess.run([cli, "init"], cwd=root, capture_output=True)
+        assert failed.returncode == 2 and b"[[waivers]]" not in failed.stdout
 
 
 def defaults(ws, cli, check):
