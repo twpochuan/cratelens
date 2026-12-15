@@ -4,6 +4,7 @@ import json
 import shutil
 import subprocess
 import tomllib
+from review_waivers import reviewed
 
 
 def verify(ws, cli):
@@ -26,7 +27,7 @@ pub mod a {
     source.write_text(shared)
 
     def draft():
-        return subprocess.check_output([cli, "init"], cwd=ws, text=True)
+        return reviewed(subprocess.check_output([cli, "init"], cwd=ws, text=True))
 
     def check_sites(status, *extra):
         run = subprocess.run([cli, "check", "--strict-waivers", "--format", "json", *extra],

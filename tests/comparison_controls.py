@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import runpy
 from zipfile import ZIP_DEFLATED, ZipFile
+from review_waivers import reviewed
 
 
 def compare(ws, run, left, right, label="json"):
@@ -352,7 +353,7 @@ def integrity(ws, run, policy, src):
     assert not compare(ws, run, good, partial)["counts"]
     reject(dict(partial, waiver_counts=[]))
     source.write_text(code)
-    draft = run(ws, "init", status=0)
+    draft = reviewed(run(ws, "init", status=0))
     signature = good["scenarios"]["dbg"]["execution"]["scenario"]
     legacy = draft.replace('scenario = "dbg"', f'scenario = "{signature}"')
     cfg.write_text(legacy)

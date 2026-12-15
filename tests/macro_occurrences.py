@@ -5,6 +5,7 @@ import tomllib
 
 import macro_controls
 import macro_inputs
+from review_waivers import reviewed
 
 
 def cases():
@@ -390,7 +391,7 @@ only_from=[]
 
     counts(1, 0)
     counts(1, 0, "--features", "extra")
-    draft = run([cli, "init"], ws)
+    draft = reviewed(run([cli, "init"], ws))
     assert {key(w): w["count"] for w in tomllib.loads(draft)["waivers"]} == expected
     limited = draft
     for count in [2, 3, 4]:
@@ -430,7 +431,7 @@ macro_rules! batch {
 pub fn check() { batch!(INPUT); }
 """
     source.write_text(code.replace("INPUT", "any()=>1,2"), encoding="utf-8")
-    config.write_text(run([cli, "init"], ws), encoding="utf-8")
+    config.write_text(reviewed(run([cli, "init"], ws)), encoding="utf-8")
     check = [cli, "check", "--strict-waivers", "--format", "json"]
     run(check, ws)
     separate = code.replace("INPUT", "test=>1,2,not(test)=>3,4")

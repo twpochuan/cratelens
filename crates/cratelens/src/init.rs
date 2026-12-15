@@ -92,28 +92,67 @@ pub(crate) fn draft(
             manifest.insert("strict_direct_deps".into(), true.into());
         }
     }
-    if !new_waivers.is_empty() {
-        let mut current: Vec<Waiver> = table
-            .remove("waivers")
-            .map(|v| v.try_into())
-            .transpose()
-            .map_err(|e| format!("invalid existing waivers: {e}"))?
-            .unwrap_or_default();
-        for w in new_waivers {
-            if let Some(old) = current
-                .iter_mut()
-                .find(|x| x.rule == w.rule && x.scenario == w.scenario && x.key == w.key)
-            {
-                old.count = old.count.max(w.count);
-            } else {
-                current.push(w);
+    // Never grant debt by copying the draft. Keep approved counts active
+    // and put proposed changes next to the specific allowance they affect.
+    let current: Vec<Waiver> = table
+        .remove("waivers")
+        .map(|v| v.try_into())
+        .transpose()
+        .map_err(|e| format!("invalid existing waivers: {e}"))?
+        .unwrap_or_default();
+    let mut text =
+        toml::to_string_pretty(&table).map_err(|e| format!("serialize draft policy: {e}"))?;
+    let mut suggestions = BTreeMap::new();
+    for w in &new_waivers {
+        // A concrete allowance can be shared by several scenario names.
+        suggestions
+            .entry((&w.rule, &w.scenario, &w.key))
+            .and_modify(|old: &mut &Waiver| {
+                if old.count < w.count {
+                    *old = w;
+                }
+            })
+            .or_insert(w);
+    }
+    let mut increases = 0;
+    for w in &current {
+        text.push('\n');
+        if let Some(proposed) = suggestions.remove(&(&w.rule, &w.scenario, &w.key))
+            && proposed.count > w.count
+        {
+            increases += 1;
+            text.push_str(&format!(
+                "# Review before increasing this waiver from {} to {}. Edit its count if approved.\n",
+                w.count, proposed.count
+            ));
+        }
+        text.push_str(&entry(w)?);
+    }
+    let additions = suggestions.len();
+    if additions > 0 {
+        text.push_str(
+            "\n# Proposed waivers are inactive. Review each one before uncommenting it.\n",
+        );
+        for proposed in suggestions.into_values() {
+            text.push('\n');
+            // TOML can serialize a single value across several lines.
+            for line in entry(proposed)?.lines() {
+                text.push_str(if line.is_empty() { "#" } else { "# " });
+                text.push_str(line);
+                text.push('\n');
             }
         }
-        current.sort_by(|a, b| (&a.rule, &a.scenario, &a.key).cmp(&(&b.rule, &b.scenario, &b.key)));
-        table.insert(
-            "waivers".into(),
-            toml::Value::try_from(current).map_err(|e| e.to_string())?,
+    }
+    if additions + increases > 0 {
+        eprintln!(
+            "Review proposed waiver changes ({additions} new, {increases} increases). \
+             The draft keeps only existing allowances active."
         );
     }
-    toml::to_string_pretty(&table).map_err(|e| format!("serialize draft policy: {e}"))
+    Ok(text)
+}
+
+fn entry(waiver: &Waiver) -> Result<String, String> {
+    toml::to_string_pretty(&BTreeMap::from([("waivers", [waiver])]))
+        .map_err(|e| format!("serialize draft waiver: {e}"))
 }

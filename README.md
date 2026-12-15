@@ -248,7 +248,9 @@ cratelens init > cratelens.draft.toml
 cratelens check --config cratelens.draft.toml
 ```
 
-Review the module list, cycle check, and any waivers (allowances for existing issues). Save the rules you want in `cratelens.toml`, then run `cratelens check --config cratelens.toml`. Naming the file explicitly makes a missing configuration an error.
+Review the module list and cycle check. A new draft can report violations straight away. It keeps existing waivers at their approved counts and comments out new ones. Fix a finding or explicitly accept a specific count after review. See `cratelens help waivers`.
+
+Save the rules you want in `cratelens.toml`, then run `cratelens check --config cratelens.toml`. Naming the file explicitly makes a missing configuration an error.
 
 ### Compare changes on your machine
 
