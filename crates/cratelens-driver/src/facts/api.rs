@@ -1,87 +1,11 @@
 use super::Collector;
+use super::bounds::{Bound, signature_types, written};
 use crate::symbols::{api_kind, definition_path};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::{self as hir, HirId, ItemKind};
-use rustc_middle::ty::{self, Ty, TyCtxt};
+use rustc_middle::ty::Ty;
 use rustc_span::Span;
-use std::collections::HashSet;
-
-fn bound_types<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    clause: ty::Clause<'tcx>,
-    pending: &mut Vec<Ty<'tcx>>,
-    parent_recorded: impl Fn(ty::GenericArgsRef<'tcx>) -> bool,
-) -> Option<DefId> {
-    match clause.kind().skip_binder() {
-        ty::ClauseKind::Trait(p) => {
-            let tr = p.trait_ref;
-            pending.extend(tr.args.types().skip(1));
-            // rustc includes implicit size constraints even in explicit clauses.
-            let lang = tcx.lang_items();
-            let implicit = [
-                lang.sized_trait(),
-                lang.meta_sized_trait(),
-                lang.pointee_sized_trait(),
-            ];
-            (!implicit.contains(&Some(tr.def_id))).then_some(tr.def_id)
-        }
-        ty::ClauseKind::Projection(p) => {
-            // A caller can use both Pick<Input> and its result in a GAT equality.
-            // A supertrait can supply inputs absent from the named bound.
-            let (parent, own) = p.projection_term.trait_ref_and_own_args(tcx);
-            if !parent_recorded(parent.args) {
-                pending.extend(parent.args.types().skip(1));
-            }
-            pending.extend(own.iter().filter_map(|a| a.as_type()));
-            pending.extend(p.term.as_type());
-            None
-        }
-        _ => None,
-    }
-}
-
-// Follow the bounds visible to a caller of an async or impl Trait
-// function. The hidden concrete type and the body are not public API.
-fn signature_types<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> HashSet<DefId> {
-    let mut pending = vec![ty];
-    let mut symbols = HashSet::new();
-    let mut opaque = HashSet::new();
-    while let Some(current) = pending.pop() {
-        for part in current.walk().filter_map(|arg| arg.as_type()) {
-            let target = match part.kind() {
-                ty::Adt(adt, _) => adt.did(),
-                ty::Dynamic(predicates, _) => {
-                    let Some(principal) = predicates.principal() else {
-                        continue;
-                    };
-                    principal.def_id()
-                }
-                ty::Foreign(def) => *def,
-                ty::Alias(.., alias) => {
-                    let id = crate::compiler::alias_id(alias.kind);
-                    let hidden = matches!(alias.kind, ty::AliasTyKind::Opaque { .. })
-                        || (matches!(alias.kind, ty::AliasTyKind::Projection { .. })
-                            && tcx.is_impl_trait_in_trait(id));
-                    if !hidden {
-                        symbols.insert(id);
-                        continue;
-                    }
-                    if !opaque.insert(id) {
-                        continue;
-                    }
-                    for (clause, _) in tcx.explicit_item_bounds(id).skip_binder() {
-                        symbols.extend(bound_types(tcx, *clause, &mut pending, |_| false));
-                    }
-                    continue;
-                }
-                _ => continue,
-            };
-            symbols.insert(target);
-        }
-    }
-    symbols
-}
 
 impl<'tcx> Collector<'_, 'tcx> {
     fn public_name(&self, definition: LocalDefId) -> String {
@@ -168,35 +92,11 @@ impl<'tcx> Collector<'_, 'tcx> {
 
     fn api_bounds(&mut self, id: HirId, kind: &'static str) {
         let def = id.owner.def_id;
-        let assoc = self.tcx.def_kind(def) == DefKind::AssocTy
-            && self.tcx.impl_of_assoc(def.to_def_id()).is_none();
-        let bounds = if assoc {
-            self.tcx.explicit_item_bounds(def).skip_binder()
-        } else {
-            &[]
-        };
-        let clauses = crate::compiler::clauses(self.tcx, def).iter().chain(bounds);
-        for &(clause, span) in clauses.clone() {
-            let mut types = Vec::new();
-            let mut targets = HashSet::new();
-            // The left side of a written bound can itself expose types,
-            // for example F::Pick<Input>: Default.
-            if let ty::ClauseKind::Trait(t) = clause.kind().skip_binder() {
-                types.push(t.trait_ref.self_ty());
-            }
-            // Fn(Input) -> Output also lowers to a FnOnce projection.
-            // Only skip parent arguments already covered by this same bound.
-            targets.extend(bound_types(self.tcx, clause, &mut types, |args| {
-                clauses.clone().any(|&(other, site)| {
-                    site.ctxt() == span.ctxt() && site.contains(span)
-                        && matches!(other.kind().skip_binder(), ty::ClauseKind::Trait(t) if t.trait_ref.args == args)
-                })
-            }));
-            for ty in types {
-                targets.extend(signature_types(self.tcx, ty));
-            }
-            for target in targets {
-                self.api_record(id, &self.public_name(def), target, span, kind);
+        for (span, bound) in written(self.tcx, def) {
+            let source = self.public_name(def);
+            match bound {
+                Bound::Type(ty) => self.api_type(id, &source, ty, span, kind),
+                Bound::Trait(target) => self.api_record(id, &source, target, span, kind),
             }
         }
     }

@@ -1,8 +1,11 @@
 """Resolve an actual client's public paths without keeping unrelated exports alive."""
 
 from pathlib import Path
+import json
 import subprocess
 import tempfile
+
+from review_waivers import reviewed
 
 
 def library(top, name, dependencies=""):
@@ -11,6 +14,184 @@ def library(top, name, dependencies=""):
     (root / "Cargo.toml").write_text(
         f'[workspace]\n[package]\nname="{name}"\nversion="1.0.0"\nedition="2021"\n{dependencies}')
     return root / "src/lib.rs"
+
+
+def subjects(ws, cli, check):
+    worker = library(ws, "demo")
+    user = library(ws, "consumer", '[dependencies]\ndemo={path="../demo"}\n')
+    root = worker.parents[1]
+    base = """pub struct Blocked;
+pub struct Input;
+pub trait Family<T> { type Pick<I>; }
+pub trait Sub: Family<Blocked> {}
+impl Family<Blocked> for () { type Pick<I> = u8; }
+impl Sub for () {}
+"""
+    methods = """pub fn direct<F:Family<Blocked,Pick<Input>:Clone+Default>>() {}
+pub fn inherited<F:Sub<Pick<Input>:Clone>>() {}
+pub fn outlives<F:Family<Blocked,Pick<Input>:'static>>() {}
+pub fn inherited_lifetime<F:Sub<Pick<Input>:'static>>() {}
+pub fn sized<T>() where Blocked: Sized {}
+pub fn empty<T>() where Blocked: {}
+macro_rules! twice {
+    ($($tr:ident),*) => {pub fn expanded<T>() where $(Blocked: $tr),* {}};
+}
+twice!(Send, Sync);
+pub fn opaque() -> impl Sub<Pick<Input>:Clone+Default> { () }
+pub fn argument(_:impl Family<Blocked,Pick<Input>:Clone>) {}
+pub fn one<F:Sub>() where F::Pick<Input>: Clone+Default {}
+pub fn two<F:Sub>() where F::Pick<Input>: Clone,F::Pick<Input>: Default {}
+pub fn plain<T>() where Blocked: Send + Sync {}
+pub fn separate<T>() where Blocked: Send, Blocked: Sync {}
+pub fn lifetime<T>(_: T) where (Blocked,T): 'static {}
+pub fn projected<F:Sub>() where F::Pick<Input>: 'static {}
+pub fn mixed<T>() where Blocked: 'static + Sync {}
+fn private<T>() where (Blocked,T): 'static {}
+"""
+    caller = """use demo::*;
+pub fn verify() {
+    direct::<()>(); inherited::<()>(); let _ = opaque(); argument(());
+    one::<()>(); two::<()>(); plain::<()>(); separate::<()>();
+    lifetime(1); projected::<()>(); mixed::<()>();
+    outlives::<()>(); inherited_lifetime::<()>(); sized::<()>(); empty::<()>(); expanded::<()>();
+}
+"""
+    user.write_text(caller)
+    worker.write_text(base + methods)
+    cargo = ["cargo", "check", "--quiet", "--offline", "--target-dir", ws / "target"]
+    subprocess.run(cargo, cwd=user.parents[1], check=True)
+    user.write_text(caller.replace("lifetime(1)", "let local = 1; lifetime(&local)"))
+    failed = subprocess.run(cargo, cwd=user.parents[1], capture_output=True)
+    assert failed.returncode and b"E0597" in failed.stderr, failed.stderr
+    rules = ('version=1\n[[rules.public_api_forbid]]\nid="api"\ncrate="demo"\n'
+             'include_doc_hidden=true\nforbid_types=["demo::Blocked","demo::Input"]\n')
+    config = root / "cratelens.toml"
+    config.write_text(rules)
+    findings = check(root, 1)["findings"]
+    pairs = [(r["paths"]["source"].split("::")[-1], r["paths"]["target"]) for r in findings]
+    both = ["direct", "inherited", "opaque", "argument", "one", "two", "two", "projected",
+            "outlives", "inherited_lifetime"]
+    blocked = ["Sub", "plain", "separate", "separate", "lifetime", "mixed",
+               "expanded", "expanded", "sized", "empty"]
+    assert sorted(pairs) == sorted([(name, "demo::Blocked") for name in both + blocked]
+                                   + [(name, "demo::Input") for name in both]), pairs
+
+    # One written input does not authorize additional real arguments.
+    worker.write_text(base.split("pub trait Sub")[0] +
+                      "pub fn flow<F:Family<Blocked,Pick<u8>:Clone+Default>>() {}")
+    draft = subprocess.check_output([cli, "init"], cwd=root).decode("utf-8")
+    config.write_text(reviewed(draft))
+    before = check(root, 0, "--strict-waivers")
+    row, = before["waiver_counts"]
+    assert (row["observed"], row["allowed"], row["open"]) == (1, 1, 0), row
+    path = root / "baseline.json"
+    path.write_text(json.dumps(before))
+    worker.write_text(base.split("pub trait Sub")[0] +
+                      "pub fn flow<F:Family<Blocked>>(_:Blocked,_:Blocked) {}")
+    after = check(root, 1, "--strict-waivers", "--base", path)
+    row, = after["waiver_counts"]
+    assert (row["observed"], row["allowed"], row["open"]) == (3, 1, 2), row
+
+
+def repeated(ws, cli, check):
+    worker = library(ws, "demo")
+    root = worker.parents[1]
+    base = """pub struct Input;
+pub struct Blocked;
+pub struct Both;
+pub trait F { type X<T>; }
+pub trait Family<T> { type Out; }
+pub trait SubA: Family<Input> {}
+pub trait SubB: Family<Blocked> {}
+pub trait Same<T = Self>: Sized {}
+pub trait Has<T = Input> {}
+pub trait Pair<A, B> {}
+pub struct Wrapper<T>(T);
+pub trait Wrapped<T=Wrapper<Self>>: Sized {}
+pub trait Project: Sized + Family<Wrapper<Self>> {}
+impl Same for Blocked {}
+impl Has for Input {}
+impl Wrapped for Blocked {}
+impl Family<Wrapper<Blocked>> for Blocked {type Out=u8;}
+impl Project for Blocked {}
+"""
+    config = root / "cratelens.toml"
+    rules = ('version=1\n[[rules.public_api_forbid]]\nid="api"\ncrate="demo"\n'
+             'include_doc_hidden=true\nforbid_types=["demo::Input","demo::Blocked","demo::Both","demo::Wrapper"]\n')
+    config.write_text(rules)
+    worker.write_text(base + """
+macro_rules! build {
+    ($name:ident; $($p:ident:$ty:ty),*) => {pub fn $name<$($p:F<X<$ty>: Clone + Default>),*>() {}}
+}
+build!(repeated; A:Input,B:Blocked,C:Both);
+build!(reverse; A:Both,B:Blocked,C:Input);
+macro_rules! inherited {
+    ($name:ident; $($p:ident:$s:ident),*) => {pub fn $name<$($p:$s<Out: Clone + Default>),*>() {}}
+}
+inherited!(forward; A:SubA,B:SubB);
+inherited!(backward; A:SubB,B:SubA);
+macro_rules! ordinary {
+    ($($t:ty),*) => {pub fn many<P>() where $(P:Family<$t>),* {}}
+}
+ordinary!(Input, Blocked, Input);
+macro_rules! equality {
+    ($($t:ty),*) => {pub fn assign<P>() where $(P:F<X<$t>=Both>),* {}}
+}
+equality!(Input, Blocked, Input);
+pub fn implicit<T>() where Blocked: Same {}
+pub fn explicit<T>() where Blocked: Same<Blocked> {}
+pub fn defaulted<T: Has>() {}
+pub fn same_default<T>() where Input: Has {}
+pub fn nested<T>() where Blocked: Wrapped {}
+pub fn projected<T>() where Blocked: Project<Out: Clone + Default> {}
+pub fn pair<T:Pair<Input,Input>>() {}
+pub fn both<T:F<X<Input>=Input>>() {}
+pub fn callback<T:Fn(Input,Input)->Input>() {}
+pub fn tuple<T:Fn((Input,Input))->Input>() {}
+pub fn private_body() { let _ = Both; }
+pub fn higher<T>() where for<'a> &'a T: Family<&'a Blocked,Out=Input> {}
+""")
+    report = check(root, 1)
+    pairs = [(f["paths"]["source"].split("::")[-1], f["paths"]["target"].split("::")[-1])
+             for f in report["findings"]]
+    expected = {
+        "SubA": ["Input"], "SubB": ["Blocked"], "implicit": ["Blocked"],
+        "explicit": ["Blocked", "Blocked"], "defaulted": ["Input"],
+        "same_default": ["Input", "Input"], "Has": ["Input"], "Wrapped": ["Wrapper"], "Project": ["Wrapper"],
+        "nested": ["Blocked", "Wrapper"], "projected": ["Blocked", "Wrapper"],
+        "pair": ["Input", "Input"], "both": ["Input", "Input"], "callback": ["Input", "Input", "Input"],
+        "repeated": ["Input", "Blocked", "Both"], "reverse": ["Input", "Blocked", "Both"],
+        "forward": ["Input", "Blocked"], "backward": ["Input", "Blocked"], "higher": ["Input", "Blocked"],
+        "tuple": ["Input", "Input"],
+        "many": ["Input", "Blocked", "Input"], "assign": ["Input", "Blocked", "Input", "Both", "Both", "Both"],
+    }
+    assert sorted(pairs) == sorted((n, t) for n, targets in expected.items() for t in targets), pairs
+
+    # rustc can deduplicate the typed predicate before the driver sees it.
+    template = """pub struct Input;
+pub trait F { type X<T>; }
+macro_rules! build {
+    ($($ty:ty),+) => {pub fn flow<P>() where $(P: F<X<$ty>: Clone>),+ {}};
+}
+"""
+    worker.write_text(template + "build!(Input);")
+    draft = subprocess.check_output([cli, "init"], cwd=root).decode("utf-8")
+    config.write_text(reviewed(draft))
+    before = check(root, 0, "--strict-waivers")
+    row, = before["waiver_counts"]
+    assert (row["observed"], row["allowed"], row["open"]) == (1, 1, 0), row
+    baseline, current = root / "before.json", root / "after.json"
+    baseline.write_text(json.dumps(before))
+    worker.write_text(template + "build!(Input, Input, Input);")
+    after = check(root, 1, "--strict-waivers", "--base", baseline)
+    row, = after["waiver_counts"]
+    assert (row["observed"], row["allowed"], row["open"]) == (3, 1, 2), row
+    current.write_text(json.dumps(after))
+    diff = json.loads(subprocess.check_output([cli, "diff", baseline, current, "--format", "json"], cwd=root))
+    assert diff == after["comparison"], diff
+    delta, = diff["counts"]
+    assert delta["change"] == "new" and delta["before"]["open"] == 0, delta
+    assert delta["after"] == {"observed": 3, "allowed": 1, "open": 2}, delta
 
 
 def verify(check):

@@ -1,6 +1,6 @@
 use crate::boundaries::valid_pattern;
-use crate::judge::{Identity, Reference, ScanName, matches};
-use crate::report::{Finding, Location, Severity};
+use crate::judge::{Identity, Reference, matches};
+use crate::report::{Finding, Severity};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -52,26 +52,9 @@ impl Rule {
     }
 }
 
-// Unit IDs distinguish crate targets and applied configurations during graph traversal.
-// The source identity below reconciles the same declaration across those compilations.
-type Node<'a> = (&'a str, u32);
-type Graph<'a> = BTreeMap<Node<'a>, BTreeSet<Node<'a>>>;
-
-#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct ItemKey {
-    name: ScanName,
-    location: Location,
-    // Separate templates within this scan, never across edits.
-    template: u64,
-}
-
-fn item_key(def: &Reference) -> ItemKey {
-    ItemKey {
-        name: def.scan_name(),
-        location: def.location(),
-        template: def.occurrence.0,
-    }
-}
+mod sites;
+pub(crate) use sites::ItemKey;
+use sites::{Anchor, Graph, MacroRoots, Node, Site, derived_owner, item_key, written_owner};
 
 type Candidate = (ItemKey, [String; 3]);
 
@@ -84,64 +67,12 @@ struct Members {
     absent: Vec<Candidate>,
 }
 
-#[derive(Eq, PartialEq, Ord, PartialOrd)]
-enum Anchor {
-    Derived(ItemKey),
-    Written(Vec<ItemKey>),
-}
-
-type Site = (ItemKey, Option<Anchor>);
-
-// Retain the enclosing declaration chain for ordinary block items.
-// Siblings can be renumbered by cfg. Their written sites cannot move
-// during the check, but are never portable allowances.
-fn written_owner(definitions: &BTreeMap<Node<'_>, &Reference>, r: &Reference) -> Option<Anchor> {
-    if r.written_macro() {
-        return Some(Anchor::Written(vec![item_key(r)]));
-    }
-    let mut chain = Vec::new();
-    let mut item = r;
-    for _ in 0..32 {
-        let (parent, name) = item.usage.as_ref()?.written_in.as_ref()?;
-        if item.origin_unit.is_some() {
-            return None;
-        }
-        chain.push(ItemKey {
-            name: (format!("{}:{name}", item.categories.1), vec![]),
-            location: item.location(),
-            template: item.occurrence.0,
-        });
-        item = definitions.get(&(r.target_unit.as_str(), *parent))?;
-        if !item.needs_anchor() {
-            chain.push(item_key(item));
-            return Some(Anchor::Written(chain));
-        }
-    }
-    None
-}
-
-// Only follow compiler-proven derive relations within one unit. A used
-// macro or same-site sibling does not make all its products reachable.
-fn derived_owner(definitions: &BTreeMap<Node<'_>, &Reference>, r: &Reference) -> Option<Anchor> {
-    let mut parent = r.usage.as_ref()?.derived_in?;
-    for _ in 0..32 {
-        let def = definitions.get(&(r.target_unit.as_str(), parent))?;
-        if !def.needs_anchor() {
-            return Some(Anchor::Derived(item_key(def)));
-        }
-        if let Some(anchor) = written_owner(definitions, def) {
-            return Some(anchor);
-        }
-        parent = def.usage.as_ref()?.derived_in?;
-    }
-    None
-}
-
 #[derive(Default)]
 pub(crate) struct Observation {
     pub roots: BTreeMap<String, BTreeSet<String>>,
     pub reached: BTreeSet<ItemKey>,
     candidates: BTreeMap<ItemKey, [String; 3]>,
+    explicit: MacroRoots,
     pending: BTreeMap<Site, BTreeMap<String, Members>>,
     confirmed: Vec<Candidate>,
     pub uncertain: bool,
@@ -169,6 +100,7 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
     let mut labels = BTreeMap::new();
     let mut exposed = Graph::new();
     let mut entries = BTreeMap::<Node<'_>, BTreeSet<String>>::new();
+    let mut exact = BTreeMap::<_, Vec<_>>::new();
     let mut exports = Vec::new();
     let mut declarations = BTreeMap::new();
     let selected = refs.iter().filter(|r| rule.include_tests || !r.test_unit);
@@ -196,7 +128,12 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
                 }
             }
             for selector in &rule.roots {
-                if selects(selector, r) {
+                if r.categories.1 == "macro" && selector == r.target_key.name(&r.target) {
+                    exact
+                        .entry((target.0, selector.as_str()))
+                        .or_default()
+                        .push(r);
+                } else if selects(selector, r) {
                     entries
                         .entry(target)
                         .or_default()
@@ -284,8 +221,17 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
             .entry(node)
             .or_insert_with(|| BTreeSet::from(["public-signature".into()]));
     }
+    let mut explicit = MacroRoots::resolve(&exact, &mut entries);
     let reached = visit(&graph, entries.keys().copied().collect());
-    let mut result = Observation::default();
+    for ((unit, name), group) in exact {
+        if group.len() > 1 {
+            explicit.observe(unit, name, &group, &graph, &reached);
+        }
+    }
+    let mut result = Observation {
+        explicit,
+        ..Observation::default()
+    };
     for (node, reasons) in entries {
         if let Some(&symbol) = labels.get(&node) {
             result
@@ -348,6 +294,12 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
 }
 
 impl Observation {
+    pub fn contains_root(&self, selector: &str) -> bool {
+        let reason = format!("explicit: {selector}");
+        self.explicit.contains(selector)
+            || self.roots.values().any(|reasons| reasons.contains(&reason))
+    }
+
     // Resolve only the absence claims that lack a proven portable key.
     // One node cannot hide a sibling in its own compilation. A different
     // unit's use may refer to either sibling, so never pair them by order.
@@ -357,6 +309,16 @@ impl Observation {
         reached: &BTreeSet<ItemKey>,
     ) -> Vec<String> {
         let mut runs: Vec<_> = observations.collect();
+        if let Some(name) = MacroRoots::unresolved(runs.iter().map(|run| &run.explicit)) {
+            let gap = format!(
+                "{rule}: shadowed explicit macro root {name}. Give it a unique name in a required build and recheck."
+            );
+            for run in runs {
+                run.uncertain = true;
+                run.candidates.clear();
+            }
+            return vec![gap];
+        }
         let mut groups = BTreeMap::<Site, Vec<(usize, Members)>>::new();
         for (i, run) in runs.iter_mut().enumerate() {
             for (site, units) in std::mem::take(&mut run.pending) {

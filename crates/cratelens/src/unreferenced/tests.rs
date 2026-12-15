@@ -149,3 +149,46 @@ fn cross_crate_use_matches_the_compiler_unit_and_traverses_outside_the_selection
     let observed = observe(&rule, &refs);
     assert!(observed.findings(&rule, &observed.reached).is_empty());
 }
+
+#[test]
+fn an_exact_macro_root_follows_the_same_site_and_its_edges() {
+    let name = "lib::emit";
+    let rule = Rule {
+        roots: vec![name.into()],
+        ..Default::default()
+    };
+    let producer = |unit, raw, line| {
+        let mut r = declaration(unit, raw, false);
+        r.categories.1 = "macro".into();
+        r.target_key = Identity::Shadowed(name.into());
+        r.line = line;
+        r
+    };
+    let normal = producer("lib", name, 2);
+    let mut refs = vec![
+        producer("harness", name, 1),
+        producer("harness", "lib::emit#1", 2),
+        declaration("harness", "lib::dependency", false),
+        call("harness", "lib::emit#1", "harness", "lib::dependency"),
+        normal.clone(),
+    ];
+    let mut run = observe(&rule, &refs);
+    let global = run.reached.clone();
+    let gaps = Observation::reconcile([&mut run].into_iter(), &rule.id, &global);
+    assert!(gaps.is_empty());
+    assert!(run.roots.contains_key("lib::emit#1"));
+    let dead = run.findings(&rule, &global);
+    assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0].location.as_ref().unwrap().line, 1);
+
+    // A different scenario can prove the declaration, but its build
+    // alone cannot establish the conditional dependency in the first.
+    refs.pop();
+    let mut runs = [observe(&rule, &refs), observe(&rule, &[normal])];
+    let gaps = Observation::reconcile(runs.iter_mut(), &rule.id, &BTreeSet::new());
+    assert_eq!(gaps.len(), 1);
+    assert!(
+        runs.iter()
+            .all(|run| run.uncertain && run.findings(&rule, &BTreeSet::new()).is_empty())
+    );
+}

@@ -144,16 +144,10 @@ fn analyze_selected(
                     &reached[&rule.id],
                 ));
                 for selector in &rule.roots {
-                    let reason = format!("explicit: {selector}");
                     if !runs
                         .iter()
                         .filter_map(|run| run.analysis.usage.get(&rule.id))
-                        .any(|observation| {
-                            observation
-                                .roots
-                                .values()
-                                .any(|reasons| reasons.contains(&reason))
-                        })
+                        .any(|observation| observation.contains_root(selector))
                     {
                         reached.remove(&rule.id);
                         missing_usage.push(format!(

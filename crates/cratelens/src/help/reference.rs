@@ -62,7 +62,10 @@ include_doc_hidden = true
 
 Use the Rust crate name and one or more type selectors. Publicly reachable
 signatures such as Result<(), std::io::Error>, public fields, variants,
-aliases, re-exports, item bounds and associated types can expose a type.\nBounds written only on an enclosing impl are not yet checked.
+aliases, re-exports, item bounds and associated types can expose a type.
+A written subject counts once even with several bounds. Defaults,
+callback arguments and lifetime constraints can expose a type.
+Bounds written only on an enclosing impl are not yet checked.
 Async and opaque results expose their public constraints. A private
 helper may use it internally. Map it to an application error before return.
 Set the required include_doc_hidden flag to false to skip #[doc(hidden)]
@@ -187,6 +190,8 @@ A call from another unreachable item does not make a function reachable.
 Roots include entry points, exports, tests when enabled and the public API
 of publishable crates. With publish = false, unused pub items can surface.
 Add genuine external entry points via roots = ["app::domain::callback"].
+If macros share a name, an exact root needs a build that identifies the
+same declaration unambiguously. Rename the shadow or use a distinct path.
 Before deleting candidates inspect execution.usage_roots or, for named
 builds, scenarios.NAME.execution.usage_roots.
 

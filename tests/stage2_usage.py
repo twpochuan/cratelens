@@ -224,6 +224,31 @@ def shadowed_macros(ws):
     dead, = check(ws, 1)["findings"]
     assert dead["location"]["line"] == 3 and dead["paths"]["source"] == "example::emit#1", dead
 
+    other = extra.splitlines()[0]
+    regular = normal.splitlines()[0]
+    for exported in ["", "#[macro_export] "]:
+        for pair, line in [(other + "\n" + exported + regular, 1),
+                           (exported + regular + "\n" + other, 2)]:
+            code.write_text(pair)
+            dead, = check(ws, 1)["findings"]
+            assert dead["location"]["line"] == line, dead
+
+    # A unique test-only name is usable. A bare name cannot select
+    # between two declarations that always shadow each other.
+    code.write_text(other)
+    assert not check(ws, 0)["findings"]
+    code.write_text(regular + "\n" + regular)
+    unresolved = check(ws, 2)
+    assert "shadow" in str(unresolved["coverage"]["gaps"]) and not unresolved["findings"], unresolved
+    assert subprocess.run([CLI, "init"], cwd=ws, capture_output=True).returncode == 2
+    # Both macros have independent callers. The ambiguous extra
+    # root does not affect any absence claim.
+    code.write_text(normal + extra.replace("#[cfg(test)] ", ""))
+    assert not check(ws, 0)["findings"]
+    code.write_text(regular + "\n" + regular)
+    policy.write_text(usage_owners.GATE + 'roots=["example::**"]\n')
+    assert not check(ws, 0)["findings"]
+
     # The extra definition appears in one scenario only. The same
     # invocation in the default build keeps just the original alive.
     manifest = ws / "Cargo.toml"
@@ -235,6 +260,17 @@ def shadowed_macros(ws):
     code.write_text(code.read_text().split("#[test] fn other")[0])
     dead, = check(ws, 1)["findings"]
     assert (dead["scenario"], dead["location"]["line"]) == ("other", 3), dead
+    for selected, collision in [("plain", "other"), ("last", "first")]:
+        policy.write_text(usage_owners.GATE + 'from="example::emit"\nroots=["example::emit"]\n'
+                          + f'[scenarios.{selected}]\n[scenarios.{collision}]\nfeatures=["extra"]\n')
+        feature = other.replace("cfg(test)", 'cfg(feature="extra")')
+        for pair, line in [(feature + "\n" + regular, 1), (regular + "\n" + feature, 2)]:
+            code.write_text(pair)
+            dead, = check(ws, 1)["findings"]
+            assert (dead["scenario"], dead["location"]["line"]) == (collision, line), dead
+        # Mutually exclusive definitions are unambiguous within each build.
+        code.write_text(feature + '\n#[cfg(not(feature="extra"))] ' + regular)
+        assert not check(ws, 0)["findings"]
 
 
 def forwarded_glob(ws):
@@ -263,6 +299,9 @@ def main():
     os.environ.setdefault("RUSTUP_TOOLCHAIN", subprocess.check_output(
         ["rustup", "show", "active-toolchain"], cwd=ROOT, encoding="utf-8").split()[0])
     usage_owners.verify(CLI, check)
+    with tempfile.TemporaryDirectory(prefix="cratelens public bounds ") as tmp:
+        public_routes.subjects(Path(tmp), CLI, check)
+        public_routes.repeated(Path(tmp) / "macro", CLI, check)
     public_routes.verify(check)
     with tempfile.TemporaryDirectory(prefix="cratelens shadowed macros ") as tmp:
         shadowed_macros(Path(tmp))
