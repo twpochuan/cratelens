@@ -247,9 +247,11 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             |id, def, span| self.record(id, def, span, "macro", Vec::new()),
         );
         // References are append-only until the sort, including those from reconciliation.
-        for &(index, id, _) in &self.templates {
-            sites.output(self.tcx, id, self.references[index].kind);
-        }
+        let ids = self
+            .templates
+            .iter()
+            .filter_map(|&(index, id, _)| (self.references[index].kind != "macro").then_some(id));
+        sites.outputs(self.tcx, ids);
         for (index, id, site) in self.templates.drain(..) {
             let r = &mut self.references[index];
             let key = crate::macro_sites::template(

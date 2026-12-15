@@ -1,9 +1,9 @@
+use super::substitutions::{self, Substitutions, call_chain, input_node};
 use super::templates::{Templates, fingerprint};
-use rustc_hir::intravisit::{self, Visitor};
 use rustc_hir::{self as hir, HirId};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::{BytePos, ExpnId, Span, SyntaxContext};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 #[derive(Default)]
@@ -65,142 +65,47 @@ impl Expansions {
     }
 }
 
-pub(super) fn call_chain(span: Span) -> impl Iterator<Item = Span> {
-    std::iter::successors(Some(span), |s| {
-        s.from_expansion()
-            .then(|| s.ctxt().outer_expn_data().call_site)
-    })
-}
-
-// A computed argument such as `$n + 1` shares its template span across
-// repetitions. The outermost expression substituted for `$n` still points
-// into the invocation. An argument selected by cfg can vary within one call.
-struct Substitutions<'a, 'tcx> {
-    tcx: TyCtxt<'tcx>,
-    invocation: Span,
-    call: &'tcx hir::Expr<'tcx>,
-    roots: &'a BTreeMap<BytePos, Span>,
-    projects: bool,
-    guarded: Vec<Span>,
-    direct: BTreeSet<BytePos>,
-    uncertain: BTreeSet<BytePos>,
-}
-
-impl<'tcx> Visitor<'tcx> for Substitutions<'_, 'tcx> {
-    type NestedFilter = rustc_middle::hir::nested_filter::OnlyBodies;
-    fn maybe_tcx(&mut self) -> Self::MaybeTyCtxt {
-        self.tcx
-    }
-
-    // A generic argument can be the only input to a repeated call.
-    // It follows the same projection rules as a value argument.
-    fn visit_ty(&mut self, ty: &'tcx hir::Ty<'tcx, hir::AmbigArg>) {
-        if !self.input(ty.hir_id, ty.span) {
-            intravisit::walk_ty(self, ty);
-        }
-    }
-
-    fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
-        if !self.input(expr.hir_id, expr.span) {
-            intravisit::walk_expr(self, expr);
-        }
-    }
-}
-
-impl Substitutions<'_, '_> {
-    fn input(&mut self, id: HirId, span: Span) -> bool {
-        let site = span.source_callsite();
-        if !self.invocation.contains(site) || self.invocation.source_equal(site) {
-            return false;
-        }
-        // A nested input macro can select a different expression in each
-        // unit or forward a token without preserving any expansion context.
-        let input = self
-            .roots
-            .range(self.invocation.lo()..=site.lo())
-            .map(|(_, input)| *input)
-            .find(|input| {
-                self.invocation.contains(*input)
-                    && !self.invocation.source_equal(*input)
-                    && input.contains(site)
-            })
-            .unwrap_or(site);
-        let offset = input.lo() - self.invocation.lo();
-        let conditional = std::iter::once(id)
-            .chain(self.tcx.hir_parent_id_iter(id))
-            .take_while(|&node| node != self.call.hir_id)
-            .any(|node| {
-                hir::find_attr!(self.tcx.hir_attrs(node), CfgTrace(..) | CfgAttrTrace)
-                    || !self.guarded.is_empty()
-                        && call_chain(self.tcx.hir_span_with_body(node))
-                            .take_while(|span| span.from_expansion())
-                            .any(|span| self.guarded.contains(&span))
-            });
-        if self.projects || conditional {
-            self.uncertain.insert(offset);
-        } else {
-            self.direct.insert(offset);
-        }
-        true
-    }
-}
-
 impl Expansions {
     fn substitutions<'tcx>(
         &mut self,
         tcx: TyCtxt<'tcx>,
         invocation: Span,
-        call: &'tcx hir::Expr<'tcx>,
+        call: HirId,
     ) -> Substitutions<'_, 'tcx> {
-        let mut inputs = Substitutions {
+        substitutions::collect(
             tcx,
             invocation,
             call,
-            roots: &self.roots,
-            projects: false,
-            guarded: Vec::new(),
-            direct: BTreeSet::new(),
-            uncertain: BTreeSet::new(),
-        };
-        if let Some(sites) = self.nested.get(&call.span.ctxt())
-            && let Some(template) = self.templates.at(tcx, call.span)
-        {
-            for &site in sites.iter().filter(|s| call.span.contains(**s)) {
-                if template.guarded(call.span, site) {
-                    inputs.guarded.push(site);
-                } else if template.projects(site) {
-                    inputs.projects = true;
-                }
-            }
-        }
-        intravisit::walk_expr(&mut inputs, call);
-        inputs.uncertain.retain(|p| !inputs.direct.contains(p));
-        inputs
+            &self.roots,
+            &self.nested,
+            &mut self.templates,
+        )
     }
 
     // The first HIR node emitted by a macro need not use its inputs.
-    // Group calls and constructions in this unit independently of order.
-    pub(crate) fn output(&mut self, tcx: TyCtxt<'_>, id: HirId, kind: &str) {
-        let call = match kind {
-            "call" => tcx.parent_hir_id(id),
-            "method" | "construct" => id,
-            _ => return,
-        };
-        let hir::Node::Expr(expr) = tcx.hir_node(call) else {
-            return;
-        };
-        if kind == "construct" && !matches!(expr.kind, hir::ExprKind::Struct(..)) {
-            return;
+    // Group emitted references in this unit independently of order.
+    pub(crate) fn outputs(&mut self, tcx: TyCtxt<'_>, ids: impl Iterator<Item = HirId>) {
+        let mut seen = HashSet::new();
+        for id in ids {
+            if let Some(node) = input_node(tcx, id)
+                && seen.insert(node)
+            {
+                self.output(tcx, node);
+            }
         }
+    }
+
+    fn output(&mut self, tcx: TyCtxt<'_>, call: HirId) {
+        let site = tcx.hir_span_with_body(call);
         // Transparent macros can forward a whole call at its original span.
         let mut indirect = self
             .nested
-            .get(&expr.span.ctxt())
-            .is_some_and(|sites| sites.iter().any(|site| site.contains(expr.span)));
+            .get(&site.ctxt())
+            .is_some_and(|sites| sites.iter().any(|outer| outer.contains(site)));
         let mut path = DefaultHasher::new();
         let mut inputs = None;
         let mut projected = false;
-        for span in call_chain(expr.span).take_while(|s| s.from_expansion()) {
+        for span in call_chain(site).take_while(|s| s.from_expansion()) {
             let expn = span.ctxt().outer_expn();
             let caller = expn.expn_data().call_site;
             if !caller.from_expansion() {
@@ -221,8 +126,7 @@ impl Expansions {
                         && emitted_by(tcx.hir_span_with_body(node), expn)
                 });
             let direct = inputs.get_or_insert_with(|| {
-                self.substitutions(tcx, expr.span.source_callsite(), expr)
-                    .direct
+                self.substitutions(tcx, site.source_callsite(), call).direct
             });
             if direct.is_empty() {
                 break;
@@ -271,25 +175,7 @@ impl Expansions {
     ) -> Option<(BTreeSet<BytePos>, Option<ExpnId>)> {
         let (repetition, independent) = self.repetition(tcx, site)?;
         let invocation = site.source_callsite();
-        let call = match tcx.hir_node(id) {
-            hir::Node::Expr(expr)
-                if matches!(
-                    expr.kind,
-                    hir::ExprKind::MethodCall(..)
-                        | hir::ExprKind::Call(..)
-                        | hir::ExprKind::Struct(..)
-                ) =>
-            {
-                Some(expr)
-            }
-            _ if let hir::Node::Expr(parent) = tcx.parent_hir_node(id)
-                && let hir::ExprKind::Call(callee, _) = parent.kind
-                && callee.hir_id == id =>
-            {
-                Some(parent)
-            }
-            _ => None,
-        };
+        let call = input_node(tcx, id);
         let mut anchor = None;
         let mut unmatched = false;
         // Use only a uniquely matched set of inputs. One span can describe
@@ -317,7 +203,7 @@ impl Expansions {
                 let matched = if let [only] = groups.inputs.as_slice() {
                     Some(fingerprint(only))
                 } else {
-                    let mut inputs = self.substitutions(tcx, invocation, expr);
+                    let mut inputs = self.substitutions(tcx, invocation, expr.hir_id);
                     inputs.direct.extend(inputs.uncertain);
                     let offsets = inputs.direct;
                     self.templates.groups[&key].unique(&offsets)
@@ -338,7 +224,7 @@ impl Expansions {
             if let Some(expn) = output {
                 self.outputs.get(&expn).hash(hash);
             } else if let Some(call) = call
-                && call.hir_id != node
+                && call != node
             {
                 self.substitutions(tcx, invocation, call).direct.hash(hash);
             }

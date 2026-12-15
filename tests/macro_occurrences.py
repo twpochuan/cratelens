@@ -4,6 +4,7 @@ import json
 import tomllib
 
 import macro_controls
+import macro_inputs
 
 
 def cases():
@@ -404,6 +405,7 @@ only_from=[]
     macro_controls.conditional_routes(ws, cli, run)
     macro_controls.attributed(ws, cli, run)
     optional_fields(ws, cli, run)
+    macro_inputs.verify(ws, cli, run)
     macro_controls.standard_macros(ws, cli, run)
 
 

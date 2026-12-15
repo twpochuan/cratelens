@@ -87,6 +87,33 @@ allow_internal={""=[],a=["b"],b=[]}
         sarif, = json.loads((head / "cratelens.sarif").read_bytes())["runs"]
         assert sarif["properties"]["comparison"] == json.loads(offline) == report["comparison"]
 
+    # Each cross-module read adds a site beyond the parameter type.
+    before = policy.read_text()
+    policy.write_text(before.split("[[waivers]]", 1)[0])
+    field = """pub mod b {
+    pub struct Record { pub data: u8 }
+    pub fn back() { crate::a::back(); }
+}
+pub mod a {
+    pub fn back() {}
+    macro_rules! batch { ($($skip:meta => $r:expr),+) => {{
+        $(match true {
+            #[cfg_attr($skip, cfg(feature="extra"))] true => { let _ = $r.data; },
+            _ => ()
+        };)+
+    }}; }
+    pub fn run(a: crate::b::Record) { batch!(INPUT); }
+}
+"""
+    source.write_text(field.replace("INPUT", "any()=>a"))
+    policy.write_text(draft())
+    assert not check_sites(0)["findings"]
+    source.write_text(field.replace("INPUT", "test=>a,not(test)=>a"))
+    changed = [c for c in check_sites(1)["waiver_counts"] if c["open"]]
+    assert {c["rule"] for c in changed} == {"owners", "modules"}, changed
+    assert all((c["observed"], c["allowed"], c["open"]) == (3, 2, 1) for c in changed)
+    policy.write_text(before)
+
     # A conditionally inserted use or impl can renumber the compiler's
     # definition paths without introducing a second import or call.
     for first, second in [
