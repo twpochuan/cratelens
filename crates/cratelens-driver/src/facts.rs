@@ -282,19 +282,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             .macro_backtrace()
             .find_map(|exp| exp.macro_def_id)
             .map_or_else(|| "source".to_owned(), |def| definition_path(self.tcx, def));
-        // Preserve the identifier for display and waiver matching. An expr
-        // fragment may keep that same span even on the HIR callee. In that
-        // case record_resolved already verified its parent is the call.
-        let site = if matches!(kind, "call" | "method" | "value") && span.ctxt().is_root() {
-            let node = self.tcx.hir_span_with_body(id);
-            if kind == "call" && node.ctxt().is_root() {
-                self.tcx.hir_span_with_body(self.tcx.parent_hir_id(id))
-            } else {
-                node
-            }
-        } else {
-            span
-        };
+        let site = crate::macro_sites::occurrence_site(self.tcx, id, kind, span);
         let Some(span) = source_site(span) else {
             return;
         };

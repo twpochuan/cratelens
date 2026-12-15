@@ -106,6 +106,27 @@ fn enclosing_body(tcx: TyCtxt<'_>, span: Span) -> Option<HirId> {
     })
 }
 
+// Keep the identifier span for display and waiver keys. A name supplied
+// by the caller can belong to several distinct references in the template.
+pub(crate) fn occurrence_site(tcx: TyCtxt<'_>, id: HirId, kind: &str, span: Span) -> Span {
+    if !span.ctxt().is_root() {
+        return span;
+    }
+    match kind {
+        "call" | "method" | "value" | "field" | "type" | "trait" => {
+            let node = tcx.hir_span_with_body(id);
+            if kind == "call" && node.ctxt().is_root() {
+                // An expr fragment can preserve the name even on the callee.
+                // record_resolved already verified its parent is the call.
+                tcx.hir_span_with_body(tcx.parent_hir_id(id))
+            } else {
+                node
+            }
+        }
+        _ => span,
+    }
+}
+
 // Distinct cfg branches can share an outer call site. Identify the template
 // spans on the way out, using file offsets rather than session-global IDs.
 pub(crate) struct Identity {

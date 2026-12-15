@@ -46,6 +46,21 @@ fn matched_value(tcx: TyCtxt<'_>, id: HirId) -> Option<&hir::Expr<'_>> {
         hir::Node::LetStmt(local) => local.init,
         hir::Node::Expr(expr) => match expr.kind {
             hir::ExprKind::Let(local) => Some(local.init),
+            // The inner match of a for loop reads next(). The outer
+            // match holds the iterable passed to IntoIterator::into_iter.
+            hir::ExprKind::Match(_, _, hir::MatchSource::ForLoopDesugar) => {
+                tcx.hir_parent_iter(expr.hir_id).find_map(|(_, parent)| {
+                    if let hir::Node::Expr(outer) = parent
+                        && let hir::ExprKind::Match(iter, [_], hir::MatchSource::ForLoopDesugar) =
+                            outer.kind
+                        && let hir::ExprKind::Call(_, [input]) = iter.kind
+                    {
+                        Some(input)
+                    } else {
+                        None
+                    }
+                })
+            }
             hir::ExprKind::Match(value, ..) => Some(value),
             _ => None,
         },
@@ -88,14 +103,44 @@ impl<'tcx> Visitor<'tcx> for Substitutions<'_, 'tcx> {
         intravisit::walk_path_segment(self, segment);
     }
 
+    fn visit_lit(&mut self, id: HirId, lit: hir::Lit, _negated: bool) {
+        self.input(id, lit.span);
+    }
+
+    fn visit_pat(&mut self, pat: &'tcx hir::Pat<'tcx>) {
+        if !self.input(pat.hir_id, pat.span) {
+            if let hir::PatKind::Binding(_, _, ident, _) = pat.kind {
+                self.input(pat.hir_id, ident.span);
+            }
+            intravisit::walk_pat(self, pat);
+        }
+    }
+
+    fn visit_pat_field(&mut self, field: &'tcx hir::PatField<'tcx>) {
+        self.input(field.hir_id, field.ident.span);
+        intravisit::walk_pat_field(self, field);
+    }
+
+    fn visit_expr_field(&mut self, field: &'tcx hir::ExprField<'tcx>) {
+        self.input(field.hir_id, field.ident.span);
+        intravisit::walk_expr_field(self, field);
+    }
+
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
         if !self.input(expr.hir_id, expr.span) {
-            intravisit::walk_expr(self, expr);
+            self.walk_expression(expr);
         }
     }
 }
 
-impl Substitutions<'_, '_> {
+impl<'tcx> Substitutions<'_, 'tcx> {
+    fn walk_expression(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+        if let hir::ExprKind::Field(_, field) = expr.kind {
+            self.input(expr.hir_id, field.span);
+        }
+        intravisit::walk_expr(self, expr);
+    }
+
     fn input(&mut self, id: HirId, span: Span) -> bool {
         let site = span.source_callsite();
         if !self.invocation.contains(site) || self.invocation.source_equal(site) {
@@ -151,30 +196,50 @@ pub(super) fn collect<'a, 'tcx>(
         direct: BTreeSet::new(),
         uncertain: BTreeSet::new(),
     };
-    let value = if matches!(tcx.hir_node(call), hir::Node::Pat(_)) {
-        matched_value(tcx, call)
-    } else {
-        None
-    };
-    let span = value.map_or_else(|| tcx.hir_span_with_body(call), |v| v.span);
-    if let Some(sites) = nested.get(&span.ctxt())
-        && let Some(template) = templates.at(tcx, span)
-    {
-        for &site in sites.iter().filter(|s| span.contains(**s)) {
-            if template.guarded(span, site) {
-                inputs.guarded.push(site);
-            } else if template.projects(site) {
-                inputs.projects = true;
+    let site = tcx.hir_span_with_body(call);
+    let mut project = |inputs: &mut Substitutions<'_, '_>, span: Span| {
+        inputs.projects = false;
+        inputs.guarded.clear();
+        if let Some(sites) = nested.get(&span.ctxt())
+            && let Some(template) = templates.at(tcx, span)
+        {
+            for &site in sites.iter().filter(|s| span.contains(**s)) {
+                if template.guarded(span, site) {
+                    inputs.guarded.push(site);
+                } else if template.projects(site) {
+                    inputs.projects = true;
+                }
             }
         }
-    }
+    };
+    project(&mut inputs, site);
     match tcx.hir_node(call) {
-        hir::Node::Expr(expr) => intravisit::walk_expr(&mut inputs, expr),
+        hir::Node::Expr(expr) => inputs.walk_expression(expr),
         hir::Node::Ty(ty) => intravisit::walk_unambig_ty(&mut inputs, ty),
         hir::Node::TraitRef(trait_ref) => intravisit::walk_trait_ref(&mut inputs, trait_ref),
         hir::Node::Block(block) => intravisit::walk_block(&mut inputs, block),
-        hir::Node::Pat(_) => {
-            if let Some(value) = value {
+        hir::Node::Pat(pat) => {
+            // A selector on a sibling field must not erase an independent
+            // binding on this pattern or an input to its matched value.
+            if let hir::PatKind::Struct(ref path, fields, _) = pat.kind {
+                inputs.visit_qpath(path, pat.hir_id, pat.span);
+                for field in fields {
+                    project(&mut inputs, field.span);
+                    inputs.visit_pat_field(field);
+                }
+            } else {
+                intravisit::walk_pat(&mut inputs, pat);
+            }
+            if let Some(value) = matched_value(tcx, call) {
+                // A selector can be the entire matched value. Look for
+                // its invocation in the pattern's expansion context.
+                project(
+                    &mut inputs,
+                    value
+                        .span
+                        .find_ancestor_in_same_ctxt(site)
+                        .unwrap_or(value.span),
+                );
                 inputs.call = value.hir_id;
                 inputs.visit_expr(value);
             }

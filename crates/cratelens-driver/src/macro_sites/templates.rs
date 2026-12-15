@@ -297,10 +297,13 @@ impl<'a> visit::Visitor<'a> for Templates {
 fn collect(tokens: &AttrTokenStream, invocation: Span, inputs: &mut BTreeSet<BytePos>) {
     for tree in tokens.0.iter() {
         match tree {
-            AttrTokenTree::Token(t, _)
-                if t.span.ctxt().is_root() && invocation.contains(t.span) =>
-            {
-                inputs.insert(t.span.lo() - invocation.lo());
+            AttrTokenTree::Token(t, _) => {
+                // For interpolated identifiers rustc keeps the argument's
+                // span inside the token and the template span outside.
+                let site = t.uninterpolate().span;
+                if site.ctxt().is_root() && invocation.contains(site) {
+                    inputs.insert(site.lo() - invocation.lo());
+                }
             }
             AttrTokenTree::Delimited(spans, _, _, nested) => {
                 // Empty tuples and arrays have no inner tokens.
@@ -312,7 +315,6 @@ fn collect(tokens: &AttrTokenStream, invocation: Span, inputs: &mut BTreeSet<Byt
             AttrTokenTree::AttrsTarget(target) => {
                 collect(&target.tokens.to_attr_token_stream(), invocation, inputs);
             }
-            _ => {}
         }
     }
 }
