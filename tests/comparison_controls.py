@@ -388,6 +388,11 @@ def integrity(ws, run, policy, src):
     assert not compare(ws, run, named, covered_partial)["counts"]
     active, = covered_partial["waiver_counts"]
     assert active["status"] == "active"
+    reject(dict(covered_partial, policy_snapshot=None), online=True)
+    inflated = dict(active, observed=12, allowed=12)
+    reject(dict(covered_partial, waiver_counts=[inflated]))
+    reject(dict(covered_partial, waiver_counts=[inflated], policy_snapshot=None))
+    assert not compare(ws, run, dict(partial, policy_snapshot=None), partial)["waivers"]
     reject(dict(covered_partial, waiver_counts=[dict(active, status="incomplete", observed=0)]))
     # A single fully excluded rule can cover a stale target. The same
     # target needs a retirement diagnostic when it is a portable selector.

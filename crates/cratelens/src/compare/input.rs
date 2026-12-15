@@ -319,6 +319,9 @@ pub(super) fn parse(value: &Value) -> Result<Input, String> {
     let mut counts = BTreeMap::new();
     for count in d.waiver_counts {
         if snapshot.is_none() && count.allowed > 0 {
+            if d.schema_version == 2 {
+                return Err("reported allowance requires a policy snapshot".into());
+            }
             let waiver = json!({"rule":count.rule,"scenario":count.scenario,"key":count.key,"count":count.allowed});
             let id = json!([count.rule, count.scenario, count.key]).to_string();
             declared_waivers.insert(id, waiver);
