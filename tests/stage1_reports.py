@@ -388,6 +388,11 @@ def delivery(ws, validator):
                 assert proc.returncode == 3 and b"completed build" in proc.stderr
         assert check(ws, "json", 3, "--base", saved)["comparison"] is None
     cfg.write_text(policy)
+    paired = ws / "paired"
+    sarif = check(ws, "sarif", 0, "--base", base, "--report-dir", paired)
+    digest = hashlib.sha256((paired / "cratelens.md").read_bytes()).hexdigest()
+    assert sarif["runs"][0]["properties"]["markdownSha256"] == digest
+    assert json.loads((paired / "cratelens.sarif").read_bytes()) == sarif
     for ext in ("md", "sarif", "json"):
         output = ws / ext
         name = f"cratelens.{ext}"

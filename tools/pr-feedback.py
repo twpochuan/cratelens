@@ -74,6 +74,7 @@ def publish(repo, run, event_pr, request=api):
         raise ValueError("Review reports disagree with the pull request identities")
     if head["exit_code"] == 0 and run.get("conclusion") != "success":
         return "No passing feedback for an unsuccessful source workflow. See the original run."
+    notes = list(annotations(sarif))
     url = f"https://github.com/{repo}/actions/runs/{run_id}"
     # Treat artifact text as plain text when a privileged identity posts it.
     # Never turn a recovery command into a different command by cutting off flags.
@@ -93,7 +94,6 @@ def publish(repo, run, event_pr, request=api):
     review = request(f"{prefix}/check-runs", {"name": "CrateLens annotations", "head_sha": pr["head"]["sha"],
                      "status": "in_progress", "details_url": url, "output": summary}, "POST")
     endpoint = f"{prefix}/check-runs/{int(review['id'])}"
-    notes = list(annotations(sarif))
     for i in range(0, len(notes), 50):
         request(endpoint, {"output": {**summary, "annotations": notes[i:i+50]}}, "PATCH")
     request(endpoint, {"status": "completed", "conclusion": "success" if head["exit_code"] == 0 else "failure",

@@ -1,4 +1,5 @@
 """Check delivery of reports from one invocation before publishing its result."""
+import hashlib
 import json
 import re
 
@@ -113,6 +114,8 @@ def verify(report, markdown, sarif, code, require_policy=False, selected=()):
     verdict = report["verdict"]
     sha = report["execution"]["checked_sha"]
     comparison = report["comparison"]
+    if "markdownSha256" in props and props["markdownSha256"] != hashlib.sha256(markdown.encode("utf-8")).hexdigest():
+        raise ValueError("CrateLens Markdown belongs to a different report")
     # The first schema 2 releases did not include the build in SARIF.
     if (props.get("analysisScope") != report.get("analysis_scope")
             or any(props[k] != report["execution"][k] for k in ("compiler", "configuration", "units")

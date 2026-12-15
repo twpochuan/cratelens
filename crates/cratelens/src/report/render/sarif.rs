@@ -28,7 +28,7 @@ fn location(l: &Location, prefix: &str) -> Value {
     loc
 }
 
-pub(super) fn document(r: &Report) -> Value {
+pub(super) fn document(r: &Report, markdown_sha256: String) -> Value {
     let mut results = Vec::new();
     for f in &r.findings {
         let level = match f.severity {
@@ -90,7 +90,7 @@ pub(super) fn document(r: &Report) -> Value {
         "columnKind":"unicodeCodePoints",
         "tool":{"driver":{"name":"CrateLens", "version":env!("CARGO_PKG_VERSION")}},
         "invocations":[{"executionSuccessful":r.exit_code<2,"exitCode":r.exit_code,"toolExecutionNotifications":notices}],
-        "properties":{"analysisScope":r.analysis_scope,"configuration":r.execution.configuration,"compiler":r.execution.compiler,
+        "properties":{"markdownSha256":markdown_sha256,"analysisScope":r.analysis_scope,"configuration":r.execution.configuration,"compiler":r.execution.compiler,
         "units":r.execution.units,"inactiveItems":r.execution.inactive_items,"inactiveItemsTruncated":r.execution.inactive_items_truncated,
         "verdict":r.verdict,"gating":r.gating,"ruleIds":r.rule_ids,
         "requiredFiles":r.policy_snapshot.as_ref().map(|s| &s["coverage"]),

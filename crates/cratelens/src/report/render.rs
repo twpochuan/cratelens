@@ -346,7 +346,12 @@ impl Report {
                 if format == Format::Json {
                     serde_json::to_writer_pretty(&mut writer, self)?;
                 } else {
-                    serde_json::to_writer_pretty(&mut writer, &sarif::document(self))?;
+                    // A different policy comparison can have the same revisions and verdicts.
+                    use sha2::{Digest, Sha256};
+                    let mut hash = Sha256::new();
+                    markdown(self, &mut hash)?;
+                    let sarif = sarif::document(self, format!("{:x}", hash.finalize()));
+                    serde_json::to_writer_pretty(&mut writer, &sarif)?;
                 }
                 writeln!(writer)
             }

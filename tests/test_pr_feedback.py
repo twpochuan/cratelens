@@ -1,4 +1,5 @@
 """Qualify provider writeback with data-only artifacts and controlled GitHub responses."""
+import hashlib
 import importlib.util
 import io
 import json
@@ -148,6 +149,31 @@ class Feedback(unittest.TestCase):
             provider, writes = self.responses(verdict=verdict, change=change)
             with self.assertRaises(ValueError):
                 self.publish(provider)
+            self.assertFalse(writes)
+
+    def test_same_verdict_and_revisions_cannot_hide_a_different_waiver_summary(self):
+        title = delivery.bundle("PASS", self.head, self.base)[1]
+        notice = "- New or increased waiver allowances: 1. Review each change."
+
+        def stamp(doc, run):
+            run["properties"]["markdownSha256"] = hashlib.sha256((title + notice).encode()).hexdigest()
+
+        provider, writes = self.responses(verdict="PASS", markdown=notice, change=stamp)
+        self.publish(provider, "success")
+        self.assertIn(notice, writes[0][1]["body"])
+        provider, writes = self.responses(verdict="PASS", markdown="", change=stamp)
+        with self.assertRaises(ValueError):
+            self.publish(provider, "success")
+        self.assertFalse(writes)
+
+    def test_bad_annotations_cannot_leave_a_partial_check(self):
+        for verdict, change in (
+            ("VIOLATION", lambda doc, run: run.pop("results")),
+            ("PASS", lambda doc, run: run["results"].append({"level": "warning", "locations": None})),
+        ):
+            provider, writes = self.responses(verdict=verdict, change=change)
+            with self.assertRaises((KeyError, TypeError, ValueError)):
+                self.publish(provider, "success")
             self.assertFalse(writes)
 
     def test_stale_head_creates_no_feedback(self):
