@@ -85,7 +85,7 @@ impl<'tcx> Collector<'_, 'tcx> {
             .skip_binder();
         for (ty, parameter) in signature.inputs().iter().zip(sig.decl.inputs) {
             self.api_type(
-                id,
+                parameter.hir_id,
                 &source,
                 Input::new(*ty, Some(parameter)),
                 parameter.span,

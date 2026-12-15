@@ -251,6 +251,31 @@ def shadowed_macros(ws):
     policy.write_text(usage_owners.GATE + 'roots=["example::**"]\n')
     assert not check(ws, 0)["findings"]
 
+    for pair in [other + "\n" + regular, regular + "\n" + other]:
+        policy.write_text(usage_owners.GATE + 'from="example::emit"\nroots=["example::emit::**"]\n')
+        code.write_text(pair)
+        assert not check(ws, 0)["findings"]
+
+    # Deny targets select every namesake. Neither declaration can
+    # borrow the other's identity to receive a portable allowance.
+    policy.write_text("""version=1
+[[rules.forbid]]
+id="deny"
+from="example::go"
+to=["example::emit"]
+[[rules.gateway]]
+id="gate"
+targets=["example::emit"]
+only_from=[]
+""")
+    code.write_text(regular + "\n" + regular + "\npub fn go(){ let _ = emit!(); }")
+    hits = check(ws, 1)["findings"]
+    assert sorted(f["rule"] for f in hits) == ["deny", "gate"], hits
+    assert all(f["paths"]["target"] == "example::emit#1" and f["target"] == "example::emit" for f in hits)
+    assert b"[[waivers]]" not in subprocess.check_output([CLI, "init"], cwd=ws)
+    code.write_text(regular + "\nmacro_rules! other {()=>{1}} pub fn go(){ let _ = other!(); }")
+    assert not check(ws, 0)["findings"]
+
     # The extra definition appears in one scenario only. The same
     # invocation in the default build keeps just the original alive.
     manifest = ws / "Cargo.toml"

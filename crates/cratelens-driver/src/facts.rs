@@ -11,6 +11,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
 mod api;
+mod arity;
 mod bindings;
 mod bounds;
 mod type_arguments;
@@ -94,6 +95,7 @@ pub(crate) struct Collector<'a, 'tcx> {
     block_imports: HashMap<HirId, Vec<crate::compiler::Import<'tcx>>>,
     imports: HashMap<(LocalDefId, Symbol, DefId), Vec<LocalDefId>>,
     pub(crate) references: Vec<Reference>,
+    pub(crate) parameters: HashMap<HirId, Span>,
     pub(crate) unattributed: usize,
     pub(crate) api_gap: Option<String>,
 }
@@ -113,6 +115,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             import_leaves: HashMap::new(),
             block_imports: HashMap::new(),
             imports: HashMap::new(),
+            parameters: HashMap::new(),
             unattributed: 0,
             api_gap: None,
         }
@@ -262,7 +265,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         let origin =
             expansion.map_or_else(|| "source".to_owned(), |def| definition_path(self.tcx, def));
         let origin_key = expansion.map_or(Identity::Plain, |def| self.names.evidence(def, &origin));
-        let site = crate::macro_sites::occurrence_site(self.tcx, id, kind, span);
+        let site = crate::macro_sites::occurrence_site(self.tcx, id, kind, span, &self.parameters);
         let Some(span) = source_site(span) else {
             return;
         };

@@ -66,9 +66,20 @@ impl Callbacks for Capture {
     }
     fn after_expansion<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
         #[cfg(not(rustc_100))]
-        self.sites.expanded(&tcx.resolver_for_lowering().borrow().1);
+        {
+            let resolved = tcx.resolver_for_lowering().borrow();
+            self.sites.expanded(&resolved.1, |id| {
+                resolved.0.owners.get(&id).map(|o| o.def_id)
+            });
+        }
         #[cfg(rustc_100)]
-        self.sites.expanded(&tcx.resolver_for_lowering().1.borrow());
+        {
+            let (resolver, krate) = tcx.resolver_for_lowering();
+            let resolved = resolver.borrow();
+            self.sites.expanded(&krate.borrow(), |id| {
+                resolved.owners.get(&id).map(|o| o.def_id)
+            });
+        }
         Compilation::Continue
     }
     fn after_analysis<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
@@ -103,6 +114,12 @@ impl Callbacks for Capture {
             })
             .collect();
         let mut collector = Collector::new(tcx, &mut self.paths);
+        if let Some(parameters) = self.sites.parameters(tcx) {
+            collector.parameters = parameters;
+        } else {
+            collector.api_gap =
+                Some("could not match expanded parameters to the lowered signature".into());
+        }
         collector.root_module();
         tcx.hir_walk_toplevel_module(&mut collector);
         let missing_macros = collector.finish(&mut self.sites, |def| {

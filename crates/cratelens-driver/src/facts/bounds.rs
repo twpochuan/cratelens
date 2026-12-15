@@ -1,4 +1,5 @@
-use super::type_arguments::{Input, arguments, object_arguments, parameters, trait_arguments};
+use super::arity::arguments;
+use super::type_arguments::{Input, bound_arguments, object_arguments};
 use rustc_hir as hir;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::ty::{self, TyCtxt, Upcast};
@@ -26,21 +27,6 @@ fn lowered<'tcx>(tcx: TyCtxt<'tcx>, ty: &'tcx hir::Ty<'tcx>) -> Bound<'tcx> {
     Bound::Type(Input::new(rustc_hir_analysis::lower_ty(tcx, ty), Some(ty)))
 }
 
-// Supertraits can supply arguments absent from the named bound. Use
-// rustc's substitution with symbolic inputs to avoid recounting them.
-fn inherited_arguments<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    id: DefId,
-    declares: impl Fn(DefId) -> bool,
-) -> impl Iterator<Item = Input<'tcx>> {
-    let parent = ty::Binder::dummy(ty::TraitRef::identity(tcx, id));
-    ty::elaborate::supertraits(tcx, parent)
-        // rustc visits each distinct trait reference once, including two
-        // instantiations of the same parent and a shared diamond ancestor.
-        .filter(move |base| base.def_id() != id && declares(base.def_id()))
-        .flat_map(move |base| trait_arguments(tcx, id, base.skip_binder(), None))
-}
-
 fn collect<'tcx>(
     tcx: TyCtxt<'tcx>,
     bounds: hir::GenericBounds<'tcx>,
@@ -62,31 +48,27 @@ fn collect<'tcx>(
             }
             continue;
         }
-        let mut supplied = 0;
+        let mut supplied = Vec::new();
         for ty in arguments(args) {
-            out.push((b.span(), lowered(tcx, ty)));
-            supplied += 1;
+            let value = rustc_hir_analysis::lower_ty(tcx, ty);
+            out.push((b.span(), Bound::Type(Input::new(value, Some(ty)))));
+            supplied.push(value);
         }
-        // Keep implicit inputs symbolic. A default such as Wrap<Self>
-        // exposes Wrap without repeating the written subject.
-        for def in parameters(tcx, id).skip(supplied).flatten() {
-            let ty = tcx.type_of(def).instantiate_identity().skip_norm_wip();
-            let syntax = def
-                .as_local()
-                .and_then(|local| tcx.hir_node_by_def_id(local).ty());
-            out.push((b.span(), Bound::Type(Input::new(ty, syntax))));
-        }
-        // Associated items on the same bound share their parent inputs.
+        // Multiple associated items on one bound share their parent inputs.
+        let mut parents = HashSet::new();
         if !args.constraints.is_empty() {
-            for input in inherited_arguments(tcx, id, |base| {
-                args.constraints.iter().any(|c| {
+            for base in ty::elaborate::supertrait_def_ids(tcx, id).filter(|&d| d != id) {
+                if args.constraints.iter().any(|c| {
                     tcx.associated_items(base)
                         .find_by_ident_and_kind(tcx, c.ident, ty::AssocTag::Type, base)
                         .is_some()
-                })
-            }) {
-                out.push((b.span(), Bound::Type(input)));
+                }) {
+                    parents.insert(base);
+                }
             }
+        }
+        for input in bound_arguments(tcx, id, &supplied, parents) {
+            out.push((b.span(), Bound::Type(input)));
         }
         for c in args.constraints {
             for ty in arguments(c.gen_args) {
@@ -192,7 +174,6 @@ pub(super) fn signature_types<'tcx>(
     let mut exact = true;
     let mut pending = vec![input];
     let mut opaque = HashSet::new();
-    let mut frames = Vec::new();
     while let Some(input) = pending.pop() {
         exact &= input.exact;
         let syntax = input.syntax;
@@ -210,9 +191,11 @@ pub(super) fn signature_types<'tcx>(
             };
             let target = match *part.kind() {
                 ty::Param(p) => {
-                    if params.insert(p.index)
-                        && let Some(extra) = input.repeated(&mut frames, p.index)
-                    {
+                    let (nested, extra) = input.repeated(tcx, p.index, !params.insert(p.index));
+                    if nested {
+                        parts.visited.clear();
+                    }
+                    if let Some(extra) = extra {
                         schedule(extra)?;
                     }
                     continue;
@@ -237,19 +220,19 @@ pub(super) fn signature_types<'tcx>(
                         continue;
                     };
                     let tr = principal.skip_binder();
-                    object_arguments(
-                        tcx,
-                        principal,
-                        predicates.projection_bounds(),
-                        &input,
-                        &mut frames,
-                    )
-                    .into_iter()
-                    .try_for_each(&mut schedule)?;
-                    let mut results = HashSet::new();
-                    for p in predicates
+                    // The outer argument can make two symbolic
+                    // projections one and the same concrete instance.
+                    let projections: Vec<_> = predicates
                         .projection_bounds()
-                        .filter(|p| results.insert(*p))
+                        .map(|p| (p, input.actual(tcx, p)))
+                        .collect();
+                    object_arguments(tcx, principal, projections.iter().map(|&(_, p)| p), &input)
+                        .into_iter()
+                        .try_for_each(&mut schedule)?;
+                    let mut results = HashSet::new();
+                    for (p, _) in projections
+                        .into_iter()
+                        .filter(|(_, actual)| results.insert(*actual))
                     {
                         let p = p.skip_binder();
                         if let Some(ty) = p.term.as_type() {
@@ -303,7 +286,9 @@ pub(super) fn signature_types<'tcx>(
             };
             symbols.insert(target);
         }
-        result.extend(symbols);
+        if !input.nested_only {
+            result.extend(symbols);
+        }
     }
     *out = result;
     status?;

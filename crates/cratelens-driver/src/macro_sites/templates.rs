@@ -15,6 +15,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 #[derive(Default)]
 pub(super) struct Templates {
     definitions: HashMap<DefId, Template>,
+    pub(super) parameters: Vec<(ast::NodeId, Vec<Span>)>,
     pub(super) groups: HashMap<Span, Groups>,
     pub(super) annotated: HashMap<BytePos, Span>,
 }
@@ -279,6 +280,18 @@ pub(super) fn fingerprint(inputs: &BTreeSet<BytePos>) -> u64 {
 // An attributed expression can keep both inputs of pick!($a, $b) even
 // when lowering retains just one. Record positions, never token values.
 impl<'a> visit::Visitor<'a> for Templates {
+    fn visit_fn(&mut self, fk: visit::FnKind<'a>, _: &ast::AttrVec, _: Span, id: ast::NodeId) {
+        if let visit::FnKind::Fn(_, _, func) = &fk {
+            let decl = &func.sig.decl;
+            let inputs = &decl.inputs[..decl.inputs.len() - usize::from(decl.c_variadic())];
+            if inputs.iter().any(|p| p.span.from_expansion()) {
+                self.parameters
+                    .push((id, inputs.iter().map(|p| p.span).collect()));
+            }
+        }
+        visit::walk_fn(self, fk);
+    }
+
     fn visit_local(&mut self, local: &'a ast::Local) {
         if !local.attrs.is_empty() {
             self.remember(local.span, local.tokens.as_ref());

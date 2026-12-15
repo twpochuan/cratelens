@@ -49,6 +49,7 @@ impl<T,F:Fn(fn(T,T))> Deep<T> for F {}
 
 def verify(ws, cli, check):
     defaults(ws / "defaults", cli, check)
+    substitutions(ws / "substitutions", cli, check)
     code = library(ws, "demo")
     caller = library(ws, "client", '[dependencies]\ndemo={path="../demo"}\n')
     root = code.parents[1]
@@ -129,6 +130,33 @@ pub fn direct(_: (&dyn Combined<Out,Extra>, fn(Input)->Input)) {}
         failed = subprocess.run([cli, "init"], cwd=root, capture_output=True)
         assert failed.returncode == 2 and b"[[waivers]]" not in failed.stdout
 
+    # Substitution can also make two parents coincide inside a
+    # callback. No allowance can be inferred from their symbolic count.
+    code.write_text(collision.split("pub fn direct")[0] + """pub struct Other;
+pub trait Outer<T>: Fn(Box<dyn Combined<T,u8>>) {}
+impl<T,F:Fn(Box<dyn Combined<T,u8>>)> Outer<T> for F {}
+pub fn direct(f: &dyn Outer<Out>) { f(Box::new(())); }
+""")
+    caller.write_text("pub fn run(){ demo::direct(&|_|{}); }")
+    nested = code.read_text()
+    # The inner default can refer to an index outside the outer trait.
+    # Its arity is unknown, but the compiler still proves one parent.
+    nested_defaults = nested.replace("trait Combined<X,Y>", "trait Combined<X,Y,U=X,V=fn(U,U)>")
+    nested_defaults = nested_defaults.replace("impl<X,Y> Combined<X,Y>", "impl<X,Y,U,V> Combined<X,Y,U,V>")
+    for snippet, status, observed in [(nested, 2, 1), (nested_defaults, 2, 1),
+                                      (nested.replace("dyn Outer<Out>", "dyn Outer<Other>"), 1, 2)]:
+        code.write_text(snippet)
+        subprocess.run(cargo, cwd=caller.parents[1], check=True)
+        result = check(root, status, "--strict-waivers")
+        counts = [r["observed"] for r in result["waiver_counts"] if r["key"]["source"].endswith("::direct")
+                  and r["key"]["target"] == "demo::Input"]
+        assert counts == [observed], counts
+        if status == 2:
+            assert all(g["code"] == "driver_io_error" and "demo::direct" in g["detail"]
+                       for g in result["coverage"]["gaps"]), result["coverage"]
+            failed = subprocess.run([cli, "init"], cwd=root, capture_output=True)
+            assert failed.returncode == 2 and not failed.stdout
+
 
 def defaults(ws, cli, check):
     code = library(ws, "demo")
@@ -176,3 +204,131 @@ pub fn retained(_: &dyn Plain<Input>) {}
     assert sorted((c["key"]["source"].split("::")[-1], c["observed"], c["allowed"])
                   for c in after["waiver_counts"] if c["open"]) == [
                       ("chain", 2, 1), ("inherited", 2, 1), ("repeated", 3, 2), ("retained", 2, 1)]
+
+
+def substitutions(ws, cli, check):
+    code = library(ws, "demo")
+    caller = library(ws, "client", '[dependencies]\ndemo={path="../demo"}\n')
+    root = code.parents[1]
+    policy = root / "cratelens.toml"
+    policy.write_text('version=1\n[[rules.public_api_forbid]]\nid="api"\ncrate="demo"\n'
+                      'forbid_types=["demo::Input"]\ninclude_doc_hidden=true\n')
+    original = """pub struct Input;
+pub trait Callback<T,U=fn(T,u8)> {}
+impl<T,U> Callback<T,U> for () {}
+pub trait Base<A,B,F=fn(B,u8)> {type Item;}
+impl<A,B,F> Base<A,B,F> for () {type Item=();}
+pub trait Child<T>: Base<u8,T,Item=()> {}
+impl<T> Child<T> for () {}
+pub fn inherited(_: &dyn Child<Input>) {}
+pub trait Return<T,U=T,V=fn(U)->u8> {}
+impl<T,U,V> Return<T,U,V> for () {}
+pub trait Tuple<T,U=fn((T,u8))> {}
+impl<T,U> Tuple<T,U> for () {}
+pub trait One<T>: Fn((Option<T>,Option<u8>)) {}
+pub trait Two<T>: Fn((Option<T>,Option<T>)) {}
+impl<T,F:Fn((Option<T>,Option<u8>))> One<T> for F {}
+impl<T,F:Fn((Option<T>,Option<T>))> Two<T> for F {}
+pub fn object(_: &dyn Callback<Input>) {}
+pub fn opaque() -> impl Callback<Input> { () }
+pub fn argument(_: impl Callback<Input>) {}
+pub fn predicate<T:Callback<Input>>(_: T) {}
+pub fn result(_: &dyn Return<Input>) {}
+pub fn tuple(_: &dyn Tuple<Input>) {}
+pub fn pointer(_: &dyn One<fn(Input)>) {}
+pub fn boxed(_: &dyn One<Box<dyn Fn(Input)>>) {}
+pub fn ordinary(_: &dyn One<Input>) {}
+pub struct Wrap<T>(pub T);
+pub trait Mixed<T,U=T,V=fn(T, u8)> { fn apply(&self, _:V) {} }
+pub trait Wrapped<T,U=Wrap<T>,V=fn(T, u8)> { fn apply(&self, _:V) {} }
+pub trait Siblings<T,U=fn(T),V=fn(u8)> { fn both(&self, _:U, _:V) {} }
+pub trait Reverse<T,U=fn(u8),V=fn(T)> {}
+pub trait Same<T,U=Wrap<T>,V=fn((T,U))> {}
+pub trait Nested<T,U=fn(T),V=fn(U)> {}
+pub trait Combined<T,U=fn(T),V=fn(U)>: Fn(U) { fn take(&self, _:V) {} }
+impl<T,U,V> Mixed<T,U,V> for () {}
+impl<T,U,V> Wrapped<T,U,V> for () {}
+impl<T,U,V> Siblings<T,U,V> for () {}
+impl<T,U,V> Reverse<T,U,V> for () {}
+impl<T,U,V> Same<T,U,V> for () {}
+impl<T,U,V> Nested<T,U,V> for () {}
+impl<T,U,V,F:Fn(U)> Combined<T,U,V> for F {}
+pub fn mixed(_: &dyn Mixed<Input>) {}
+pub fn wrapped(_: &dyn Wrapped<Input>) {}
+pub fn siblings(_: &dyn Siblings<Input>) {}
+pub fn reverse(_: &dyn Reverse<Input>) {}
+pub fn bounded<X:Siblings<Input>>(_: X) {}
+pub fn returned() -> impl Siblings<Input> { () }
+pub fn pair(_: impl Siblings<Input>) {}
+pub fn combined(_: &dyn Combined<Input>) {}
+pub fn same(_: &dyn Same<Input>) {}
+pub fn nested(_: &dyn Nested<Input>) {}
+macro_rules! expose {
+    ($t:ty,$name:ident,$n:ident) => {
+        pub use Input as $name;
+        pub trait Service {
+            fn required(_: $t);
+            fn named($n: $t);
+            fn provided($n: $t) {}
+            fn shifted($n: $t);
+        }
+        pub fn generated(_: $t) {}
+        pub fn parameter(_: $t) {}
+        pub fn shared(_: $t) {}
+    }
+}
+expose!(Input,Public,_arg);
+"""
+    caller.write_text("""use demo::*;
+pub fn request<T: Service>() { T::required(Public); T::named(Input); T::provided(Input); T::shifted(Input); }
+pub fn client() {
+    inherited(&()); object(&()); let _ = opaque(); argument(()); predicate(()); result(&()); tuple(&());
+    pointer(&|(a,_)| a.unwrap()(Input)); boxed(&|(a,_)| a.unwrap()(Input)); ordinary(&|_|{});
+    generated(Input); parameter(Input); shared(Input);
+    mixed(&()); wrapped(&()); siblings(&()); reverse(&()); bounded(()); pair(());
+    let _ = returned(); same(&()); nested(&()); combined(&|f| f(Input));
+}
+pub fn use_defaults(m:&dyn Mixed<Input>, w:&dyn Wrapped<Input>, s:&dyn Siblings<Input>,
+                    c:&dyn Combined<Input>) {
+    m.apply(|_:Input, _:u8|{}); w.apply(|_:Input, _:u8|{}); s.both(|_:Input|{}, |_:u8|{});
+    c(|_:Input|{}); c.take(|f| f(Input));
+}
+""")
+    cargo = ["cargo", "check", "--offline", "--quiet", "--target-dir", ws / "target"]
+    code.write_text(original)
+    subprocess.run(cargo, cwd=caller.parents[1], check=True)
+    policy.write_text(reviewed(subprocess.check_output([cli, "init"], cwd=root).decode()))
+    before = check(root, 0, "--strict-waivers")
+    baseline = root / "base.json"
+    baseline.write_text(json.dumps(before))
+    code.write_text(original.replace("fn(T,u8)", "fn(T,T)").replace("fn(U)->u8", "fn(U)->U")
+                    .replace("fn((T,u8))", "fn((T,T))").replace("dyn One", "dyn Two")
+                    .replace("pub fn generated", "#[cfg(test)] pub fn generated(_: $t) {} "
+                             "#[cfg(not(test))] pub fn generated")
+                    .replace("fn(B,u8)", "fn(B,B)")
+                    .replace("fn(T, u8)", "fn(T,U)").replace("fn(u8)", "fn(T)")
+                    .replace("pub use Input as $name;", "#[cfg(not(test))] pub use Input as $name; "
+                             "#[cfg(test)] pub use Input as $name;")
+                    .replace("parameter(_: $t)", "parameter(#[cfg(test)] _: $t, #[cfg(not(test))] _: $t)")
+                    .replace("required(_: $t)", "required(#[cfg(not(test))] _: $t, #[cfg(test)] _: $t)")
+                    .replace("shifted($n: $t)", "shifted(#[cfg(test)] _: u8, $n: $t)")
+                    .replace("($n: $t)", "(#[cfg(test)] $n: $t, #[cfg(not(test))] $n: $t)"))
+    caller.write_text(caller.read_text().replace("(a,_)| a.unwrap()(Input)",
+                                                "(a,b)| {a.unwrap()(Input); b.unwrap()(Input);}")
+                      .replace("w.apply(|_:Input, _:u8", "w.apply(|_:Input, _:Wrap<Input>")
+                      .replace("_:u8|", "_:Input|"))
+    subprocess.run(cargo, cwd=caller.parents[1], check=True)
+    after = check(root, 1, "--strict-waivers", "--base", baseline)
+    expected = [(name, 2, 1, 1) for name in
+                ["Public", "argument", "boxed", "generated", "inherited", "object", "opaque", "parameter",
+                 "pointer", "predicate", "required", "result", "named", "provided",
+                 "mixed", "wrapped", "siblings", "reverse", "bounded", "returned", "pair"]]
+    expected.append(("combined", 2, 2, 0))
+    expected.extend((name, 1, 1, 0) for name in ["ordinary", "shared", "tuple", "shifted", "same", "nested"])
+    rows = sorted((r["key"]["source"].split("::")[-1], r["observed"], r["allowed"], r["open"])
+                  for r in after["waiver_counts"])
+    assert rows == sorted(expected), rows
+    current = root / "current.json"
+    current.write_text(json.dumps(after))
+    diff = json.loads(subprocess.check_output([cli, "diff", baseline, current, "--format", "json"], cwd=root))
+    assert diff == after["comparison"] and len(diff["counts"]) == 21, diff

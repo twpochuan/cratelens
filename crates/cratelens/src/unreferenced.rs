@@ -1,5 +1,5 @@
 use crate::boundaries::valid_pattern;
-use crate::judge::{Identity, Reference, matches};
+use crate::judge::Reference;
 use crate::report::{Finding, Severity};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -90,11 +90,6 @@ fn visit<'a>(graph: &Graph<'a>, mut pending: Vec<Node<'a>>) -> BTreeSet<Node<'a>
     reached
 }
 
-fn selects(selector: &str, definition: &Reference) -> bool {
-    matches(selector, &definition.target)
-        || definition.via.iter().any(|name| matches(selector, name))
-}
-
 pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
     let mut graph = Graph::new();
     let mut labels = BTreeMap::new();
@@ -133,7 +128,7 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
                         .entry((target.0, selector.as_str()))
                         .or_default()
                         .push(r);
-                } else if selects(selector, r) {
+                } else if r.selected_by(selector) {
                     entries
                         .entry(target)
                         .or_default()
@@ -247,10 +242,7 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
         }
         let key = item_key(reference);
         let used = reached.contains(&node);
-        // An exact selector also selects a shadowed candidate. Never use
-        // this extra spelling to root another declaration.
-        let selected = selects(&rule.from, reference)
-            || matches!(&reference.target_key, Identity::Shadowed(name) if matches(&rule.from, name));
+        let selected = reference.selected_by(&rule.from);
         let symbol = reference.target_key.name(&reference.target);
         let paths = || {
             [

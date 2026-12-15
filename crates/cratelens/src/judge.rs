@@ -208,8 +208,15 @@ impl Reference {
         format!("{prefix}rust1[{scope}:{}]::{symbol}", self.categories.1)
     }
 
-    // Match rules against compiler paths first. The same reviewed identity
-    // then drives deduplication, reporting, comparisons and waiver counts.
+    // The compiler can append an ordinal to a shadowed macro.
+    // Its shared path selects occurrences but cannot identify a grant.
+    pub(crate) fn selected_by(&self, pattern: &str) -> bool {
+        matches(pattern, &self.target)
+            || self.via.iter().any(|name| matches(pattern, name))
+            || matches!(&self.target_key, Identity::Shadowed(name) if matches(pattern, name))
+    }
+
+    // The same reviewed identity drives reporting, comparison and waiver counts.
     pub(crate) fn hit(&self, rule: &str, reason: &str) -> Finding {
         let path = self.source_key.name(&self.source);
         let name = self.target_key.name(&self.target);
@@ -354,10 +361,7 @@ pub(crate) fn direct(rules: &[Rule], refs: &[Reference]) -> Vec<Finding> {
     for rule in rules {
         for r in refs.iter().filter(|r| r.is_dependency()) {
             if (matches(&rule.from, &r.source_module) || matches(&rule.from, &r.source))
-                && rule
-                    .to
-                    .iter()
-                    .any(|t| matches(t, &r.target) || r.via.iter().any(|v| matches(t, v)))
+                && rule.to.iter().any(|t| r.selected_by(t))
             {
                 findings.push(r.hit(&rule.id, &rule.reason));
             }

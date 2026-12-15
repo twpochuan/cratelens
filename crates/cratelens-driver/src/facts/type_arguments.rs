@@ -1,181 +1,19 @@
-//! Recover written inputs when rustc has filled in trait defaults.
+//! Count repeated uses of the same input across nested signatures.
+use super::arity::{adds_evidence, inherited_count, parameters, written_count};
 use rustc_hir as hir;
-use rustc_hir::def::{DefKind, Res};
 use rustc_hir::def_id::DefId;
-use rustc_hir::intravisit::{self, Visitor};
-use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt};
+use rustc_middle::ty::{self, Ty, TyCtxt};
+use std::cell::RefCell;
 use std::collections::HashSet;
-
-pub(super) fn arguments<'tcx>(
-    args: &'tcx hir::GenericArgs<'tcx>,
-) -> impl Iterator<Item = &'tcx hir::Ty<'tcx>> {
-    args.args.iter().filter_map(|a| match a {
-        hir::GenericArg::Type(ty) => Some(ty.as_unambig_ty()),
-        _ => None,
-    })
-}
-
-// Each position is a type parameter, with the definition of its
-// default if present. Trait objects omit Self from their arguments.
-pub(super) fn parameters(tcx: TyCtxt<'_>, id: DefId) -> impl Iterator<Item = Option<DefId>> {
-    let generics = tcx.generics_of(id);
-    generics
-        .own_params
-        .iter()
-        .filter_map(|p| {
-            if let ty::GenericParamDefKind::Type { has_default, .. } = p.kind {
-                Some(has_default.then_some(p.def_id))
-            } else {
-                None
-            }
-        })
-        .skip(usize::from(generics.has_self))
-}
-
-// rustc expands dyn Pair<T, U=T> before reporting its arguments. Only
-// consult local syntax for defaults that could repeat a supplied input.
-struct Arity<'tcx> {
-    tcx: TyCtxt<'tcx>,
-    trait_id: DefId,
-    visited: HashSet<DefId>,
-    counts: HashSet<usize>,
-    missing: bool,
-}
-
-impl Arity<'_> {
-    fn source(&mut self, id: DefId) {
-        if !self.visited.insert(id) {
-            return;
-        }
-        if let Some(local) = id.as_local()
-            && let Some(ty) = self.tcx.hir_node_by_def_id(local).ty()
-        {
-            intravisit::walk_unambig_ty(self, ty);
-        } else {
-            // A foreign Holder<T> carries the caller's T. Only an
-            // object introduced by the alias or default lacks syntax.
-            let resolved = self.tcx.type_of(id).instantiate_identity().skip_norm_wip();
-            self.missing |= resolved.walk().filter_map(|arg| arg.as_type()).any(|t| {
-                matches!(t.kind(), ty::Dynamic(bounds, _) if bounds.principal_def_id() == Some(self.trait_id))
-            });
-        }
-    }
-}
-
-impl<'tcx> Visitor<'tcx> for Arity<'tcx> {
-    fn visit_path(&mut self, path: &hir::Path<'tcx>, _: hir::HirId) {
-        if let Res::SelfTyAlias { alias_to, .. } = path.res {
-            self.source(alias_to);
-        } else if let Res::Def(
-            kind @ (DefKind::TyAlias
-            | DefKind::Enum
-            | DefKind::Union
-            | DefKind::Struct
-            | DefKind::Trait),
-            def,
-        ) = path.res
-        {
-            if kind == DefKind::TyAlias {
-                self.source(def);
-            }
-            let supplied = arguments(path.segments.last().unwrap().args()).count();
-            for default in parameters(self.tcx, def).skip(supplied).flatten() {
-                self.source(default);
-            }
-        }
-        intravisit::walk_path(self, path);
-    }
-
-    fn visit_ty(&mut self, ty: &'tcx hir::Ty<'tcx, hir::AmbigArg>) {
-        if let hir::TyKind::TraitObject(bounds, _) = ty.kind {
-            for b in bounds {
-                let tr = &b.trait_ref;
-                if tr.trait_def_id() == Some(self.trait_id) {
-                    self.counts
-                        .insert(arguments(tr.path.segments.last().unwrap().args()).count());
-                }
-            }
-        }
-        intravisit::walk_ty(self, ty);
-    }
-}
-
-fn written_count<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    trait_id: DefId,
-    syntax: Option<&'tcx hir::Ty<'tcx>>,
-) -> Option<usize> {
-    let mut probe = Arity {
-        tcx,
-        trait_id,
-        visited: HashSet::new(),
-        counts: HashSet::new(),
-        missing: false,
-    };
-    intravisit::walk_unambig_ty(&mut probe, syntax?);
-    if probe.missing || probe.counts.len() != 1 {
-        None
-    } else {
-        probe.counts.into_iter().next()
-    }
-}
-
-// A primitive argument (e.g. T=u8 in U=Option<T>) introduces no
-// further type references. Self is a placeholder for substitution only.
-fn adds_evidence(default: Ty<'_>, args: ty::GenericArgsRef<'_>) -> bool {
-    default.has_non_region_param()
-        && default.walk().filter_map(|a| a.as_type()).any(|t| {
-            matches!(t.kind(), ty::Param(p) if p.index != 0 && !args.type_at(p.index as usize).is_primitive())
-        })
-}
-
-// Recover the arity at the declaration of the supertrait, not at the
-// use of an associated item. No syntax is available for a foreign edge.
-fn inherited_count(tcx: TyCtxt<'_>, root: DefId, target: DefId) -> Option<usize> {
-    let mut counts = HashSet::new();
-    for id in ty::elaborate::supertrait_def_ids(tcx, root) {
-        if id == target {
-            continue;
-        }
-        let Some(local) = id.as_local() else {
-            if ty::elaborate::supertrait_def_ids(tcx, id).any(|d| d == target) {
-                return None;
-            }
-            continue;
-        };
-        let hir::ItemKind::Trait {
-            bounds, generics, ..
-        } = tcx.hir_expect_item(local).kind
-        else {
-            return None;
-        };
-        let predicates = generics.predicates.iter().filter_map(|p| match p.kind {
-            hir::WherePredicateKind::BoundPredicate(b) if b.is_param_bound(id) => Some(b.bounds),
-            _ => None,
-        });
-        for tr in bounds
-            .iter()
-            .chain(predicates.flatten())
-            .filter_map(|b| b.trait_ref())
-        {
-            if tr.trait_def_id() == Some(target) {
-                counts.insert(arguments(tr.path.segments.last()?.args()).count());
-            }
-        }
-    }
-    if counts.len() == 1 {
-        counts.into_iter().next()
-    } else {
-        None
-    }
-}
+use std::rc::Rc;
 
 pub(super) struct Input<'tcx> {
     pub ty: Ty<'tcx>,
     pub syntax: Option<&'tcx hir::Ty<'tcx>>,
     pub exact: bool,
     default_index: Option<u32>,
-    forwarding: Option<usize>,
+    pub nested_only: bool,
+    forwarding: Option<Rc<Forwarding<'tcx>>>,
 }
 
 impl<'tcx> Input<'tcx> {
@@ -185,40 +23,74 @@ impl<'tcx> Input<'tcx> {
             syntax,
             exact: true,
             default_index: None,
+            nested_only: false,
             forwarding: None,
         }
     }
 
     pub fn nested(&self, ty: Ty<'tcx>, syntax: Option<&'tcx hir::Ty<'tcx>>) -> Self {
         Self {
-            forwarding: self.forwarding,
+            forwarding: self.forwarding.clone(),
             ..Self::new(ty, syntax)
         }
     }
 
-    // One reference per parameter within this input. The first use
-    // belongs to the principal. Later inputs expose that type again.
-    pub fn repeated(&self, frames: &mut [Forwarding<'tcx>], index: u32) -> Option<Self> {
-        let frame = &mut frames[self.forwarding?];
-        if frame.seen.insert(index) {
-            return None;
+    pub fn actual<T: ty::TypeFoldable<TyCtxt<'tcx>>>(&self, tcx: TyCtxt<'tcx>, mut value: T) -> T {
+        let mut current = self.forwarding.as_deref();
+        while let Some(frame) = current {
+            value = crate::compiler::substitute(tcx, value, frame.args);
+            current = frame.outer.as_deref();
         }
-        let ty = frame.args.type_at(index as usize);
-        Some(Self {
-            forwarding: frame.outer,
-            ..Self::new(ty, frame.syntax)
-        })
+        value
+    }
+
+    // One reference per parameter within this input. Only nested
+    // signatures open independent positions inside a repeated argument.
+    pub fn repeated(&self, tcx: TyCtxt<'tcx>, index: u32, same_slot: bool) -> (bool, Option<Self>) {
+        let Some(frame) = &self.forwarding else {
+            return (false, None);
+        };
+        // Forwarding through an ordinary wrapper does not open another
+        // callback position. Nested signatures start their own slots.
+        if self.default_index.is_some() {
+            return (false, None);
+        }
+        let first = frame.seen.borrow_mut().insert(index);
+        let mut extra = Self::new(frame.args.type_at(index as usize), frame.syntax);
+        extra.forwarding = frame.outer.clone();
+        let ty = extra.actual(tcx, extra.ty);
+        let nested = ty.walk().filter_map(|a| a.as_type()).any(|ty| {
+            matches!(
+                ty.kind(),
+                ty::FnPtr(..)
+                    | ty::Dynamic(..)
+                    | ty::Alias(
+                        ..,
+                        ty::AliasTy {
+                            kind: ty::AliasTyKind::Opaque { .. },
+                            ..
+                        }
+                    )
+            )
+        });
+        extra.nested_only = self.nested_only || same_slot;
+        (
+            nested,
+            (!first && (nested || !extra.nested_only)).then_some(extra),
+        )
     }
 }
 
-pub(super) struct Forwarding<'tcx> {
+// The written inputs of one bound may be visited separately. Only
+// its omitted arguments and selected parent paths share this state.
+struct Forwarding<'tcx> {
     args: ty::GenericArgsRef<'tcx>,
     syntax: Option<&'tcx hir::Ty<'tcx>>,
-    outer: Option<usize>,
-    seen: HashSet<u32>,
+    outer: Option<Rc<Self>>,
+    seen: RefCell<HashSet<u32>>,
 }
 
-pub(super) fn trait_arguments<'tcx>(
+fn trait_arguments<'tcx>(
     tcx: TyCtxt<'tcx>,
     root: DefId,
     tr: ty::TraitRef<'tcx>,
@@ -274,27 +146,31 @@ pub(super) fn trait_arguments<'tcx>(
 // without losing the distinction between e.g. Packed<A, B> and Same<T>.
 fn template<'tcx>(
     tcx: TyCtxt<'tcx>,
-    principal: ty::PolyExistentialTraitRef<'tcx>,
+    tr: ty::TraitRef<'tcx>,
     direct: &[Input<'tcx>],
-) -> ty::PolyTraitRef<'tcx> {
-    principal.map_bound(|obj| {
-        let tr = obj.with_self_ty(tcx, tcx.types.unit);
-        let defaults: HashSet<_> = direct.iter().filter_map(|i| i.default_index).collect();
-        let args = ty::GenericArgs::for_item(tcx, tr.def_id, |p, prior| {
-            let arg = tr.args[p.index as usize];
-            let Some(t) = arg.as_type() else { return arg };
-            if defaults.contains(&p.index) {
-                tcx.type_of(p.def_id)
-                    .instantiate(tcx, prior)
-                    .skip_norm_wip()
-                    .into()
-            } else if p.index == 0 || t.is_primitive() {
-                arg
-            } else {
-                tcx.mk_param_from_def(p)
-            }
-        });
-        ty::TraitRef::new_from_args(tcx, tr.def_id, args)
+) -> ty::TraitRef<'tcx> {
+    let defaults: HashSet<_> = direct.iter().filter_map(|i| i.default_index).collect();
+    let args = ty::GenericArgs::for_item(tcx, tr.def_id, |p, prior| {
+        let arg = tr.args[p.index as usize];
+        let Some(t) = arg.as_type() else { return arg };
+        if defaults.contains(&p.index) {
+            tcx.type_of(p.def_id)
+                .instantiate(tcx, prior)
+                .skip_norm_wip()
+                .into()
+        } else if p.index == 0 || t.is_primitive() {
+            arg
+        } else {
+            tcx.mk_param_from_def(p)
+        }
+    });
+    ty::TraitRef::new_from_args(tcx, tr.def_id, args)
+}
+
+fn indices(ty: Ty<'_>) -> impl Iterator<Item = u32> {
+    ty.walk().filter_map(|a| match a.as_type()?.kind() {
+        ty::Param(p) => Some(p.index),
+        _ => None,
     })
 }
 
@@ -306,18 +182,16 @@ fn forwarded<'tcx>(
     parents: &HashSet<DefId>,
     inputs: &[Input<'tcx>],
 ) -> HashSet<u32> {
-    let indices = |t: Ty<'tcx>| {
-        t.walk().filter_map(|a| match a.as_type()?.kind() {
-            ty::Param(p) => Some(p.index),
-            _ => None,
-        })
-    };
+    if parents.is_empty() {
+        return HashSet::new();
+    }
     let root = ty::Binder::dummy(ty::TraitRef::identity(tcx, tr.def_id));
     let mut used: HashSet<_> = ty::elaborate::supertraits(tcx, root)
         .filter(|p| parents.contains(&p.def_id()))
         .flat_map(|p| p.skip_binder().args.types().skip(1).flat_map(indices))
         .collect();
-    // Defaults can refer to earlier parameters, so visit them backwards.
+    // Only defaults used by a selected parent can suppress a
+    // principal input when different parent instantiations overlap.
     for input in inputs.iter().rev() {
         if input.default_index.is_some_and(|i| used.contains(&i)) {
             used.extend(indices(input.ty));
@@ -331,15 +205,12 @@ pub(super) fn object_arguments<'tcx>(
     principal: ty::PolyExistentialTraitRef<'tcx>,
     projections: impl Iterator<Item = ty::PolyExistentialProjection<'tcx>>,
     source: &Input<'tcx>,
-    frames: &mut Vec<Forwarding<'tcx>>,
 ) -> Vec<Input<'tcx>> {
     let syntax = source.syntax;
     let tr = principal.skip_binder().with_self_ty(tcx, tcx.types.unit);
     let mut inputs = trait_arguments(tcx, tr.def_id, tr, syntax);
     for input in &mut inputs {
-        if input.default_index.is_none() {
-            input.forwarding = source.forwarding;
-        }
+        input.forwarding = source.forwarding.clone();
     }
     if tcx.fn_trait_kind_from_def_id(tr.def_id).is_some() {
         return inputs;
@@ -348,21 +219,27 @@ pub(super) fn object_arguments<'tcx>(
         .map(|p| p.map_bound(|p| p.trait_ref(tcx)))
         .filter(|p| p.def_id() != tr.def_id)
         .collect();
-    if parents.is_empty() {
+    if parents.is_empty() && inputs.iter().all(|i| i.default_index.is_none()) {
         return inputs;
     }
     let ids: HashSet<_> = parents.iter().map(|p| p.def_id()).collect();
-    let root = template(tcx, principal, &inputs);
-    let selected: Vec<_> = ty::elaborate::supertraits(tcx, root)
-        .filter(|p| ids.contains(&p.def_id()))
-        .collect();
-    if selected.len() != parents.len() {
+    let root = principal.map_bound(|_| template(tcx, tr, &inputs));
+    let selected: Vec<_> = if ids.is_empty() {
+        Vec::new()
+    } else {
+        ty::elaborate::supertraits(tcx, root)
+            .filter(|p| ids.contains(&p.def_id()))
+            .collect()
+    };
+    let used = forwarded(tcx, tr, &ids, &inputs);
+    let overlap = selected.len() != parents.len();
+    let mut confirmed = Vec::new();
+    if overlap {
         // Substitution merged routes with different parameter sources.
         // The actual parents still establish which types are visible.
-        let mut confirmed = Vec::new();
         for parent in parents {
             let base = parent.skip_binder().with_self_ty(tcx, tcx.types.unit);
-            confirmed.extend(trait_arguments(tcx, tr.def_id, base, None));
+            confirmed.extend(parent_inputs(tcx, tr.def_id, base, None));
         }
         // Do not add a principal input again if the resolved parent
         // already carries it. Separate inputs and results stay intact.
@@ -371,42 +248,164 @@ pub(super) fn object_arguments<'tcx>(
             .flat_map(|input| input.ty.walk())
             .filter_map(|a| a.as_type())
             .collect();
-        let used = forwarded(tcx, tr, &ids, &inputs);
         let positions = tr
             .args
             .iter()
             .enumerate()
             .skip(1)
             .filter_map(|(i, arg)| arg.as_type().map(|ty| (i as u32, ty)));
-        for (input, (index, actual)) in inputs.into_iter().zip(positions) {
-            if !used.contains(&index) || !carried.contains(&actual) {
-                confirmed.push(input);
-            }
-        }
-        for input in &mut confirmed {
+        inputs = inputs
+            .into_iter()
+            .zip(positions)
+            .filter_map(|(input, (index, ty))| {
+                (input.default_index.is_some()
+                    || !used.contains(&index)
+                    || !carried.contains(&source.actual(tcx, ty)))
+                .then_some(input)
+            })
+            .collect();
+    }
+    // Even partial evidence must resolve defaults in the declaring
+    // trait. Its parameter indices may not exist in the outer callback.
+    let frame = fill_defaults(
+        tr,
+        root.skip_binder(),
+        &mut inputs,
+        used,
+        syntax,
+        source.forwarding.clone(),
+    );
+    if overlap {
+        inputs.extend(confirmed);
+        for input in &mut inputs {
             input.exact = false;
         }
-        return confirmed;
+        return inputs;
     }
-    if inputs.iter().any(|i| i.default_index.is_some()) {
-        // An omitted U = Wrap<T> contributes Wrap where U is used.
-        let used = forwarded(tcx, tr, &ids, &inputs);
-        inputs.retain(|input| input.default_index.is_none_or(|i| !used.contains(&i)));
+    for parent in selected {
+        inputs.extend(parent_inputs(
+            tcx,
+            tr.def_id,
+            parent.skip_binder(),
+            Some(frame.clone()),
+        ));
     }
-    let frame = frames.len();
-    frames.push(Forwarding {
+    inputs
+}
+
+// Resolve dependencies symbolically, before restoring the caller's
+// types. T and an omitted U=T refer to one input, but two written
+// arguments of the same type are still separate sources.
+fn fill_defaults<'tcx>(
+    tr: ty::TraitRef<'tcx>,
+    symbolic: ty::TraitRef<'tcx>,
+    inputs: &mut Vec<Input<'tcx>>,
+    mut used: HashSet<u32>,
+    syntax: Option<&'tcx hir::Ty<'tcx>>,
+    outer: Option<Rc<Forwarding<'tcx>>>,
+) -> Rc<Forwarding<'tcx>> {
+    let frame = Rc::new(Forwarding {
         args: tr.args,
         syntax,
-        outer: source.forwarding,
-        seen: HashSet::new(),
+        outer,
+        seen: RefCell::default(),
     });
-    for parent in selected {
-        for mut input in trait_arguments(tcx, tr.def_id, parent.skip_binder(), None) {
-            if input.default_index.is_none() {
-                input.forwarding = Some(frame);
+    for input in inputs.iter().filter(|i| i.default_index.is_some()) {
+        used.extend(indices(input.ty));
+    }
+    inputs.retain_mut(|input| {
+        if let Some(i) = input.default_index {
+            if used.contains(&i) {
+                return false;
             }
-            inputs.push(input);
+            input.ty = symbolic.args.type_at(i as usize);
+            input.forwarding = Some(frame.clone());
+        } else {
+            input.forwarding = frame.outer.clone();
+        }
+        true
+    });
+    frame
+}
+
+fn parent_inputs<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    root: DefId,
+    base: ty::TraitRef<'tcx>,
+    outer: Option<Rc<Forwarding<'tcx>>>,
+) -> Vec<Input<'tcx>> {
+    let mut inputs = trait_arguments(tcx, root, base, None);
+    if inputs.iter().any(|input| input.default_index.is_some()) {
+        let symbolic = template(tcx, base, &inputs);
+        let used = forwarded(tcx, base, &HashSet::new(), &inputs);
+        fill_defaults(base, symbolic, &mut inputs, used, None, outer);
+    } else {
+        for input in &mut inputs {
+            input.forwarding = outer.clone();
         }
     }
     inputs
+}
+
+pub(super) fn bound_arguments<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    id: DefId,
+    supplied: &[Ty<'tcx>],
+    parents: HashSet<DefId>,
+) -> Vec<Input<'tcx>> {
+    let mut inputs = Vec::new();
+    for def in parameters(tcx, id).skip(supplied.len()).flatten() {
+        let ty = tcx.type_of(def).instantiate_identity().skip_norm_wip();
+        let syntax = def.as_local().and_then(|d| tcx.hir_node_by_def_id(d).ty());
+        let mut input = Input::new(ty, syntax);
+        input.default_index = Some(tcx.generics_of(id).param_def_id_to_index[&def]);
+        inputs.push(input);
+    }
+    if inputs.is_empty() && parents.is_empty() {
+        return inputs;
+    }
+    let tr = ty::TraitRef::new_from_args(tcx, id, instantiated(tcx, id, supplied));
+    let root = template(tcx, tr, &inputs);
+    let used = forwarded(tcx, tr, &parents, &inputs);
+    let frame = fill_defaults(tr, root, &mut inputs, used, None, None);
+    if !parents.is_empty() {
+        for parent in ty::elaborate::supertraits(tcx, ty::Binder::dummy(root))
+            .filter(|p| parents.contains(&p.def_id()))
+        {
+            inputs.extend(parent_inputs(
+                tcx,
+                id,
+                parent.skip_binder(),
+                Some(frame.clone()),
+            ));
+        }
+    }
+    inputs
+}
+
+// Leave Self and non-type parameters symbolic. Substitute earlier
+// type arguments only when a bound omits a default.
+fn instantiated<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    id: DefId,
+    supplied: &[Ty<'tcx>],
+) -> ty::GenericArgsRef<'tcx> {
+    let mut types = supplied.iter();
+    ty::GenericArgs::for_item(tcx, id, |param, prior| {
+        if param.index != 0
+            && let ty::GenericParamDefKind::Type { has_default, .. } = param.kind
+        {
+            if let Some(ty) = types.next() {
+                return (*ty).into();
+            }
+            if has_default {
+                return tcx
+                    .type_of(param.def_id)
+                    .instantiate(tcx, prior)
+                    .skip_norm_wip()
+                    .into();
+            }
+        }
+        tcx.mk_param_from_def(param)
+    })
 }

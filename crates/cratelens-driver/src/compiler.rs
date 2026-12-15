@@ -34,6 +34,18 @@ pub(crate) fn conditional(attrs: &[hir::Attribute]) -> bool {
     cfg_attr(attrs) || hir::find_attr!(attrs, CfgTrace(..))
 }
 
+pub(crate) fn substitute<'tcx, T: ty::TypeFoldable<TyCtxt<'tcx>>>(
+    tcx: TyCtxt<'tcx>,
+    value: T,
+    args: ty::GenericArgsRef<'tcx>,
+) -> T {
+    #[cfg(rustc_100)]
+    let binder = ty::EarlyBinder::bind(tcx, value);
+    #[cfg(not(rustc_100))]
+    let binder = ty::EarlyBinder::bind(value);
+    binder.instantiate(tcx, args).skip_norm_wip()
+}
+
 pub(crate) fn alias_id(kind: ty::AliasTyKind<'_>) -> DefId {
     match kind {
         ty::AliasTyKind::Projection { def_id }

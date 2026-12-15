@@ -74,7 +74,8 @@ Each distinct result counts separately. Inherited callbacks count each
 supplied type and each additional input that receives the same argument.
 For example, One<T>: Fn(T, u8) exposes T once through dyn One<T>.
 Two<T>: Fn(T, T) exposes it twice. Fn((T, T)) has one tuple input.
-A forwarded default wrapper counts where it is used.
+A forwarded default wrapper counts where it is used. With
+C<T,U=T,V=fn(T,U)>, C<Input> exposes Input at two callback parameters.
 Ambiguous argument counts can sometimes be resolved by expanding
 aliases locally or separating parameters. Overlapping inherited inputs or
 missing syntax can still prevent exact counts. Simplify aliases that expand past
@@ -208,6 +209,8 @@ Add genuine external entry points via roots = ["app::domain::callback"].
 If macros share a name, an exact root needs a build that identifies the
 same declaration unambiguously. A root and an unused macro may share
 a displayed name across builds. Check their locations or rename one.
+Use app::emit::** as a root only to select all macros named app::emit.
+A forbid or gateway target of app::emit checks every such macro.
 Before deleting candidates inspect execution.usage_roots or, for named
 builds, scenarios.NAME.execution.usage_roots.
 

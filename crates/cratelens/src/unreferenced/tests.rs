@@ -1,5 +1,5 @@
 use super::*;
-use crate::judge::Declaration;
+use crate::judge::{Declaration, Identity};
 
 // Give the small graph fixtures distinct local indices.
 fn index(symbol: &str) -> u32 {

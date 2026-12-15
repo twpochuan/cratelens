@@ -325,3 +325,15 @@ mod private {
             else:
                 subprocess.run(cargo, cwd=top / "client", check=True)
                 assert not check(libroot, 0)["findings"]
+
+        # The module uses its producer even when its only item came from the caller.
+        client.write_text("pub fn run() { demo::visible::ready(); }")
+        for items in ["fn unused() {} pub mod visible { $f }", "pub mod visible { $f } fn unused() {}",
+                      "fn unused() {} mod hidden { pub mod api { $f } } pub use hidden::api as visible;"]:
+            lib.write_text("#![allow(dead_code)] macro_rules! make { ($f:item) => { " + items
+                           + " } } make!(pub fn ready() {});")
+            subprocess.run(cargo, cwd=top / "client", check=True)
+            assert not check(libroot, 0)["findings"]
+        lib.write_text("macro_rules! make { () => { fn unused() {} mod hidden {} } } make!();")
+        unused, = check(libroot, 1)["findings"]
+        assert unused["paths"]["source"] == "demo::make"

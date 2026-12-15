@@ -108,7 +108,30 @@ fn enclosing_body(tcx: TyCtxt<'_>, span: Span) -> Option<HirId> {
 
 // Keep the identifier span for display and waiver keys. A name supplied
 // by the caller can belong to several distinct references in the template.
-pub(crate) fn occurrence_site(tcx: TyCtxt<'_>, id: HirId, kind: &str, span: Span) -> Span {
+pub(crate) fn occurrence_site(
+    tcx: TyCtxt<'_>,
+    id: HirId,
+    kind: &str,
+    span: Span,
+    parameters: &HashMap<HirId, Span>,
+) -> Span {
+    if matches!(kind, "api" | "api_hidden" | "usage_signature") {
+        // An interpolated type can retain the caller's hygiene.
+        let owner = tcx.local_def_id_to_hir_id(id.owner.def_id);
+        let node = parameters
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| tcx.hir_span_with_body(id));
+        for site in [node, tcx.hir_span_with_body(owner)] {
+            if call_chain(site)
+                .skip(1)
+                .any(|s| s.ctxt() == span.ctxt() && s.contains(span))
+            {
+                return site;
+            }
+        }
+        return span;
+    }
     if !span.ctxt().is_root() {
         return span;
     }

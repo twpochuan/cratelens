@@ -24,9 +24,7 @@ fn allowed(patterns: &[String], r: &Reference) -> bool {
         .any(|p| path_matches(p, &r.source_module) || path_matches(p, &r.source))
 }
 fn target(patterns: &[String], r: &Reference) -> bool {
-    patterns
-        .iter()
-        .any(|p| path_matches(p, &r.target) || r.via.iter().any(|v| path_matches(p, v)))
+    patterns.iter().any(|p| r.selected_by(p))
 }
 
 impl BoundaryPolicy {
