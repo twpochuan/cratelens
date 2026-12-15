@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 mod api;
 mod bindings;
 mod bounds;
+mod type_arguments;
 mod visit;
 
 fn source_site(span: Span) -> Option<Span> {

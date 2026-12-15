@@ -1,3 +1,4 @@
+use super::type_arguments::{arguments, object_arguments, parameters};
 use rustc_hir as hir;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::ty::{self, Ty, TyCtxt};
@@ -16,19 +17,13 @@ fn trait_target(tcx: TyCtxt<'_>, id: DefId) -> Option<DefId> {
 
 pub(super) enum Bound<'tcx> {
     Trait(DefId),
-    Type(Ty<'tcx>),
+    Type(Ty<'tcx>, Option<&'tcx hir::Ty<'tcx>>),
 }
 
 // A bound can be lowered to several clauses, or rustc can collapse
 // identical clauses from a repeated macro. Count the written inputs.
-fn arguments<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    args: &hir::GenericArgs<'tcx>,
-) -> impl Iterator<Item = Ty<'tcx>> + use<'tcx> {
-    args.args.iter().filter_map(move |a| match a {
-        hir::GenericArg::Type(ty) => Some(rustc_hir_analysis::lower_ty(tcx, ty.as_unambig_ty())),
-        _ => None,
-    })
+fn lowered<'tcx>(tcx: TyCtxt<'tcx>, ty: &'tcx hir::Ty<'tcx>) -> Bound<'tcx> {
+    Bound::Type(rustc_hir_analysis::lower_ty(tcx, ty), Some(ty))
 }
 
 // Supertraits can supply arguments absent from the named bound. Use
@@ -62,45 +57,37 @@ fn collect<'tcx>(
         if let Some((inputs, output)) = args.paren_sugar_inputs_output() {
             // Fn(A, B) stores both written arguments in a single tuple.
             for ty in inputs.iter().chain([output]) {
-                out.push((b.span(), Bound::Type(rustc_hir_analysis::lower_ty(tcx, ty))));
+                out.push((b.span(), lowered(tcx, ty)));
             }
             continue;
         }
-        let mut supplied = 1; // Self
-        for ty in arguments(tcx, args) {
-            out.push((b.span(), Bound::Type(ty)));
+        let mut supplied = 0;
+        for ty in arguments(args) {
+            out.push((b.span(), lowered(tcx, ty)));
             supplied += 1;
         }
         // Keep implicit inputs symbolic. A default such as Wrap<Self>
         // exposes Wrap without repeating the written subject.
-        for p in tcx
-            .generics_of(id)
-            .own_params
-            .iter()
-            .filter(|p| matches!(p.kind, ty::GenericParamDefKind::Type { .. }))
-            .skip(supplied)
-        {
-            if let ty::GenericParamDefKind::Type {
-                has_default: true, ..
-            } = p.kind
-            {
-                let ty = tcx.type_of(p.def_id).instantiate_identity().skip_norm_wip();
-                out.push((b.span(), Bound::Type(ty)));
-            }
+        for def in parameters(tcx, id).skip(supplied).flatten() {
+            let ty = tcx.type_of(def).instantiate_identity().skip_norm_wip();
+            let syntax = def
+                .as_local()
+                .and_then(|local| tcx.hir_node_by_def_id(local).ty());
+            out.push((b.span(), Bound::Type(ty, syntax)));
         }
         for c in args.constraints {
-            for ty in arguments(tcx, c.gen_args) {
-                out.push((c.span, Bound::Type(ty)));
+            for ty in arguments(c.gen_args) {
+                out.push((c.span, lowered(tcx, ty)));
             }
             for ty in inherited(tcx, id, |base| {
                 tcx.associated_items(base)
                     .find_by_ident_and_kind(tcx, c.ident, ty::AssocTag::Type, base)
                     .is_some()
             }) {
-                out.push((c.span, Bound::Type(ty)));
+                out.push((c.span, Bound::Type(ty, None)));
             }
             if let Some(ty) = c.ty() {
-                out.push((c.span, Bound::Type(rustc_hir_analysis::lower_ty(tcx, ty))));
+                out.push((c.span, lowered(tcx, ty)));
             }
             if let hir::AssocItemConstraintKind::Bound { bounds } = c.kind {
                 collect(tcx, bounds, out);
@@ -117,14 +104,13 @@ pub(super) fn written<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> Vec<(Span, Bo
                 default: Some(ty), ..
             } = param.kind
             {
-                result.push((ty.span, Bound::Type(rustc_hir_analysis::lower_ty(tcx, ty))));
+                result.push((ty.span, lowered(tcx, ty)));
             }
         }
         for p in generics.predicates {
             if let hir::WherePredicateKind::BoundPredicate(bound) = p.kind {
                 if bound.origin == hir::PredicateOrigin::WhereClause {
-                    let ty = rustc_hir_analysis::lower_ty(tcx, bound.bounded_ty);
-                    result.push((bound.bounded_ty.span, Bound::Type(ty)));
+                    result.push((bound.bounded_ty.span, lowered(tcx, bound.bounded_ty)));
                 }
                 collect(tcx, bound.bounds, &mut result);
             }
@@ -159,12 +145,12 @@ fn opaque_bounds(tcx: TyCtxt<'_>, id: DefId) -> Vec<(Span, Bound<'_>)> {
                         bounds.push((span, Bound::Trait(id)));
                     }
                     for ty in t.trait_ref.args.types().skip(1) {
-                        bounds.push((span, Bound::Type(ty)));
+                        bounds.push((span, Bound::Type(ty, None)));
                     }
                 }
                 ty::ClauseKind::Projection(p) => {
                     if let Some(ty) = p.term.as_type() {
-                        bounds.push((span, Bound::Type(ty)));
+                        bounds.push((span, Bound::Type(ty, None)));
                     }
                 }
                 _ => {}
@@ -179,6 +165,7 @@ fn opaque_bounds(tcx: TyCtxt<'_>, id: DefId) -> Vec<(Span, Bound<'_>)> {
 pub(super) fn signature_types<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: Ty<'tcx>,
+    syntax: Option<&'tcx hir::Ty<'tcx>>,
     out: &mut Vec<DefId>,
 ) -> Result<(), &'static str> {
     let mut result = Vec::new();
@@ -186,28 +173,32 @@ pub(super) fn signature_types<'tcx>(
     // A short chain of aliases like B = fn(A, A) can double the work
     // at each level. Charge each scheduled input, including primitives.
     let mut remaining = 4096usize;
-    let mut pending = vec![ty];
+    let mut pending = vec![(ty, syntax)];
     let mut opaque = HashSet::new();
-    while let Some(current) = pending.pop() {
-        let mut schedule = |ty| -> Result<(), &'static str> {
-            remaining = remaining.checked_sub(1)
-                .ok_or("public type expansion exceeded 4096 inputs and results. Simplify nested callback aliases")?;
-            pending.push(ty);
-            Ok(())
-        };
+    while let Some((current, syntax)) = pending.pop() {
         let mut symbols = HashSet::new();
         let mut parts = current.walk();
         while let Some(arg) = parts.next() {
             let Some(part) = arg.as_type() else { continue };
+            let before = pending.len();
+            let mut schedule = |ty, written| -> Result<(), &'static str> {
+                remaining = remaining.checked_sub(1)
+                    .ok_or("public type expansion exceeded 4096 inputs and results. Simplify nested callback aliases")?;
+                pending.push((ty, written));
+                Ok(())
+            };
             let target = match *part.kind() {
                 ty::Adt(adt, _) => adt.did(),
                 ty::Foreign(def) => def,
                 ty::FnPtr(sig, _) => {
                     parts.skip_current_subtree();
+                    // A later sibling can have the same interned wrapper.
+                    // Revisit it only after opening a new signature slot.
+                    parts.visited.clear();
                     sig.skip_binder()
                         .inputs_and_output
                         .iter()
-                        .try_for_each(&mut schedule)?;
+                        .try_for_each(|ty| schedule(ty, syntax))?;
                     continue;
                 }
                 ty::Dynamic(predicates, _) => {
@@ -220,20 +211,23 @@ pub(super) fn signature_types<'tcx>(
                     if tcx.fn_trait_kind_from_def_id(tr.def_id).is_some()
                         && let ty::Tuple(inputs) = tr.args.type_at(0).kind()
                     {
-                        inputs.iter().try_for_each(&mut schedule)?;
+                        inputs.iter().try_for_each(|ty| schedule(ty, syntax))?;
                     } else {
-                        tr.args.types().try_for_each(&mut schedule)?;
+                        object_arguments(tcx, tr, syntax, &mut status, |ty| schedule(ty, syntax))?;
                     }
                     for p in predicates.projection_bounds() {
                         let p = p.skip_binder();
                         let parent = tcx.parent(p.def_id);
                         if tr.def_id != parent {
                             inherited(tcx, tr.def_id, |base| base == parent)
-                                .try_for_each(&mut schedule)?;
+                                .try_for_each(|ty| schedule(ty, syntax))?;
                         }
                         if let Some(ty) = p.term.as_type() {
-                            schedule(ty)?;
+                            schedule(ty, syntax)?;
                         }
+                    }
+                    if pending.len() > before {
+                        parts.visited.clear();
                     }
                     tr.def_id
                 }
@@ -261,7 +255,7 @@ pub(super) fn signature_types<'tcx>(
                     }
                     for (_, bound) in opaque_bounds(tcx, definition) {
                         match bound {
-                            Bound::Type(ty) => schedule(ty)?,
+                            Bound::Type(ty, written) => schedule(ty, written)?,
                             Bound::Trait(id) => result.push(id),
                         }
                     }

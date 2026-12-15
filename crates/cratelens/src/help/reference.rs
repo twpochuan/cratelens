@@ -66,9 +66,13 @@ aliases, re-exports, item bounds and associated types can expose a type.
 A written subject counts once even with several bounds. Defaults
 and lifetime constraints can expose a type. Callback inputs and
 results count separately, including opaque returns, trait objects
-and function pointers. A tuple is one input. If a signature exceeds
-4096 nested inputs and results, simplify the reported callback aliases
-and rerun. An incomplete scan cannot supply a waiver draft.
+and function pointers. A tuple is one input, but each callback in
+it has its own inputs and result. In dyn Pair<T, U=T>, writing both
+arguments counts T twice when U is also T. Omitting U counts T once.
+If rustc has erased the distinction, expand aliases locally and put
+the objects in separate parameters. Simplify aliases that expand past
+4096 nested inputs and results per type. Either gap makes the scan
+INCOMPLETE, even for other rules. Rerun before drafting waivers.
 Bounds written only on an enclosing impl are not yet checked.
 Async and opaque results expose their public constraints. A private
 helper may use it internally. Map it to an application error before return.

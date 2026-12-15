@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 
+import public_callbacks
 import public_routes
 import usage_owners
 
@@ -302,7 +303,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cratelens public bounds ") as tmp:
         public_routes.subjects(Path(tmp), CLI, check)
         public_routes.repeated(Path(tmp) / "macro", CLI, check)
-        public_routes.callbacks(Path(tmp) / "callbacks", CLI, check)
+        public_callbacks.verify(Path(tmp) / "callbacks", CLI, check)
     public_routes.verify(check)
     with tempfile.TemporaryDirectory(prefix="cratelens shadowed macros ") as tmp:
         shadowed_macros(Path(tmp))

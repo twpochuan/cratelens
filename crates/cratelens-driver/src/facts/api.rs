@@ -49,9 +49,17 @@ impl<'tcx> Collector<'_, 'tcx> {
         }
     }
 
-    fn api_type(&mut self, id: HirId, source: &str, ty: Ty<'tcx>, span: Span, kind: &'static str) {
+    fn api_type(
+        &mut self,
+        id: HirId,
+        source: &str,
+        ty: Ty<'tcx>,
+        syntax: Option<&'tcx hir::Ty<'tcx>>,
+        span: Span,
+        kind: &'static str,
+    ) {
         let mut targets = Vec::new();
-        if let Err(reason) = signature_types(self.tcx, ty, &mut targets) {
+        if let Err(reason) = signature_types(self.tcx, ty, syntax, &mut targets) {
             self.api_gap
                 .get_or_insert_with(|| format!("{source}: {reason}"));
         }
@@ -75,15 +83,18 @@ impl<'tcx> Collector<'_, 'tcx> {
             .skip_norm_wip()
             .skip_binder();
         for (ty, parameter) in signature.inputs().iter().zip(sig.decl.inputs) {
-            self.api_type(id, &source, *ty, parameter.span, kind);
+            self.api_type(id, &source, *ty, Some(parameter), parameter.span, kind);
         }
-        self.api_type(
-            id,
-            &source,
-            signature.output(),
-            sig.decl.output.span(),
-            kind,
-        );
+        if let hir::FnRetTy::Return(output) = sig.decl.output {
+            self.api_type(
+                id,
+                &source,
+                signature.output(),
+                Some(output),
+                output.span,
+                kind,
+            );
+        }
     }
 
     fn api_value(&mut self, definition: LocalDefId, id: HirId, span: Span, kind: &'static str) {
@@ -92,7 +103,11 @@ impl<'tcx> Collector<'_, 'tcx> {
             .type_of(definition)
             .instantiate_identity()
             .skip_norm_wip();
-        self.api_type(id, &self.public_name(definition), ty, span, kind);
+        let syntax = match self.tcx.hir_node(id) {
+            hir::Node::Field(field) => Some(field.ty),
+            node => node.ty(),
+        };
+        self.api_type(id, &self.public_name(definition), ty, syntax, span, kind);
     }
 
     fn api_bounds(&mut self, id: HirId, kind: &'static str) {
@@ -100,7 +115,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         for (span, bound) in written(self.tcx, def) {
             let source = self.public_name(def);
             match bound {
-                Bound::Type(ty) => self.api_type(id, &source, ty, span, kind),
+                Bound::Type(ty, syntax) => self.api_type(id, &source, ty, syntax, span, kind),
                 Bound::Trait(target) => self.api_record(id, &source, target, span, kind),
             }
         }
@@ -185,6 +200,9 @@ impl<'tcx> Collector<'_, 'tcx> {
                     .type_of(target)
                     .instantiate_identity()
                     .skip_norm_wip(),
+                target
+                    .as_local()
+                    .and_then(|d| self.tcx.hir_node_by_def_id(d).ty()),
                 span,
                 kind,
             ),
