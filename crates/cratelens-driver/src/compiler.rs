@@ -66,6 +66,15 @@ pub(crate) struct Import<'tcx> {
 }
 
 impl Import<'_> {
+    pub fn inputs(&self) -> impl Iterator<Item = rustc_span::Span> {
+        self.prefix
+            .iter()
+            .copied()
+            .chain(self.path.segments)
+            .map(|s| s.ident.span)
+            .chain(self.alias.map(|a| a.span))
+    }
+
     pub fn label(&self, ns: Option<Namespace>) -> String {
         let name = self.alias.as_ref().map_or("*", |alias| alias.name.as_str());
         let namespace = match ns {
@@ -177,7 +186,10 @@ pub(crate) fn path_scope(
 ) -> Option<HirId> {
     let first = segments.first()?;
     if first.ident.name == kw::PathRoot {
-        let local_root = first.res.opt_def_id().is_some_and(|d| d.is_local());
+        // A 2015 macro in a newer crate can consult the root before
+        // the extern prelude without resolving the :: segment itself.
+        // import_chain still requires the exact selected definition.
+        let local_root = first.ident.span.is_rust_2015();
         segments.remove(0);
         return local_root.then_some(hir::CRATE_HIR_ID);
     }

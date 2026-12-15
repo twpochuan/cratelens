@@ -411,3 +411,32 @@ to=["std::mem::drop"]
     else:
         assert "api::blocked" in resolved["sample::selected"], resolved
         assert matched == ["sample::selected"], matched
+
+    # Pure glob chains preserve the spelling. Never use the name after
+    # a rename to select an earlier glob sibling.
+    (ws / "api/src/lib.rs").write_text("pub use std::mem::*;")
+    (ws / "store/src/lib.rs").write_text("pub use api::*; pub use api::forget as renamed;")
+    (ws / "sample/src/lib.rs").write_text("""
+pub fn wild() { store::drop(0); }
+pub fn renamed() { store::renamed(1); }
+""")
+    report = check(ws, """
+[[rules.forbid]]
+id="resolved"
+from="sample::**"
+to=["core::mem::drop", "core::mem::forget"]
+[[rules.forbid]]
+id="spelling"
+from="sample::**"
+to=["std::mem::drop", "std::mem::renamed", "api::renamed"]
+""", 1)
+    calls = [f for f in report["findings"] if f["kind"] == "call"]
+    assert sorted(f["target"] for f in calls if f["rule"] == "resolved") == [
+        "core::mem::drop", "core::mem::forget"
+    ], calls
+    hits = [f["source"] for f in calls if f["rule"] == "spelling"]
+    assert hits in ([], ["sample::wild"]), hits
+    if report["execution"]["compiler"]["release"] != "1.97.1":
+        assert hits == ["sample::wild"], calls
+        wild, = [f for f in calls if f["rule"] == "spelling"]
+        assert {"std::mem::drop", "api::drop", "store::drop"} <= set(wild["via"]), wild

@@ -95,10 +95,14 @@ impl<'tcx> Collector<'_, 'tcx> {
         // Some rustc versions retain named links beyond the first crate.
         // Use those exact IDs even if an intermediate crate was not scanned.
         // A later glob needs an earlier spelling that a rename can erase.
-        for (index, &link) in child.reexport_chain.iter().enumerate() {
+        let mut same_name = true;
+        for &link in &child.reexport_chain {
             match link {
-                Reexport::Single(id) => links.push((self.binding_key(id, ns), tail.to_owned())),
-                Reexport::Glob(id) if index == 0 => {
+                Reexport::Single(id) => {
+                    links.push((self.binding_key(id, ns), tail.to_owned()));
+                    same_name = false;
+                }
+                Reexport::Glob(id) if same_name => {
                     links.push((
                         self.binding_key(id, Some(Namespace::TypeNS)),
                         format!("::{name}{tail}"),
@@ -108,7 +112,7 @@ impl<'tcx> Collector<'_, 'tcx> {
                         tail.to_owned(),
                     ));
                 }
-                _ => {}
+                _ => same_name = false,
             }
         }
         links
@@ -221,10 +225,6 @@ impl<'tcx> Collector<'_, 'tcx> {
             .flat_map(|scope| self.import_chain(scope, first.ident.name, first_def))
             .map(|import| (import, first.ident.name, first_def, suffix.clone()))
             .collect();
-        if scope == Some(hir::CRATE_HIR_ID) && !imports.is_empty() {
-            let krate = self.tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE);
-            via.push(format!("{krate}::{}{suffix}", first.ident.name));
-        }
         if imports.is_empty()
             && scope == Some(id)
             && let Some(binding) = self.prelude_bindings.get(&(first.ident.name, first_def))
@@ -276,6 +276,12 @@ impl<'tcx> Collector<'_, 'tcx> {
                 ..
             }) = compiler::imported(self.tcx, import, &mut self.import_leaves)
             {
+                // An unqualified name can denote the same module use as
+                // self::name. Block bindings have no module path.
+                if self.tcx.def_kind(self.tcx.parent(id.owner.to_def_id())) == DefKind::Mod {
+                    let module = definition_path(self.tcx, self.tcx.parent_module(id).to_def_id());
+                    via.push(format!("{module}::{name}{suffix}"));
+                }
                 if alias.is_none() {
                     for module in imported
                         .res
@@ -394,10 +400,12 @@ impl<'tcx> Collector<'_, 'tcx> {
             let mut links = Vec::new();
             let paths = self.provenance(&selected, prefix, id, &mut HashSet::new(), &mut links);
             if let Some(public) = public {
-                let alias = public.alias.filter(|a| a.name != kw::Underscore).map(|a| {
-                    let module = self.tcx.parent_module(id).to_def_id();
-                    format!("{}::{}", definition_path(self.tcx, module), a.name)
-                });
+                let module = definition_path(self.tcx, self.tcx.parent_module(id).to_def_id());
+                let alias = match public.alias {
+                    Some(a) if a.name == kw::Underscore => None,
+                    Some(a) => Some(format!("{module}::{}", a.name)),
+                    None => Some(module), // The consumer appends the selected glob member.
+                };
                 exports.push(Export {
                     key: self.binding_key(public.def.to_def_id(), res.ns()),
                     paths: paths
@@ -424,17 +432,14 @@ impl<'tcx> Collector<'_, 'tcx> {
             upstream.dedup();
             reference.upstream = upstream;
             reference.import_leaf = leaf.map(|leaf| {
-                // Two cfg_attr iterations can supply the same alias at
-                // different input positions. Never put positions in waivers.
-                let label = leaf.label(path.res.ns());
-                let pos = leaf
-                    .alias
-                    .filter(|a| !a.span.is_dummy())
-                    .and_then(|a| self.paths.location(self.tcx.sess.source_map(), a.span));
-                match pos {
-                    Some((file, line, col)) => format!("{label} {file}:{line}:{col}"),
-                    None => label,
-                }
+                // A shared terminal or alias alone cannot distinguish
+                // repetitions that substitute different module prefixes.
+                let inputs: Vec<_> = leaf
+                    .inputs()
+                    .filter(|s| !s.is_dummy())
+                    .filter_map(|s| self.paths.location(self.tcx.sess.source_map(), s))
+                    .collect();
+                format!("{} {inputs:?}", leaf.label(path.res.ns()))
             });
             reference.exports = exports;
         }

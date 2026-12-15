@@ -306,6 +306,7 @@ def local_macro_waiver(top):
                 substituted_calls(ws, policy, verify)
     import_counts.repeated_imports(ws, CLI, run)
     import_counts.shared_routes(top / "routes", CLI, run)
+    import_counts.alternating_routes(top / "prefix", CLI, run)
     macro_occurrences.verify(ws, CLI, run)
     macro_controls.external_cycles(top / "line endings", CLI, run)
 

@@ -127,11 +127,9 @@ impl<'tcx> Collector<'_, 'tcx> {
         // An export can be a private intermediate hop to a different
         // public alias. Only a public destination exposes this leaf.
         let destination = self.tcx.parent_module(id).to_local_def_id();
-        let kind = self
-            .tcx
-            .effective_visibilities(())
-            .is_exported(destination)
-            .then_some(kind);
+        if !self.tcx.effective_visibilities(()).is_exported(destination) {
+            return;
+        }
         let module = definition_path(self.tcx, destination.to_def_id());
         for res in path.res.present_items() {
             let Some(target) = res.opt_def_id() else {
@@ -173,10 +171,9 @@ impl<'tcx> Collector<'_, 'tcx> {
         source: String,
         target: DefId,
         span: Span,
-        kind: Option<&'static str>,
+        kind: &'static str,
     ) {
         self.api_record(id, &source, target, span, "usage_export");
-        let Some(kind) = kind else { return };
         match self.tcx.def_kind(target) {
             DefKind::Struct
             | DefKind::Union

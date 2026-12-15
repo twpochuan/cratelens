@@ -33,7 +33,12 @@ direct export contributes the visibility and location of a public alias.
 Match shared calls through different facades before merging path evidence.
 Compare crate-relative Rust 2015 imports with newer absolute and relative
 paths. Check public aliases through private intermediate modules separately
-from the modules that are themselves re-exported.
+from the modules that are themselves re-exported. Only the exposed
+members of a private import become public roots. Compare a bare module
+alias with a shadowing block import and a 2015 macro using an absolute
+path inside a newer crate. Alternate two restricted imports between test
+and ordinary units. Repeating the same module argument at a second input
+location must spend a second slot even under a shared terminal name.
 
 Compare an override with a default method and concrete calls with generic and dynamic dispatch. Retain the declaration when the implementation is unknown. Check that taking a function value contributes a reference. Include a higher-ranked function pointer, a tuple constructor, foreign declarations and calls, named associated constants and anonymous constants.
 

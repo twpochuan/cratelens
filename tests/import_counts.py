@@ -91,6 +91,7 @@ scope="owner"
 [modules.macro_waiver]
 allow_internal={""=[],api=[],facade=["api"]}
 """)
+    unwaived = policy.read_text()
     code = ws / "src/lib.rs"
     code.write_text(source)
     policy.write_text(run([cli, "init"], ws))
@@ -146,4 +147,67 @@ allow_internal={""=[],api=[],facade=["api"]}
         assert (reverse["observed"], reverse["allowed"], reverse["open"]) == (1, 1, 0), reverse
         assert change["before"] == {"observed": 2, "allowed": 2, "open": 0}, change
         assert change["after"] == {"observed": 3, "allowed": 2, "open": 1}, change
+    # Each module prefix comes from a distinct input, even when both
+    # prefixes name the same module. The literal alias supplies no evidence.
+    guarded = source.replace("macro_rules! local { ($t:ident) => { use crate::api::{$t as _}; }; }",
+        """pub use crate::api as alt;
+macro_rules! local { ($($skip:meta => $p:ident),+) => {
+    $(#[cfg_attr($skip, cfg(any()))] use crate::$p::{Ticket as _};)+
+}; }""")
+    policy.write_text(unwaived)
+    code.write_text(guarded.replace("local!(Ticket)", "local!(any()=>api)"))
+    policy.write_text(run([cli, "init"], ws))
+    assert json.loads(run(command, ws))["verdict"] == "PASS"
+    for other in ("api", "alt"):
+        code.write_text(guarded.replace("local!(Ticket)", "local!(test=>api, not(test)=>" + other + ")"))
+        result = json.loads(run(command, ws, 1))
+        assert not result["coverage"]["gaps"], result
+        for rule in ("export", "gate", "modules", "owners"):
+            row, = [w for w in result["waiver_counts"] if w["rule"] == rule and (
+                w["key"]["kind"] == "import" and w["key"]["source"].endswith("::body")
+                or w["key"]["source"] == "macro_waiver::facade" and w["key"]["target"] == "macro_waiver::api"
+            )]
+            n = 3 if rule in ("modules", "owners") else 2
+            assert (row["observed"], row["allowed"], row["open"]) == (n, n - 1, 1), row
     policy.unlink()
+
+
+def alternating_routes(ws, cli, run):
+    # Both leaves expand at the same terminal token. Exactly one takes
+    # the restricted route in each build, but it is a different leaf.
+    (ws / "src").mkdir(parents=True)
+    (ws / "Cargo.toml").write_text('[package]\nname="zz"\nversion="0.1.0"\nedition="2021"\n')
+    policy = ws / "cratelens.toml"
+    policy.write_text("""version=1
+[[rules.forbid]]
+id="deny"
+from="zz::inner::**"
+to=["std::mem::drop"]
+[[rules.gateway]]
+id="guard"
+targets=["std::mem::drop"]
+only_from=["zz::y","zz::z"]
+""")
+    source = """pub mod y {
+    #[cfg(test)] pub use std::mem::drop;
+    #[cfg(not(test))] pub use core::mem::drop;
+}
+pub mod z {
+    #[cfg(test)] pub use core::mem::drop;
+    #[cfg(not(test))] pub use std::mem::drop;
+}
+macro_rules! grab { ($t:ident, $($p:ident),+) => { $(use crate::$p::{$t as _};)+ } }
+pub mod inner { pub fn run() { grab!(drop, y); } }
+"""
+    code = ws / "src/lib.rs"
+    code.write_text(source)
+    policy.write_text(run([cli, "init"], ws))
+    command = [cli, "check", "--strict-waivers", "--format", "json"]
+    assert json.loads(run(command, ws))["verdict"] == "PASS"
+    for spelling in ("{$t as _}", "$t as _"):
+        code.write_text(source.replace("drop, y", "drop, y, z").replace("{$t as _}", spelling))
+        doc = json.loads(run(command, ws, 1))
+        assert not doc["coverage"]["gaps"], doc
+        assert {(r["rule"], r["observed"], r["allowed"], r["open"]) for r in doc["waiver_counts"]} == {
+            ("deny", 2, 1, 1), ("guard", 2, 1, 1)
+        }, doc

@@ -191,9 +191,33 @@ def derive_and_test_usage(ws):
     assert all(f["severity"] == "error" for f in dead.values())
 
 
+def forwarded_glob(ws):
+    (ws / "Cargo.toml").write_text('[workspace]\nmembers=["api","gate"]\nresolver="3"\n')
+    for name, extra in [("api", "publish=false"), ("gate", '[dependencies]\napi={path="../api"}')]:
+        (ws / name / "src").mkdir(parents=True)
+        (ws / name / "Cargo.toml").write_text(
+            f'[package]\nname="{name}"\nversion="0.1.0"\nedition="2021"\n{extra}\n')
+    (ws / "api/src/lib.rs").write_text("pub fn used() {} pub fn unused() {}")
+    (ws / "cratelens.toml").write_text(
+        'version=1\n[[rules.unreferenced]]\nfrom="api::**"\ninclude_tests=false\nseverity="error"\n')
+    for code, expected in [
+        ("mod hidden { pub use api::*; } pub use hidden::used;", {"api::unused"}),
+        ("mod hidden { pub use api::*; }", {"api::unused", "api::used"}),
+        ("mod hidden { pub use api::*; } pub use hidden::*;", set()),
+        ("mod outer { pub mod inner { pub use api::*; } } pub use outer::inner;", set()),
+    ]:
+        (ws / "gate/src/lib.rs").write_text(code)
+        report = check(ws, int(bool(expected)), "--strict-waivers")
+        assert not report["coverage"]["gaps"] and usage_findings(report).keys() == expected, report
+        roots = report["execution"]["usage_roots"]["unreferenced"]
+        assert not expected.intersection(roots), roots
+
+
 def main():
     os.environ.setdefault("RUSTUP_TOOLCHAIN", subprocess.check_output(
         ["rustup", "show", "active-toolchain"], cwd=ROOT, encoding="utf-8").split()[0])
+    with tempfile.TemporaryDirectory(prefix="cratelens reexports ") as tmp:
+        forwarded_glob(Path(tmp))
     with tempfile.TemporaryDirectory(prefix="cratelens usage ") as tmp:
         ws = Path(tmp) / "workspace"
         shutil.copytree(ROOT / "tests/corpus/usage", ws, ignore=shutil.ignore_patterns("target"))
