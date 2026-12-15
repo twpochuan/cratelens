@@ -1,3 +1,4 @@
+mod consistency;
 mod input;
 mod render;
 pub(crate) use render::markdown;
@@ -107,31 +108,8 @@ fn count(i: &Input, id: &Identity) -> ((u64, u64, u64), bool) {
     if let Some((_, allowed)) = i.unavailable.get(id) {
         return ((0, *allowed, 0), true);
     }
-    let (rule, scenario, key) = id;
-    let declaration = |name: &str| {
-        i.declared_waivers
-            .get(&json!([rule, name, key]).to_string())
-            .and_then(|w| w["count"].as_u64())
-    };
-    let signature = i
-        .evidence
-        .get(scenario)
-        .and_then(|r| r["signature"].as_str());
-    let named = declaration(scenario);
-    let alias = signature.filter(|s| s != scenario).and_then(declaration);
-    // An early failure can leave a named build without its concrete
-    // signature. That can hide an older allowance for this key only.
-    let unresolved = signature.is_none()
-        && !scenario.contains(";target=")
-        && i.declared_waivers.values().any(|w| {
-            w["rule"] == rule.as_str()
-                && w["scenario"]
-                    .as_str()
-                    .is_some_and(|s| s.contains(";target="))
-                && w["key"] == json!(key)
-        });
-    let known = i.waivers_known && !unresolved && !(named.is_some() && alias.is_some());
-    ((0, named.or(alias).unwrap_or_default(), 0), known)
+    let allowance = i.declared(id);
+    ((0, allowance.unwrap_or_default(), 0), allowance.is_some())
 }
 
 fn retained(a: &Input, b: &Input, rule: &str, scenario: &str) -> bool {
@@ -188,8 +166,8 @@ pub(crate) fn changes(
     head: &Value,
     expected_base_sha: Option<&str>,
 ) -> Result<Value, String> {
-    let a = input::parse(base)?;
-    let b = input::parse(head)?;
+    let a = consistency::read(base).map_err(|e| format!("base report: {e}"))?;
+    let b = consistency::read(head).map_err(|e| format!("head report: {e}"))?;
     if let Some(expected) = expected_base_sha
         && (!matches!(expected.len(), 40 | 64)
             || !expected.bytes().all(|c| c.is_ascii_hexdigit())

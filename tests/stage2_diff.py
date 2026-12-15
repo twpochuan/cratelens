@@ -141,6 +141,15 @@ def failed_policy(ws):
     renamed, _ = failure("renamed", "--scenario", "missing")
     policy.write_text("version=1\n")
     none, _ = failure("none", "--scenario", "missing")
+    # An older producer attached the empty snapshot before setting gating.
+    legacy = json.loads(none.read_bytes())
+    legacy["gating"] = False
+    old = ws / "early-error.json"
+    old.write_text(json.dumps(legacy))
+    for before, after in [(old, baseline), (baseline, old)]:
+        delta = compare(before, after)
+        assert not delta["policy_history_complete"] and not delta["rules"]
+        assert (delta["base_configuration_errors"] or delta["configuration_errors"]) == ["unknown scenario missing"]
     for path in [renamed, none]:
         for before, after in [(baseline, path), (path, baseline)]:
             comparison = compare(before, after)
@@ -275,6 +284,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         offline = Path(tmp)
         failed_policy(offline / "errors")
+        comparison_controls.integrity(offline / "integrity", run, POLICY, SRC)
         comparison_controls.profile_witnesses(offline / "profiles", run, POLICY)
         comparison_controls.preview(offline / "preview", run, POLICY, SRC)
         comparison_controls.cycle_bundle(offline / "cycles", run)

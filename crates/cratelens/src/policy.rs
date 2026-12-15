@@ -185,15 +185,8 @@ impl Policy {
         &mut self,
         cfg: &BTreeSet<String>,
     ) -> (waivers::ExcludedTargets, Vec<Diagnostic>) {
-        // An explicit std OS namespace has a known target-family restriction.
-        let excluded = |p: &str| {
-            let parts: Vec<_> = p.split("::").take(3).collect();
-            match parts.as_slice() {
-                ["std", "os", "windows"] => !cfg.contains("windows"),
-                ["std", "os", "unix"] => !cfg.contains("unix"),
-                _ => false,
-            }
-        };
+        let excluded =
+            |p: &str| crate::judge::target_family(p).is_some_and(|family| !cfg.contains(family));
         let mut skipped = waivers::ExcludedTargets::new();
         let mut exclusions = Vec::new();
         let mut keep = |id: &str, patterns: &mut Vec<String>| {
