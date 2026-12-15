@@ -170,6 +170,18 @@ def verdicts(ws, validator):
     policy()
     no_compiler = {**os.environ, "RUSTC": str(ws / "absent-rustc")}
     gap("toolchain_mismatch", "rustc", env=no_compiler)
+    policy('[coverage]\nrequired_files=["src/lib.rs"]\n')
+    assert "Coverage only" in check(ws, "text", 0)
+    policy('[manifest]\n')
+    folder = ws / "warning"
+    assert "Warnings: 1." in check(ws, "text", 0, "--report-dir", folder)
+    assert "Some rules permit every candidate" in (folder / "cratelens.md").read_text(encoding="utf-8")
+    report = json.loads((folder / "cratelens.sarif").read_bytes())
+    validator.validate(report)
+    sarif, = report["runs"]
+    assert sarif["properties"]["ruleIds"] == ["manifest"]
+    notice, = sarif["invocations"][0]["toolExecutionNotifications"]
+    assert notice["level"] == "note" and "Warnings: 1." in notice["message"]["text"]
     policy('[modules.cases]\nallow_internal={left=["right"],right=["left"]}\n')
     r = check(ws, "json", 3, env=no_compiler)
     assert (r["verdict"], r["exit_code"]) == ("CONFIG_ERROR", 3)
@@ -183,7 +195,8 @@ def verdicts(ws, validator):
     policy(f'[[rules.forbid]]\nid="platform"\nfrom="{source}"\nto=["{target}"]\n'
            f'[[waivers]]\nrule="platform"\nscenario="{scenario}"\ncount=1\n'
            f'key={{source="{source}",target="{target}",kind="call",origin="source"}}\n')
-    excluded = check(ws, "json", 0, "--strict-waivers")
+    excluded = check(ws, "json", 0, "--strict-waivers", "--report-dir", ws / "excluded")
+    assert "Exclusions: 1." in (ws / "excluded/cratelens.md").read_text(encoding="utf-8")
     assert excluded["verdict"] == "PASS" and not excluded["findings"] and not excluded["coverage"]["gaps"]
     exclusion, = excluded["coverage"]["exclusions"]
     assert exclusion["code"] == "not-applicable-on-host" and target in exclusion["detail"], excluded

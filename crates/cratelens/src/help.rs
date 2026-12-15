@@ -16,10 +16,12 @@ Usage: cratelens <command> [options]
 
 Start at the Cargo workspace root
   cratelens doctor    Verify the compiler and driver installation.
-  cratelens check     Find violations and see which builds were checked.
+  cratelens check --config cratelens.toml    Require the project policy.
 
-Before editing a configured project, save a baseline with
-'cratelens check --report-dir target/before'. See 'cratelens help diff'.
+For a first look without a policy, use 'cratelens check'. Before editing a
+configured project, save a baseline in a fresh directory
+  cratelens check --config cratelens.toml --report-dir target/before
+See 'cratelens help diff'.
 
 OBSERVED (0) means no policy was applied. Check for cratelens.toml or use
 'cratelens init --help' to start one. PASS (0) allows warnings.
@@ -49,8 +51,9 @@ const CHECK: &str = "Find references that violate your project's rules.
 
 Usage: cratelens check [options]
 
-  cratelens check
   cratelens check --config cratelens.toml --strict-waivers --format json
+
+For discovery, run 'cratelens check' without --config.
 
 Separate flags and values with spaces. Use --profile release, for example.
 
@@ -89,7 +92,7 @@ Reports
 
 Exit codes and next steps
   0  OBSERVED      No policy applied. See 'cratelens help init'.
-  0  PASS          No blocking findings in scope. Warnings can remain.
+  0  PASS          No open errors in scope. Review warnings and waivers.
   1  VIOLATION     Follow the reported location and rule. Fix and recheck.
   2  INCOMPLETE    Resolve coverage gaps and rerun. Keep confirmed findings.
   3  CONFIG_ERROR  Correct the options, policy or comparison input.
@@ -160,7 +163,11 @@ const DIFF: &str = "Compare two saved check reports offline. No workspace or com
 Usage: cratelens diff BASE.json HEAD.json [--format markdown|json]
 
 Use the earlier JSON report first. Review policy, waiver and coverage
-changes. A lower count marked coverage_changed cannot confirm a fix.
+changes. Neither --base nor --strict-waivers rejects a newly granted
+allowance. To forbid increases, require complete policy history and
+compare each waivers row's before and after count (missing means zero).
+Review an initial adoption separately. Protect the baseline and the policy.
+A lower count marked coverage_changed cannot confirm a fix.
 Even evidence_changed can mean a call moved behind an inactive cfg.
 Inspect that edit and rerun the relevant builds with the same policy.
 
@@ -174,12 +181,12 @@ finding_index to find the complete path in the corresponding report.
   (40 or 64 hexadecimal characters). Git HEAD alone cannot identify edits.
 
 Save a baseline before editing, then a second report after editing
-  cratelens check --report-dir target/before
-  cratelens check --report-dir target/after
+  cratelens check --config cratelens.toml --report-dir target/before
+  cratelens check --config cratelens.toml --report-dir target/after
   cratelens diff target/before/cratelens.json target/after/cratelens.json
 
 To compare while checking your edits and keep the current check's exit code
-  cratelens check --base target/before/cratelens.json
+  cratelens check --config cratelens.toml --base target/before/cratelens.json
 
 Exit 0 means the comparison completed, even if a check failed. Exit 3 means
 invalid arguments, invalid or unreadable reports or a base identity mismatch.
@@ -204,9 +211,9 @@ If the driver cannot load or the compiler does not match
 
   rustup toolchain install 1.97.1 --component rustc-dev,llvm-tools-preview
   rustup run 1.97.1 cratelens doctor
-  rustup run 1.97.1 cratelens check
+  rustup run 1.97.1 cratelens check --config cratelens.toml
 
-Exit 0 means the installation or probe worked. Run 'cratelens check' to
+Exit 0 means the installation or probe worked. Use the check above to
 analyze your workspace. Exit 2 means setup or probe failure. Exit 3 means
 invalid arguments.";
 

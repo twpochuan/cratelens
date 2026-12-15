@@ -69,6 +69,9 @@ def scenario_matrix(ws):
         assert selected["verdict"] == "PASS"
     assert list(report(ws, 0, "--scenario", "release")["scenarios"]) == ["release"]
     assert list(report(ws, 0, "--scenario", "release", "--scenario", "dev")["scenarios"]) == ["dev", "release"]
+    for count, flags in [(0, ["--profile", "release"]), (1, ["--scenario", "release"])]:
+        partial = run([CLI, "check", "--config", "cratelens.toml", "--format", "markdown", *flags], ws)
+        assert f"Selected {count} of 2 named scenarios" in partial, partial
     scalar = report(ws, 0, "--profile", "release")
     assert not scalar["scenarios"] and scalar["execution"]["configuration"]["profile"] == "release"
     for flags in [("--scenario", "missing"), ("--scenario", "dev", "--target", "target"),
@@ -82,10 +85,14 @@ def scenario_matrix(ws):
     assert findings and all(f["scenario"] == "dev" and f["location"]["line"] == 4 for f in findings)
     assert decision["scenarios"]["release"]["verdict"] == "PASS"
     assert decision["scenarios"]["dev"]["verdict"] == "VIOLATION"
+    selected = run([CLI, "check", "--config", "cratelens.toml", "--scenario", "release"], ws)
+    assert selected.startswith("PASS\n") and "Selected 1 of 2 named scenarios" in selected
     md = (bundle / "cratelens.md").read_text(encoding="utf-8")
     assert "Scenario dev" in md and "Scenario `release`" in md
     sarif, = json.loads((bundle / "cratelens.sarif").read_bytes())["runs"]
     assert sarif["properties"]["scenarios"] == decision["scenarios"]
+    assert sarif["properties"]["configuredScenarios"] == decision["policy_snapshot"]["scenarios"]
+    assert sarif["properties"]["requiredFiles"] == decision["policy_snapshot"]["coverage"]
     assert [r["properties"]["scenario"] for r in sarif["results"]] == ["dev"] * len(findings)
     assert "outside-scenario" not in {w["status"] for w in decision["waiver_counts"]}
     baseline = ws / "base.json"

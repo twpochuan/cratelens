@@ -17,6 +17,26 @@ def compare(ws, run, left, right, label="json"):
     return json.loads(output) if label == "json" else output
 
 
+def allowance_guard():
+    guide = (Path(__file__).resolve().parents[1] / "docs/CHECKING.md").read_text(encoding="utf-8")
+    example = {}
+    exec(guide.split("```python\n")[1].split("\n```")[0], example)
+    return example["require_no_increase"]
+
+
+def allowance_example(ws, run, original, one, two):
+    check = allowance_guard()
+    for before, after in [(one, one), (two, one), (two, original)]:
+        check(compare(ws, run, before, after))
+    for before, after in [(original, one), (one, two)]:
+        try:
+            check(compare(ws, run, before, after))
+        except ValueError as error:
+            assert "increased allowance" in str(error)
+        else:
+            raise AssertionError("The example accepted an increase")
+
+
 def failures(ws, run, current, failed):
     # Simulate an early schema 1 return with no allowance inventory.
     for code in [2, 3]:

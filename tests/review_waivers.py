@@ -12,14 +12,16 @@ def reviewed(draft):
     proposals = False
     count = None
     for line in draft.removesuffix("\n").split("\n"):
+        marker = line.removesuffix("\r")
         if proposals:
-            assert not line or line.startswith("#"), line
+            assert not marker or line.startswith("#"), line
             result.append(line[1:].removeprefix(" "))
             continue
-        if line.startswith("#") or (count and line == "count = " + count[0]):
+        increase = count and marker == "count = " + count[0]
+        if line.startswith("#") or increase:
             # A multiline rule ID can contain both marker and count lines.
             try:
-                tomllib.loads("\n".join(result))
+                tomllib.loads("\n".join(result) + "\n")
             except tomllib.TOMLDecodeError:
                 result.append(line)
                 continue
@@ -27,8 +29,8 @@ def reviewed(draft):
             proposals = True
         elif line.startswith("# Review before increasing"):
             count = re.search(r"from (\d+) to (\d+)\.", line).groups()
-        elif count and line == "count = " + count[0]:
-            result.append("count = " + count[1])
+        elif increase:
+            result.append(line.replace(count[0], count[1]))
             count = None
         else:
             result.append(line)
@@ -73,6 +75,8 @@ def verify(ws, cli, run):
     assert json.loads(run(command, ws))["verdict"] == "PASS"
     code.write_text(program.replace("blocked();", "blocked(); blocked(); other();"))
     mixed = proposed("new=1, increases=1")
+    for converted in (mixed, mixed.replace("\n", "\r\n"), mixed.replace("count = 1\n", "count = 1\r\n")):
+        assert [w["count"] for w in tomllib.loads(reviewed(converted))["waivers"]] == [2, 1]
     assert tomllib.loads(mixed) == tomllib.loads(accepted)
     report = json.loads(run(command, ws, 1))
     assert {(r["observed"], r["allowed"], r["open"]) for r in report["waiver_counts"]} == {

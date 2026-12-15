@@ -39,10 +39,12 @@ def first_use(ws):
     source.write_text(clean)
     observed = run(ws, "check", status=0)
     assert observed.startswith("OBSERVED\n") and "cratelens init --help" in observed
+    assert "--config cratelens.toml" in observed
+    assert "CONFIG_ERROR" in run(ws, "check", "--config", "cratelens.toml", status=3)
     draft = ws / "cratelens.draft.toml"
     draft.write_text("version = 1\n")
     empty = run(ws, "check", "--config", draft, status=0)
-    assert empty.startswith("PASS\n") and "no rule IDs" in empty
+    assert empty.startswith("PASS\n") and "No rules or required files" in empty
     draft.write_text("version = 1\nunknown = true\n")
     assert "cratelens help config" in run(ws, "check", "--config", draft, status=3)
     draft.unlink()
@@ -137,6 +139,15 @@ def failed_policy(ws):
         for change in [compare(baseline, saved), compare(saved, baseline)]:
             assert change["policy_history_complete"] and not change["rules"] and not change["waivers"]
             assert {r["change"] for r in change["counts"]} == {"coverage_changed"}
+        check = comparison_controls.allowance_guard()
+        for rejected in (saved, observed):
+            for change in (compare(baseline, rejected), compare(rejected, baseline)):
+                try:
+                    check(change)
+                except ValueError as error:
+                    assert "complete gated reports" in str(error)
+                else:
+                    raise AssertionError("The example accepted a failed or ungated report")
     comparison_controls.failures(ws, run, expected, result)
     policy.write_text(POLICY.replace('"store"', '"other"'))
     renamed, _ = failure("renamed", "--scenario", "missing")
@@ -351,6 +362,8 @@ def main():
         assert probe(0, "waived")["waivers"][0]["change"] == "added"
         summary = run(offline, "diff", base, head, status=0)
         assert "Waivers with changes: 1" in summary[:8000] and "VIOLATION → PASS" in summary[:8000]
+        assert "New or increased waiver allowances: 1" in summary
+        assert "1 observed, 1 waived, 0 open" in run(w, "check", "--strict-waivers", status=0)
         waived = json.loads(head.read_text(encoding="utf-8"))
         # Fewer references, but one more open violation. Classification
         # alone cannot tell a reviewer which direction the open count moved.
@@ -358,9 +371,14 @@ def main():
         cfg.write_text(cfg.read_text().replace("count=1", "count=2"))
         covered = json.loads(run(w, "check", "--format", "json", status=0))
         assert covered["waiver_counts"][0]["observed"] == 2
+        increased = run(w, "check", "--base", head, "--format", "markdown", status=0)
+        assert "New or increased waiver allowances: 1" in increased
+        assert "2 observed, 2 waived, 0 open" in increased.split("## New or increased findings")[0]
+        comparison_controls.allowance_example(offline, run, orig, waived, covered)
         base.write_text(json.dumps(covered))
         head.write_text(json.dumps(orig))
         paired = run(offline, "diff", base, head, status=0)
+        assert "New or increased waiver allowances" not in paired
         increases = paired.split("## New or increased findings")[1].split("## Other")[0]
         assert "open 0 → 1, observed 2 → 1, allowed 2 → 0" in increases, paired
         assert "Representative head evidence" in increases and "code_fix" not in paired

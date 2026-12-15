@@ -229,6 +229,62 @@ impl Default for Report {
 }
 
 impl Report {
+    // Count uses of allowances, not declarations. A shared allowance can
+    // cover observations in more than one selected scenario.
+    pub(crate) fn policy_notice(&self) -> Option<String> {
+        if self.verdict == "OBSERVED" {
+            return Some("No policy applied. Use --config cratelens.toml to require one or see 'cratelens init --help'.".into());
+        }
+        if !matches!(self.verdict, "PASS" | "VIOLATION") {
+            return None;
+        }
+        let snapshot = self.policy_snapshot.as_ref()?;
+        let required = snapshot["coverage"].as_array().map_or(0, Vec::len);
+        let declared = snapshot["scenarios"].as_object().map_or(0, |s| s.len());
+        let warnings = self
+            .findings
+            .iter()
+            .filter(|f| f.severity == Severity::Warning)
+            .count();
+        let observed: usize = self.waiver_counts.iter().map(|w| w.observed).sum();
+        let open: usize = self.waiver_counts.iter().map(|w| w.open).sum();
+        let waived = observed - open;
+        let exclusions = self.coverage.exclusions.len();
+        let rules = self.rule_ids.len();
+        let mut notice = if rules == 0 && required == 0 {
+            "No rules or required files. See 'cratelens help rules' before relying on this check."
+                .to_owned()
+        } else if rules == 0 {
+            format!("Coverage only. No rule IDs. Required files: {required}.")
+        } else {
+            format!("Configured rule IDs: {rules}. Required files: {required}.")
+        };
+        if warnings > 0 {
+            notice.push_str(&format!(" Warnings: {warnings}."));
+        }
+        if exclusions > 0 {
+            notice.push_str(&format!(" Exclusions: {exclusions}."));
+        }
+        if observed != 0 {
+            notice.push_str(&format!(
+                " Counted occurrences across builds: {observed} observed, {waived} waived, {open} open."
+            ));
+        }
+        if self.findings.iter().any(|f| f.kind == "vacuous_rule") {
+            notice.push_str(" Some rules permit every candidate.");
+        }
+        if self.findings.iter().any(|f| f.kind == "rule_target_absent") {
+            notice.push_str(" Some targets were absent from this selection.");
+        }
+        if declared > self.scenarios.len() {
+            notice.push_str(&format!(
+                " Selected {} of {declared} named scenarios. Omit build options to run all.",
+                self.scenarios.len()
+            ));
+        }
+        Some(notice)
+    }
+
     pub(crate) fn add_scenario(&mut self, name: String, mut run: Report) {
         run.finish();
         let tagged = |entry: &Diagnostic| Diagnostic {

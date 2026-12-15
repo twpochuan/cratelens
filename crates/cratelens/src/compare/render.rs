@@ -224,7 +224,7 @@ fn diagnostics(out: &mut String, v: &Value, markdown: bool) -> String {
     details
 }
 
-pub(crate) fn summary(v: &Value, markdown: bool) -> String {
+pub(crate) fn summary(v: &Value, markdown: bool, notice: Option<&str>) -> String {
     let mut out = String::from("## Policy, waivers and scope\n\n");
     writeln!(
         out,
@@ -233,6 +233,9 @@ pub(crate) fn summary(v: &Value, markdown: bool) -> String {
         field(v, "verdict")
     )
     .unwrap();
+    if let Some(notice) = notice {
+        writeln!(out, "{notice}\n").unwrap();
+    }
     if v["base_analyzer_version"].is_string()
         && v["analyzer_version"].is_string()
         && v["base_analyzer_version"] != v["analyzer_version"]
@@ -256,6 +259,22 @@ pub(crate) fn summary(v: &Value, markdown: bool) -> String {
         if count > 0 {
             writeln!(out, "- {label} with changes: {count}").unwrap();
         }
+    }
+    let grants = v["waivers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|change| {
+            change["after"]["count"].as_u64().unwrap_or(0)
+                > change["before"]["count"].as_u64().unwrap_or(0)
+        })
+        .count();
+    if grants != 0 {
+        writeln!(
+            out,
+            "- New or increased waiver allowances: {grants}. Review each change."
+        )
+        .unwrap();
     }
     if v["coverage_policy"]["before"] != v["coverage_policy"]["after"] {
         out.push_str("- Required coverage changed.\n");
