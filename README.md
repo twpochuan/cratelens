@@ -6,7 +6,7 @@
 
 CrateLens is a compiler-powered architecture analyzer for Rust. It helps you and your agent catch dependencies that turn small changes into large refactors.
 
-**Run it locally. CI is optional.** You or your agent can run `cratelens check` alongside `cargo test` to catch dependencies across files before you commit.
+**Run it locally. CI is optional.** You or your agent can run `cratelens check --config cratelens.toml` alongside `cargo test` to catch dependencies across files before you commit.
 
 [![CI](https://github.com/twpochuan/cratelens/actions/workflows/ci.yml/badge.svg)](https://github.com/twpochuan/cratelens/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/twpochuan/cratelens?label=release&color=blue)](https://github.com/twpochuan/cratelens/releases)
@@ -22,7 +22,7 @@ You ask your agent to add a word count to the footer of each exported note. It r
 
 Later, you want to reuse the exporter in a command-line tool. Now you have to bring along code from the editor or untangle the two first.
 
-**The change touched one file. The dependency cycle spans three.** If your agent runs `cratelens check` with the cycle rule below after editing the footer, it gets `VIOLATION` and a source location for each link.
+**The change touched one file. The dependency cycle spans three.** If your agent runs `cratelens check --config cratelens.toml` with the cycle rule below after editing the footer, it gets `VIOLATION` and a source location for each link.
 
 | Location | Dependency | Why it's there |
 |---|---|---|
@@ -144,7 +144,7 @@ include_doc_hidden = true
 reason = "Keep SQLite types out of the UI."
 ```
 
-`cargo check` succeeds. Run `cratelens check` and you get this finding, even though the function signature only says `LoadError`.
+`cargo check` succeeds. Run `cratelens check --config cratelens.toml` and you get this finding, even though the function signature only says `LoadError`.
 
 ```text
 src/lib.rs:3:31 [hide-sqlite] notes_store::load_title -> rusqlite::error::Error (api) Keep SQLite types out of the UI.
@@ -158,7 +158,7 @@ cd notes_store
 cargo add rusqlite@0.37 --features bundled
 ```
 
-Replace `src/lib.rs` with the Rust snippet in this section and save the rule above as `cratelens.toml`. Run `cratelens check` to see `VIOLATION` (exit 1). Then replace `src/lib.rs` with the following code.
+Replace `src/lib.rs` with the Rust snippet in this section and save the rule above as `cratelens.toml`. Run `cratelens check --config cratelens.toml` to see `VIOLATION` (exit 1). Then replace `src/lib.rs` with the following code.
 
 ```rust
 #[derive(Debug)]
@@ -180,7 +180,7 @@ fn query_title(id: i64) -> rusqlite::Result<String> {
 }
 ```
 
-Run `cratelens check` again. It reports `PASS` (exit 0) with the same rule. The private helper keeps using SQLite. Callers can handle a missing note through your own `LoadError::NotFound`. You can run both checks without creating a database.
+Run `cratelens check --config cratelens.toml` again. It reports `PASS` (exit 0) with the same rule. The private helper keeps using SQLite. Callers can handle a missing note through your own `LoadError::NotFound`. You can run both checks without creating a database.
 
 </details>
 
@@ -238,9 +238,9 @@ cratelens doctor
 cratelens check
 ```
 
-Without a `cratelens.toml`, a complete check reports `OBSERVED`. You can inspect what was analyzed before choosing any rules.
+Without a `cratelens.toml`, a complete check reports `OBSERVED`. This lets you explore a workspace before choosing rules. If you expect rules, use `cratelens check --config cratelens.toml` so a missing file fails the check.
 
-**Review waivers before checking the draft.** Published versions through v0.1.3 can add active waivers or increase existing counts. Even `--strict-waivers` can then pass with the violation still present. Check `cratelens init --help` for the behavior of your binary.
+**Review waivers before checking the draft.** Published versions through v0.1.3 can add active waivers or increase existing counts. Even `--strict-waivers` can then pass with the violation still present. Check `cratelens init --help` for the behavior of your binary. When upgrading, review any waivers previously copied into your policy. The new version preserves their counts.
 
 Capture the draft in a **new** file. Redirecting into `cratelens.toml` can erase your policy before the command starts. In PowerShell on Windows use `cmd /d /c "cratelens init > cratelens.draft.toml"` to preserve the UTF-8 bytes. Check multiline rule IDs carefully when copying from older versions.
 
@@ -258,7 +258,7 @@ Save the rules you want in `cratelens.toml`, then run `cratelens check --config 
 
 ### Compare changes on your machine
 
-Save a report before a refactor, then check your edits against it. Both commands work on the same branch, with no commit in between.
+Save a report in a fresh directory before a refactor, check the exit status, then compare your edits against that report. Both commands work on the same branch, with no commit in between.
 
 ```sh
 cratelens check --config cratelens.toml --report-dir target/cratelens-before
@@ -301,11 +301,13 @@ Any CI runner with CrateLens installed can use the same CLI as your terminal. Th
 cratelens check --config cratelens.toml --strict-waivers --report-dir cratelens-reports
 ```
 
+For a required check, verify the process status, the rules and builds you expected, and the policy changes. A new waiver can turn a violation into a `PASS` even with `--strict-waivers`. See [checking a change](docs/CHECKING.md) for local and CI examples.
+
 ## How it works
 
 CrateLens runs `cargo check` with a matching compiler driver. It uses the definitions, inferred types, and expanded code that `rustc` sees. That's how it follows a renamed error type back to SQLite, identifies an inferred method call, or spots a reference introduced by a macro.
 
-A `PASS` on macOS can miss a call inside `#[cfg(windows)]`. Check the host, target, profile, and features in the report. CrateLens shows examples of inactive items when rustc provides locations. Even an empty list can miss whole branches. Run the relevant build to check them. A missing required build yields `INCOMPLETE` and keeps confirmed findings.
+A `PASS` on macOS can miss a call inside `#[cfg(windows)]`. Check the host, target, profile, and features in the report. If your build reports inactive items, even an empty sample can miss whole branches. Run the relevant builds and verify each result. CrateLens cannot tell which other CI jobs you intended to run. A selected build that fails to compile yields `INCOMPLETE` and keeps confirmed findings.
 
 ### Costs and limits
 

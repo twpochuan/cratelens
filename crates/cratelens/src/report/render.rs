@@ -1,6 +1,6 @@
-use super::{Format, Location, Report, Severity};
-use serde_json::{Value, json};
-use std::fmt::Write as _;
+mod sarif;
+
+use super::{Format, Report, Severity};
 use std::io::{self, Write};
 
 fn scope(r: &Report, out: &mut impl Write, markdown: bool) -> io::Result<()> {
@@ -70,8 +70,11 @@ fn scope(r: &Report, out: &mut impl Write, markdown: bool) -> io::Result<()> {
 
 pub(super) fn text(r: &Report, mut out: impl Write) -> io::Result<()> {
     writeln!(out, "{}", r.verdict)?;
+    if let Some(notice) = r.policy_notice() {
+        writeln!(out, "{notice}")?;
+    }
     if let Some(changes) = &r.comparison {
-        writeln!(out, "{}", crate::compare::summary(changes, false))?;
+        writeln!(out, "{}", crate::compare::summary(changes, false, None))?;
     }
     for (name, run) in &r.scenarios {
         writeln!(
@@ -165,12 +168,6 @@ pub(super) fn text(r: &Report, mut out: impl Write) -> io::Result<()> {
     }
     let gap = |code: &str| r.coverage.gaps.iter().any(|d| d.code == code);
     let hint = match r.verdict {
-        "PASS" if r.rule_ids.is_empty() => {
-            "Policy loaded with no rule IDs. See 'cratelens help rules' to add a rule."
-        }
-        "OBSERVED" => {
-            "No policy applied. Look for cratelens.toml at the workspace root or see 'cratelens init --help'."
-        }
         "CONFIG_ERROR" => {
             "See 'cratelens help config' for policy syntax or 'cratelens check --help' for options."
         }
@@ -205,10 +202,20 @@ fn escape(s: &str) -> String {
 }
 
 pub(super) fn markdown(r: &Report, mut out: impl Write) -> io::Result<()> {
+    let notice = r.policy_notice();
     if let Some(changes) = &r.comparison {
-        writeln!(out, "{}", crate::compare::summary(changes, true))?;
+        writeln!(
+            out,
+            "{}",
+            crate::compare::summary(changes, true, notice.as_deref())
+        )?;
     }
     writeln!(out, "## CrateLens {}\n", r.verdict)?;
+    if r.comparison.is_none()
+        && let Some(notice) = notice
+    {
+        writeln!(out, "{notice}\n")?;
+    }
     for (name, run) in &r.scenarios {
         writeln!(
             out,
@@ -330,94 +337,6 @@ pub(super) fn markdown(r: &Report, mut out: impl Write) -> io::Result<()> {
     Ok(())
 }
 
-fn uri(file: &str) -> String {
-    let mut value = String::new();
-    for b in file.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
-            value.push(b as char);
-        } else {
-            write!(&mut value, "%{b:02X}").expect("write to a string");
-        }
-    }
-    value
-}
-
-fn location(l: &Location, prefix: &str) -> Value {
-    let file = if prefix.is_empty() {
-        l.file.clone()
-    } else {
-        format!("{prefix}/{}", l.file)
-    };
-    let mut loc = json!({"physicalLocation":{"artifactLocation":{"uri":uri(&file)},
-        "region":{"startLine":l.line, "startColumn":l.column}}});
-    if !l.message.is_empty() {
-        loc["message"] = json!({"text":l.message});
-    }
-    loc
-}
-
-pub(super) fn sarif(r: &Report) -> Value {
-    let mut results = Vec::new();
-    for f in &r.findings {
-        let level = match f.severity {
-            Severity::Error => "error",
-            Severity::Warning => "warning",
-        };
-        let mut result = json!({"ruleId":f.rule,"level":level,"message":{"text":format!("{} -> {} ({}). {}",f.source,f.target,f.kind,f.reason)}});
-        result["properties"] = json!({"source":f.source,"target":f.target,"kind":f.kind,
-            "origin":f.origin,"bindings":f.via,"allowedFrom":f.allowed_from,"cycleHops":f.hops});
-        if let Some(name) = &f.scenario {
-            result["properties"]["scenario"] = json!(name);
-        }
-        // File limits enumerate Git paths. Compiler and manifest locations start at the Cargo root.
-        let prefix = if f.kind == "limits.file_lines" {
-            ""
-        } else {
-            r.execution.workspace_prefix.as_deref().unwrap_or("")
-        };
-        if let Some(l) = &f.location {
-            result["locations"] = json!([location(l, prefix)]);
-        }
-        let related: Vec<_> = f
-            .related
-            .iter()
-            .chain(f.hops.iter().map(|h| &h.location))
-            .enumerate()
-            .map(|(index, l)| {
-                let mut loc = location(l, prefix);
-                loc["id"] = json!(index + 1);
-                loc
-            })
-            .collect();
-        if !related.is_empty() {
-            result["relatedLocations"] = json!(related);
-        }
-        results.push(result);
-    }
-    let mut notices: Vec<_> = r
-        .configuration_errors
-        .iter()
-        .map(|error| json!({"level":"error","message":{"text":error}}))
-        .collect();
-    notices.extend(
-        r.coverage.gaps.iter().map(
-            |d| json!({"level":"error","descriptor":{"id":d.code},"message":{"text":d.detail}}),
-        ),
-    );
-    notices.extend(
-        r.coverage.exclusions.iter().map(
-            |d| json!({"level":"note","descriptor":{"id":d.code},"message":{"text":d.detail}}),
-        ),
-    );
-    json!({"version":"2.1.0","$schema":"https://json.schemastore.org/sarif-2.1.0.json","runs":[{
-        "columnKind":"unicodeCodePoints",
-        "tool":{"driver":{"name":"CrateLens", "version":env!("CARGO_PKG_VERSION")}},
-        "invocations":[{"executionSuccessful":r.exit_code<2,"exitCode":r.exit_code,"toolExecutionNotifications":notices}],
-        "properties":{"analysisScope":r.analysis_scope,"configuration":r.execution.configuration,"compiler":r.execution.compiler,
-        "units":r.execution.units,"inactiveItems":r.execution.inactive_items,"inactiveItemsTruncated":r.execution.inactive_items_truncated,
-        "verdict":r.verdict,"gating":r.gating,"waiverCounts":r.waiver_counts,"checkedSha":r.execution.checked_sha,"usageRoots":r.execution.usage_roots,"scenarios":r.scenarios,"comparison":r.comparison},"results":results}]})
-}
-
 impl Report {
     pub fn write(&self, format: Format, mut writer: impl Write) -> io::Result<()> {
         match format {
@@ -427,7 +346,7 @@ impl Report {
                 if format == Format::Json {
                     serde_json::to_writer_pretty(&mut writer, self)?;
                 } else {
-                    serde_json::to_writer_pretty(&mut writer, &sarif(self))?;
+                    serde_json::to_writer_pretty(&mut writer, &sarif::document(self))?;
                 }
                 writeln!(writer)
             }

@@ -1,0 +1,49 @@
+# Checking a change
+
+A passing check covers the selected builds under the policy that was loaded. Start with a rule that catches a known violation, check its source and target, then remove just the violation and check again. Repeat this control when changing a selector, a compiler or the build matrix.
+
+## Local review
+
+Run from the workspace root. Use a new location for each baseline. A failed command can leave an older report on disk.
+
+```sh
+cratelens check --config cratelens.toml --strict-waivers --report-dir target/before
+# After editing, keep the same policy and build selection.
+cratelens check --config cratelens.toml --strict-waivers --base target/before/cratelens.json
+```
+
+Read the exit status and output of each command. Resolve configuration errors and coverage gaps before drawing conclusions. A warning or a waived occurrence can coexist with `PASS`. A lower count can mean a feature was disabled. Use the same compiler and review changes in the selected units, features and target. Run all configured scenarios for unreferenced items.
+
+## Required checks in CI
+
+Keep the expected policy and build matrix in trusted configuration. Run the checker on a clean checkout of the intended revision in an isolated job. Give it a new report directory. Collect the reports on failure too. Treat output from a workspace as data. Its build scripts and macros execute during the check.
+
+For each required job, require process exit 0 and read this run's JSON. Verify the following against the job's expectations.
+
+- Require the supported schema, `gating: true`, `verdict: "PASS"`, `exit_code: 0` and no configuration errors or coverage gaps.
+- Require the expected `rule_ids`. Check settings and warnings, including rules that permit everything or name absent targets. For a coverage-only check, verify the exact `policy_snapshot.coverage` instead.
+- Check `execution.checked_sha`, compiler identity, host, target, profile and features. For named builds verify the expected set of names and each `scenarios.NAME` verdict and execution. One host cannot certify a different native job. Git HEAD alone cannot identify local edits.
+
+If the change must leave policy untouched, check that the policy is a regular tracked file on both sides. Compare the two trusted commit IDs in a checkout that contains both. Treat any nonzero exit as a stop.
+
+```sh
+git diff --quiet --no-ext-diff --no-textconv "$BASE_SHA" "$CANDIDATE_SHA" -- cratelens.toml
+```
+
+If policy changes are allowed, require review of the actual policy diff. To block just new or increased allowances, compare with a trusted gated baseline using `--base` and `--base-sha`. Confirm both reports have usable policy snapshots, the expected revisions and complete evidence. Check each declaration separately, including allowances outside the selected scenarios.
+
+```python
+def require_no_increase(comparison):
+    for key in ("base_verdict", "verdict"):
+        if comparison[key] not in ("PASS", "VIOLATION"):
+            raise ValueError("Require complete gated reports on both sides")
+    if not comparison["policy_history_complete"] or comparison["initial_adoption"]:
+        raise ValueError("Review the baseline and policy adoption")
+    for row in comparison["waivers"]:
+        before = row["before"]
+        after = row["after"]
+        if after is not None and after["count"] > (before["count"] if before else 0):
+            raise ValueError(f"Review increased allowance for {row['id']}")
+```
+
+A new allowance cannot be offset by removing another. This example checks allowance changes between completed checks, including violations. A required job still needs a passing candidate and process exit 0. Review rule removals, weaker selectors and omitted builds separately. Protect both the policy and the job that enforces these expectations.

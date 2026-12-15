@@ -68,8 +68,9 @@ Set the required include_doc_hidden flag to false to skip #[doc(hidden)]
 public items.
 
 To narrow this example to one type, expose it in a disposable copy. Start
-with a broad selector and run 'cratelens check --format json'. Read target
-on the matching finding. The compiler can resolve the public spelling
+with a broad selector and run
+  cratelens check --config cratelens.toml --format json
+Read target on the matching finding. The compiler can resolve the public spelling
 std::io::Error to std::io::error::Error or core::io::error::Error. If both
 module selectors miss the type, try ["**"] on a tiny example. Use the
 reported definition path and repeat the failing test.
@@ -260,8 +261,8 @@ features and both switches false. Set target to a Rust triple if needed.
 Use one feature per string, e.g. features = ["app/fast", "app/logging"].
 With all_features = true leave features empty and no_default_features false.
 
-  cratelens check --scenario dev --scenario release --format json
-  cratelens check --scenario release
+  cratelens check --config cratelens.toml --scenario dev --scenario release --format json
+  cratelens check --config cratelens.toml --scenario release
 
 The first runs both, as does plain check for this policy. The second
 selects only release. With unreferenced, run all scenarios together.
@@ -299,8 +300,9 @@ records known exclusions such as OS-specific targets on another platform."#,
         "waivers",
         r#"Allow a reviewed count and retire it after repair.
 
-Run 'cratelens check --format json' first. Find the intended waiver_counts
-entry. Copy rule, scenario and all four key fields exactly. Use a positive
+Run 'cratelens check --config cratelens.toml --format json' first.
+Find the intended waiver_counts entry. Copy rule, scenario and all
+four key fields exactly. Use a positive
 count. This example assumes the forbid and scenarios examples and a single
 direct read in app::domain::load under dev.
 
@@ -326,8 +328,8 @@ Recheck keys containing compiler-generated names such as {impl#0} or
 {use#1} after reordering declarations or changing conditional builds.
 A number can move to a different definition.
 
-Run 'cratelens check --strict-waivers'. With complete applicable evidence,
-unused_allow now fails. After a fix reduce count or delete the entry at
+Run 'cratelens check --config cratelens.toml --strict-waivers'.
+With complete applicable evidence, unused_allow now fails. After a fix reduce count or delete the entry at
 zero and rerun. Review outside-scenario, not-applicable-on-host and
 incomplete statuses before retiring allowances. Health warnings cannot
 be waived. In an init draft, new waivers are comments. To accept one,
@@ -354,7 +356,9 @@ calls you expect. If unsure, split the call sites or avoid a waiver."#,
 
 Use a fresh directory. Invalid arguments can leave an earlier PASS on disk.
 Check exit status and stdout before reading reports. For enforcement
-require PASS, gating = true, the intended rule_ids and the expected builds.
+require exit 0, PASS, gating = true, the intended rule_ids and the expected
+builds. Take those expectations from a trusted source. Check that required
+rules still have the intended settings. An ID alone cannot establish that.
 Prefer cratelens.json for automation. Check schema_version before parsing.
 
   execution.checked_sha   Git HEAD if available. Local edits can share it.
@@ -372,6 +376,9 @@ Prefer cratelens.json for automation. Check schema_version before parsing.
   comparison              Changes when --base was supplied
 
 For named builds use scenarios.NAME.execution for compiler and inputs.
+Waived occurrences sum min(observed, allowed) for each key in each selected
+build. One cycle can contribute several edges. Count shared code per build.
+Check policy_snapshot.scenarios for any named builds you omitted.
 Inputs cover observed files. Inspect Cargo and policy changes separately.
 Manifest locations can point to the start of a file. For an individual
 cycle edge use findings[].edges[].location in the original report.

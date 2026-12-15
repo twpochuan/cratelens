@@ -74,7 +74,10 @@ def publish(repo, run, event_pr, request=api):
         raise ValueError("Review reports disagree with the pull request identities or verdict")
     url = f"https://github.com/{repo}/actions/runs/{run_id}"
     # Treat artifact text as plain text when a privileged identity posts it.
-    preview = html.escape(markdown[:8000]).replace("@", "&#64;")
+    # Never turn a recovery command into a different command by cutting off flags.
+    if len(markdown) > 8000:
+        markdown = markdown[:8000].rpartition("\n")[0] + "\n[Preview truncated. See full reports.]"
+    preview = html.escape(markdown).replace("@", "&#64;")
     marker = "<!-- cratelens-review -->"
     body = f"{marker}\n<pre>{preview}</pre>\n[Full reports and annotations]({url})"
     comments = request(f"{prefix}/issues/{number}/comments?per_page=100")

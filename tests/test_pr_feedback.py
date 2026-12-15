@@ -18,7 +18,7 @@ class Feedback(unittest.TestCase):
     head = "2" * 40
     base = "1" * 40
 
-    def responses(self, deny=False, stale=False):
+    def responses(self, deny=False, stale=False, markdown="## Policy\n<script>@owner"):
         writes = []
         report = {"comparison": {"base_sha": self.base, "head_sha": self.head},
                   "verdict": "VIOLATION", "exit_code": 1, "execution": {"checked_sha": self.head}}
@@ -28,7 +28,7 @@ class Feedback(unittest.TestCase):
                                                                    "region": {"startLine": 2}}}]}]}]}
         buf = io.BytesIO()
         with ZipFile(buf, "w") as archive:
-            for name, data in [("cratelens.json", json.dumps(report)), ("cratelens.md", "## Policy\n<script>@owner"),
+            for name, data in [("cratelens.json", json.dumps(report)), ("cratelens.md", markdown),
                                ("cratelens.sarif", json.dumps(sarif))]:
                 archive.writestr(name, data)
 
@@ -62,6 +62,20 @@ class Feedback(unittest.TestCase):
         note, = writes[2][1]["output"]["annotations"]
         self.assertEqual((note["path"], note["start_line"], note["annotation_level"]), ("src/lib.rs", 2, "failure"))
         self.assertEqual(writes[-1][1]["conclusion"], "failure")
+
+    def test_preview_keeps_only_complete_lines(self):
+        command = "  rustup run stable cargo check --workspace --all-targets --features _extra_"
+        for size in (7999, 8000, 8001):
+            markdown = "x" * (size - len(command) - 1) + "\n" + command
+            provider, writes = self.responses(markdown=markdown)
+            self.publish(provider)
+            body = writes[0][1]["body"]
+            if size <= 8000:
+                self.assertIn(command, body)
+            else:
+                self.assertNotIn("cargo check", body)
+                self.assertIn("Preview truncated", body)
+                self.assertIn("Full reports and annotations", body)
 
     def test_stale_head_creates_no_feedback(self):
         provider, writes = self.responses(stale=True)
