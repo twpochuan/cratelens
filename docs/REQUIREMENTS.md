@@ -106,6 +106,8 @@ Use Cargo's ordinary cache for reusable builds. A Cargo freshness hit may skip t
 
 The analysis child uses an isolated `CARGO_TARGET_DIR` such as `target/cratelens`. Resolve or clear inherited `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` settings in that child before installing the workspace wrapper. Preserve the caller's environment and keep third-party dependency builds outside the driver.
 
+The launcher and driver must agree on the CrateLens version, private facts protocol, compiler commit and host before analysis. Reject a mismatch with `toolchain_mismatch`. The private protocol and public report schema evolve independently.
+
 Verify Cargo's selected compiler once per scan in its configured environment. Its commit, host, canonical sysroot and native `--print cfg` set must match the selected toolchain. Compiler frontends must forward compilation arguments faithfully.
 
 ## 4. Policy semantics
@@ -223,9 +225,11 @@ allow_external = { input = [], client = ["my_store", "my_store::error"] }
 
 `[[waivers]]` limit a finding under a named rule and scenario to evidence keys and their accepted counts. For reference rules the key includes source definition, destination definition, kind and origin. Source line and machine-specific paths are display fields. A new occurrence above the allowance or a different key stays open. Cycle waivers cover the underlying violating edges even if a different shortest cycle is displayed.
 
-Count distinct static references even when one macro invocation generates several at the same displayed location. Observing the same reference again in a test build or executing it repeatedly in a loop does not increase its count. If conflicting conditional expansion evidence prevents reliable matching across units, report `INCOMPLETE` and withhold the waiver draft.
+Count distinct static references even when one macro invocation generates several at the same displayed location. Observing the same reference again in a test build or executing it repeatedly in a loop does not increase its count. If conflicting conditional expansion evidence prevents reliable matching across units, report `INCOMPLETE` and withhold the waiver draft. For ambiguous substitutions keep the largest confirmed count of that template in a single unit. Preserve unrelated evidence. A template present in only one unit needs no cross-unit matching.
 
-**Known limitation in 0.1.2.** A conditional repetition can leave different calls in different units with indistinguishable template and top-level argument spans. For example, `cfg_attr` can discard the distinguishing predicate while `write($n + 1)` retains the same outer expression span. Without conflicting evidence, the count and `init` draft can be too low and an existing waiver can hide a violation. Use distinct call sites and check the count without waivers first.
+For repeated calls such as `write($n + 1)`, use source substitutions within the same expansion to distinguish occurrences. Include method receivers. A conditional argument or an inner macro that selects different values in different units does not create another outer call. When upgrading rustc, recheck expanded expression tokens, source delimiters, HIR call and statement spans, conditional traces and metadata against the paired fixtures.
+
+**Known limitation.** A conditional repetition can discard the distinguishing predicate and retain no distinct substitutions, for example `#[cfg_attr($skip, cfg(feature = "extra"))] write(1);`. A forwarded macro can also lose its identity when all surviving outputs belong to independently conditional branches. The resulting references can be indistinguishable across units. Both the unwaived count and the `init` draft can be too low and a waiver can hide a violation. Check the expected static count independently. Use distinct call sites or avoid a waiver when uncertain.
 
 `init` can draft waivers for observed debt. A partial analysis cannot silently exempt missing evidence. In a complete evaluation, report missing rule targets as `rule_target_absent` and ineffective, universally permissive rules as `vacuous_rule`. A waiver whose allowance can be removed or reduced produces `unused_allow`, a warning unless `--strict-waivers` is selected. Platform-inapplicable waivers retain their applicability status.
 

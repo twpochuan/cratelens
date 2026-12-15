@@ -316,9 +316,14 @@ zero and rerun. Review outside-scenario, not-applicable-on-host and
 incomplete statuses before retiring allowances. Health warnings cannot
 be waived. Review init output for newly added or increased counts.
 
-Conditional macro repetitions can look identical across builds. Even
-strict mode can undercount them. Prefer distinct call sites and verify
-the unwaived count first."#,
+When conditional macro evidence conflicts, counts may be lower bounds.
+A check returns INCOMPLETE and init withholds the draft. Split the calls
+into separate source sites to make each one identifiable.
+
+Conditional macro repetitions can look identical across builds when cfg
+removes every distinguishing substitution. Even the unwaived count and
+init draft can be too low. Compare with the static calls you expect from
+the source. If unsure, split the call sites or avoid a waiver."#,
     ),
     (
         "reports",

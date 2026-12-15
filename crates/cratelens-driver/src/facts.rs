@@ -46,12 +46,15 @@ pub(crate) struct Reference {
     #[serde(skip_serializing_if = "Option::is_none")]
     api_owner: Option<String>,
     occurrence: (u64, usize),
+    #[serde(skip_serializing_if = "Option::is_none")]
+    substitution: Option<u64>,
 }
 
 pub(crate) struct Collector<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     paths: &'a mut WorkspacePaths,
     macros_seen: HashSet<ExpnId>,
+    templates: Vec<(usize, HirId, Span)>,
     indexed_modules: HashSet<LocalDefId>,
     prelude_bindings: HashMap<(Symbol, DefId), String>,
     block_imports: HashMap<HirId, Vec<hir::ItemId>>,
@@ -128,6 +131,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             paths,
             references: Vec::new(),
             macros_seen: HashSet::new(),
+            templates: Vec::new(),
             indexed_modules: HashSet::new(),
             block_imports: HashMap::new(),
             imports: HashMap::new(),
@@ -230,20 +234,32 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         id.owner.to_def_id()
     }
 
-    // A repeated template can generate identical references. Rank them within
-    // this unit so a second observation in lib/test contributes no extra copies.
-    pub(crate) fn finish(&mut self, member: impl Fn(DefId) -> bool) -> Vec<Span> {
+    pub(crate) fn finish(
+        &mut self,
+        sites: &mut crate::macro_sites::Expansions,
+        member: impl Fn(DefId) -> bool,
+    ) -> Vec<Span> {
         let missing = crate::macro_sites::reconcile(
             self.tcx,
+            sites,
             std::mem::take(&mut self.macros_seen),
             member,
             |id, def, span| self.record(id, def, span, "macro", Vec::new()),
         );
-        self.references.sort();
-        for group in self.references.chunk_by_mut(|a, b| a == b) {
-            for (rank, r) in group.iter_mut().enumerate() {
-                r.occurrence.1 = rank;
-            }
+        // References are append-only until the sort, including those from reconciliation.
+        for &(index, id, _) in &self.templates {
+            sites.output(self.tcx, id, self.references[index].kind);
+        }
+        for (index, id, site) in self.templates.drain(..) {
+            let r = &mut self.references[index];
+            (r.occurrence.0, r.substitution) = crate::macro_sites::template(
+                self.tcx,
+                id,
+                site,
+                r.kind == "macro",
+                sites,
+                &mut self.conditional_sites,
+            );
         }
         missing
     }
@@ -273,8 +289,6 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         } else {
             span
         };
-        let template =
-            crate::macro_sites::template(self.tcx, id, site, &mut self.conditional_sites);
         let Some(span) = source_site(span) else {
             return;
         };
@@ -319,8 +333,12 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         via.retain(|path| path != &target);
         via.sort();
         via.dedup();
+        if !site.ctxt().is_root() {
+            self.templates.push((self.references.len(), id, site));
+        }
         self.references.push(Reference {
-            occurrence: (template, 0),
+            occurrence: (0, 0),
+            substitution: None,
             source: definition_path(self.tcx, self.source_owner(id)),
             source_module: definition_path(self.tcx, self.tcx.parent_module(id).to_def_id()),
             target,

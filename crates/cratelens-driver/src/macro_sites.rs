@@ -1,3 +1,7 @@
+mod occurrences;
+
+pub(crate) use occurrences::Expansions;
+use occurrences::{call_chain, emitted_by, fingerprint};
 use rustc_hir::{self as hir, HirId, def_id::DefId};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::hygiene::{ExpnData, MacroKind};
@@ -28,6 +32,7 @@ fn local_expansions(tcx: TyCtxt<'_>) -> impl Iterator<Item = ExpnId> {
 // in workspace templates. Do not import dependencies of external templates.
 pub(crate) fn reconcile(
     tcx: TyCtxt<'_>,
+    sites: &mut Expansions,
     seen: HashSet<ExpnId>,
     member: impl Fn(DefId) -> bool,
     mut record: impl FnMut(HirId, DefId, Span),
@@ -40,6 +45,7 @@ pub(crate) fn reconcile(
         if !matches!(expansion.kind, ExpnKind::Macro(MacroKind::Bang, _)) {
             continue;
         }
+        sites.invocation(span);
         if seen.contains(&id) {
             attributed.entry(span.ctxt()).or_default().push(span);
             continue;
@@ -83,13 +89,6 @@ pub(crate) fn reconcile(
     missing
 }
 
-fn call_chain(span: Span) -> impl Iterator<Item = Span> {
-    std::iter::successors(Some(span), |s| {
-        s.from_expansion()
-            .then(|| s.ctxt().outer_expn_data().call_site)
-    })
-}
-
 fn enclosing_body(tcx: TyCtxt<'_>, span: Span) -> Option<HirId> {
     // A template can itself declare the innermost function.
     call_chain(span).find_map(|site| {
@@ -108,11 +107,18 @@ pub(crate) fn template(
     tcx: TyCtxt<'_>,
     id: HirId,
     mut span: Span,
+    is_macro: bool,
+    sites: &mut Expansions,
     conditional_sites: &mut BTreeMap<u64, BTreeSet<u64>>,
-) -> u64 {
-    if span.ctxt().is_root() {
-        return 0;
-    }
+) -> (u64, Option<u64>) {
+    let template_span = span;
+    let output = if is_macro {
+        call_chain(tcx.hir_span_with_body(id))
+            .find(|s| s.from_expansion() && s.ctxt().outer_expn_data().call_site == span)
+            .map(|s| s.ctxt().outer_expn())
+    } else {
+        None
+    };
     let mut hash = DefaultHasher::new();
     let map = tcx.sess.source_map();
     while !span.ctxt().is_root() {
@@ -122,29 +128,6 @@ pub(crate) fn template(
         }
         span = span.ctxt().outer_expn_data().call_site;
     }
-    // In a repetition, cfg_attr can disappear without a surviving predicate.
-    // Substituted arguments identify the repetition, unless the argument
-    // itself is conditional and can change without changing the call.
-    let args = if let hir::Node::Expr(expr) = tcx.hir_node(id)
-        && let hir::ExprKind::MethodCall(_, _, args, _) = expr.kind
-    {
-        args
-    } else if let hir::Node::Expr(parent) = tcx.parent_hir_node(id)
-        && let hir::ExprKind::Call(callee, args) = parent.kind
-        && callee.hir_id == id
-    {
-        args
-    } else {
-        &[]
-    };
-    for arg in args {
-        if arg.span.ctxt().is_root()
-            && span.contains(arg.span)
-            && !hir::find_attr!(tcx.hir_attrs(arg.hir_id), CfgTrace(..) | CfgAttrTrace)
-        {
-            (arg.span.lo() - span.lo()).hash(&mut hash);
-        }
-    }
     let mut optional = None;
     // Repetitions can substitute different cfg predicates at the same span.
     // Hash rustc's spelling, not its session-local spans and symbol IDs.
@@ -153,6 +136,9 @@ pub(crate) fn template(
         let attrs = tcx.hir_attrs(node);
         if let Some(trace) = hir::find_attr!(attrs, CfgTrace(t) => t) {
             for (cfg, attr) in trace {
+                if output.is_some_and(|expn| emitted_by(*attr, expn)) {
+                    continue;
+                }
                 // A direct cfg spans the entire #[...] attribute. A cfg
                 // emitted by cfg_attr spans just its inner meta item.
                 if hir::find_attr!(attrs, CfgAttrTrace)
@@ -177,14 +163,26 @@ pub(crate) fn template(
             }
         }
     }
+    let loc = map.lookup_byte_offset(span.lo());
+    (&loc.sf.name, loc.pos).hash(&mut hash);
     let template = hash.finish();
-    if let Some(optional) = optional {
-        let loc = map.lookup_byte_offset(span.lo());
-        (&loc.sf.name, loc.pos).hash(&mut hash);
+    let projection = sites.identify(tcx, id, template_span, output, &mut hash);
+    let instance = hash.finish();
+    // Keep a whole projection together, including the empty alternative
+    // when a call survives but its conditional arguments do not.
+    let mut observe = |kind: &str, value| {
+        let mut key = hash.clone();
+        kind.hash(&mut key);
         conditional_sites
-            .entry(hash.finish())
+            .entry(key.finish())
             .or_default()
-            .insert(optional.finish());
+            .insert(value);
+    };
+    if let Some(optional) = optional {
+        observe("cfg", optional.finish());
     }
-    template
+    if let Some(inputs) = projection {
+        observe("inputs", fingerprint(&inputs));
+    }
+    (template, (instance != template).then_some(instance))
 }

@@ -140,6 +140,8 @@ pub(super) fn reconcile(
         crate::workspace_paths::canonical(build_dir).unwrap_or_else(|_| build_dir.to_owned());
     let mut seen = BTreeSet::new();
     let mut active_features = BTreeMap::<&str, BTreeSet<&str>>::new();
+    let mut observations = Vec::new();
+    let mut ambiguous = BTreeMap::<u64, String>::new();
     let mut guards = BTreeMap::<u64, (BTreeSet<u64>, usize, String)>::new();
     for artifact in &build.artifacts {
         let Some(package) = packages.get(&artifact.package_id) else {
@@ -223,7 +225,15 @@ pub(super) fn reconcile(
                             name.clone_from(&label);
                         }
                     }
+                    for template in unit.ambiguous_templates {
+                        let name = ambiguous.entry(template).or_default();
+                        if name.is_empty() || label < *name {
+                            name.clone_from(&label);
+                        }
+                    }
+                    let start = scan.refs.len();
                     scan.refs.extend(unit.refs);
+                    observations.push(start..scan.refs.len());
                 } else {
                     scan.gaps.push(format!(
                         "driver_io_error: {label}: invalid location or identity in workspace facts"
@@ -236,12 +246,42 @@ pub(super) fn reconcile(
         }
         scan.units.push(label);
     }
+    // When a template cannot be paired, keep the largest proven local
+    // count. Never add its unmatched and matched observations together.
+    let mut prior = BTreeMap::new();
+    for range in observations {
+        let unit = range.start;
+        let refs = &mut scan.refs[range];
+        for r in refs.iter_mut() {
+            let instance = r.substitution.take();
+            let template = r.occurrence.0;
+            if let Some(label) = ambiguous.get(&template) {
+                // A single observation needs no cross-unit pairing.
+                if prior
+                    .insert(template, unit)
+                    .is_some_and(|other| other != unit)
+                {
+                    scan.gaps.push(format!(
+                        "driver_io_error: {label}: ambiguous conditional macro substitutions across units, showing confirmed minimum counts"
+                    ));
+                }
+            } else if let Some(instance) = instance {
+                r.occurrence.0 = instance;
+            }
+        }
+        refs.sort_unstable();
+        for group in refs.chunk_by_mut(|a, b| a == b) {
+            for (rank, r) in group.iter_mut().enumerate() {
+                r.occurrence.1 = rank;
+            }
+        }
+    }
     // If no unit saw all conditional substitutions, rustc's surviving
     // predicates cannot distinguish one shared call from disjoint repetitions.
     for (all, largest, label) in guards.into_values() {
         if all.len() > largest {
             scan.gaps.push(format!(
-                "driver_io_error: {label}: incompatible conditional macro evidence across units"
+                "driver_io_error: {label}: incompatible conditional macro evidence across units, split the call sites and recheck"
             ));
         }
     }

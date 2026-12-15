@@ -1,5 +1,6 @@
 #![feature(rustc_private)]
 
+extern crate rustc_ast;
 extern crate rustc_driver;
 extern crate rustc_hir;
 extern crate rustc_hir_analysis;
@@ -156,9 +157,10 @@ fn main() -> ExitCode {
         }
         [flag] if flag == "--identity" => {
             println!(
-                "{} {}",
+                "{} {} {} facts-v2",
                 env!("CRATELENS_RUSTC_COMMIT"),
-                env!("CRATELENS_RUSTC_HOST")
+                env!("CRATELENS_RUSTC_HOST"),
+                env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
         }
