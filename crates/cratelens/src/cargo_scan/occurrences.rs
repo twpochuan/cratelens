@@ -87,7 +87,9 @@ pub(super) fn reconcile(
         }
         // Two references in one unit can have the same displayed location
         // and different routes. Preserve both before combining units.
-        refs.sort_unstable_by(|a, b| site(a).cmp(&site(b)).then_with(|| a.cmp(b)));
+        // Rank by the paths available to selectors. A private compiler
+        // index can change between a normal build and its test harness.
+        refs.sort_unstable_by(|a, b| site(a).cmp(&site(b)).then_with(|| a.via.cmp(&b.via)));
         for group in refs.chunk_by_mut(|a, b| site(a) == site(b)) {
             for (rank, r) in group.iter_mut().enumerate() {
                 r.occurrence.1 = rank;
@@ -103,15 +105,15 @@ pub(super) fn reconcile(
     }
 }
 
-fn site(r: &Reference) -> (&str, usize, usize, &str, &str, &str, &str, u64) {
+fn site(r: &Reference) -> impl Ord + '_ {
     (
-        &r.file,
-        r.line,
-        r.column,
-        &r.source,
-        &r.target,
+        (&r.file, r.line, r.column),
+        (&r.owner, &r.target_owner, &r.origin_owner),
+        &r.categories,
+        r.source_key.name(&r.source),
+        r.target_key.name(&r.target),
         &r.kind,
-        &r.origin,
+        r.origin_key.name(&r.origin),
         r.occurrence.0,
     )
 }

@@ -57,6 +57,7 @@ struct Run {
 struct Document {
     schema_version: u32,
     analyzer_version: Option<String>,
+    rust_evidence_version: Option<u32>,
     gating: bool,
     rule_ids: BTreeSet<String>,
     waiver_counts: Vec<Count>,
@@ -71,6 +72,7 @@ pub(super) type Identity = (String, String, Key);
 pub(super) struct Input {
     pub sha: Option<String>,
     pub version: Option<String>,
+    pub rust_evidence: Option<u32>,
     pub verdict: String,
     pub rules: BTreeMap<String, Value>,
     pub snapshot: Option<Value>,
@@ -206,6 +208,9 @@ pub(super) fn parse(value: &Value) -> Result<Input, String> {
         .map_err(|e| format!("invalid CrateLens report: {e}"))?;
     if !matches!(d.schema_version, 1 | 2) {
         return Err(format!("unsupported report schema {}", d.schema_version));
+    }
+    if d.rust_evidence_version.is_some_and(|v| v != 1) {
+        return Err("unsupported Rust evidence version".into());
     }
     check_run(&d.overall, d.schema_version, !d.scenarios.is_empty())?;
     if d.overall.exit_code < 2 {
@@ -389,6 +394,7 @@ pub(super) fn parse(value: &Value) -> Result<Input, String> {
         declared_waivers,
         sha: d.overall.execution.checked_sha,
         version: d.analyzer_version,
+        rust_evidence: d.rust_evidence_version,
         verdict: d.overall.verdict,
         // Schema 1 can identify declared rules and observed allowances
         // without preserving all their settings. A failed load cannot.

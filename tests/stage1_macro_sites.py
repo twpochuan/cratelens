@@ -40,10 +40,10 @@ to = ["core::macros::debug_assert", "core::panicking::panic"]
             assert report["verdict"] == "VIOLATION" and not report["coverage"]["gaps"], report
             sites = {(f["location"]["file"], f["location"]["line"]) for f in report["findings"]
                      if f["rule"] == "no-assert-eq" and f["kind"] == "macro"
-                     and f["target"] == "core::macros::assert_eq"}
+                     and f["paths"]["target"] == "core::macros::assert_eq"}
             assert sites == expected, (expected, report)
             # Both the macro and its generated panic belong to the caller.
-            generated = {(f["target"], f["location"]["file"], f["location"]["line"],
+            generated = {(f["paths"]["target"], f["location"]["file"], f["location"]["line"],
                           f["location"]["column"]) for f in report["findings"] if f["rule"] == "guard"}
             assert generated == {(name, "src/lib.rs", 14, 5)
                                  for name in ("core::macros::debug_assert", "core::panicking::panic")}, report
@@ -102,7 +102,7 @@ pub fn run() {
             config.write('[[rules.gateway]]\nid="env"\ntargets=["core::macros::builtin::env"]\nonly_from=[]\n')
         report = check(1)
         assert report["verdict"] == "VIOLATION" and not report["coverage"]["gaps"], report
-        assert [(f["target"], f["kind"], f["source"], f["location"]) for f in report["findings"]] == [
+        assert [(f["paths"]["target"], f["kind"], f["paths"]["source"], f["location"]) for f in report["findings"]] == [
             (target, "macro", owner, {"file": "src/lib.rs", "line": line, "column": column})
             for target, owner, line, column in [
                 ("core::macros::builtin::env", "macro_sites::run", 3, 26),
@@ -136,7 +136,7 @@ pub fn run() {
                         ("run", "macro_sites::emit", 7, 13)]
             if global_scope:
                 expected.append(("run::inner", "macro_sites::nested", 8, 5))
-            assert [(f["source"], f["target"], f["kind"], f["origin"], f["location"])
+            assert [(f["paths"]["source"], f["paths"]["target"], f["kind"], f["paths"]["origin"], f["location"])
                     for f in report["findings"]] == [
                 ("macro_sites::" + owner, env_target, "macro", origin,
                  {"file": "src/lib.rs", "line": line, "column": column})
@@ -159,7 +159,7 @@ pub fn run() -> i32 { emit!() }
             report = check(1, "--features", "shadow")
             assert report["verdict"] == "VIOLATION" and not report["coverage"]["gaps"], report
             finding, = report["findings"]
-            assert (finding["target"], finding["origin"]) == ("macro_sites::infra::write", origin), finding
+            assert (finding["paths"]["target"], finding["paths"]["origin"]) == ("macro_sites::infra::write", origin), finding
 
         # An empty expansion in the library cannot hide or waive debt in the test unit.
         source.write_text("""pub mod infra { pub fn write() {} }
@@ -174,7 +174,7 @@ pub fn confirmed() { infra::write(); }
         assert mixed["verdict"] == "INCOMPLETE" and gap["code"] == "driver_io_error", mixed
         assert "macro_sites [lib]" in gap["detail"] and "src/lib.rs:4:" in gap["detail"], gap
         finding, = mixed["findings"]
-        assert finding["source"] == "macro_sites::confirmed", finding
+        assert finding["paths"]["source"] == "macro_sites::confirmed", finding
         assert not command([cli, "init"], ws, env, 2)
 
         # A missing expansion is a gap for each active unit, even for documentation.
@@ -217,7 +217,7 @@ pub fn confirmed() { infra::write(); }
         base = manifest.read_text() + '\n[dependencies.shared]\npath="shared"\n[workspace]\n'
         manifest.write_text(base + 'members=["shared"]\n')
         finding, = check(1)["findings"]
-        assert (finding["source"], finding["target"], finding["origin"]) == (
+        assert (finding["paths"]["source"], finding["paths"]["target"], finding["paths"]["origin"]) == (
             "macro_sites::run", env_target, "shared::emit"), finding
         env["CARGO_ENCODED_RUSTFLAGS"] = f"--remap-path-prefix={ws.resolve()}=/src"
         assert check(1)["findings"] == [finding]

@@ -68,7 +68,7 @@ only_from=[]
         report = json.loads(run([cli, "check", "--strict-waivers", "--format", "json"], ws, 2))
         gap, = report["coverage"]["gaps"]
         assert gap["code"] == "driver_io_error" and "conditional macro" in gap["detail"], report
-        assert {f["rule"] for f in report["findings"] if f["source"] == "macro_waiver::separate"} == {"direct", "gate"}
+        assert {f["rule"] for f in report["findings"] if f["paths"]["source"] == "macro_waiver::separate"} == {"direct", "gate"}
         assert not run([cli, "init"], ws, 2)
 
     # An outer macro can select different repeated calls even when
@@ -146,7 +146,8 @@ pub mod calls {
             }, counts
             for rule in ["loops", "owners"]:
                 assert {c["key"]["source"]: c["observed"] for c in counts if c["rule"] == rule} == {
-                    "macro_waiver::calls": 3, "macro_waiver::infra": 1
+                    "rust1[macro-waiver/lib/macro_waiver]::macro_waiver::calls": 3,
+                    "rust1[macro-waiver/lib/macro_waiver]::macro_waiver::infra": 1
                 }, counts
             assert not run([cli, "init"], ws, 2)
         # The other unit does not contain this template. All three calls
@@ -422,7 +423,7 @@ pub mod a {
         for row in rows:
             cycle = row["rule"] in {"modules", "owners"}
             back = row["rule"] == "modules.macro_waiver" or (
-                cycle and row["key"]["source"] == "macro_waiver::b"
+                cycle and row["key"]["source"] == "rust1[macro-waiver/lib/macro_waiver]::macro_waiver::b"
             )
             # One push and three pairs of type and field references.
             if cycle and not back:

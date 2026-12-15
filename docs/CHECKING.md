@@ -14,6 +14,16 @@ cratelens check --config cratelens.toml --strict-waivers --base target/before/cr
 
 Read the exit status and output of each command. Resolve configuration errors and coverage gaps before drawing conclusions. A warning or a waived occurrence can coexist with `PASS`. A lower count can mean a feature was disabled. Use the same compiler and review changes in the selected units, features and target. Run all configured scenarios for unreferenced items.
 
+## Upgrading Rust waivers
+
+A compiler-generated path such as `app::{impl#2}::run` can refer to another declaration after an edit. Reports with `rust_evidence_version` set to `1` distinguish the Cargo package, target, declaration kind and supported receiver and trait arguments. The policy syntax is unchanged. Existing Rust allowances using the previous keys will no longer match.
+
+1. Save the last trusted report. With the new checker, run the same builds and policy with `--strict-waivers`. Expect old keys to appear as unused and previously waived violations to reopen.
+2. Locate each finding with `paths.source`, `paths.target`, `via` and the source location. Compare the actual declaration and scope. The report may classify a change as `identity_changed`. A missing counterpart does not prove a fix.
+3. For each grant you still approve, copy its exact rule, scenario and key from `waiver_counts`. Review the count separately. Remove superseded entries and check again. Never substitute the displayed Rust paths for the key.
+
+An endpoint starting with `unproven:rust1[` cannot identify a reviewed declaration safely. It can occur inside an anonymous block or on a complex receiver. The policy notice counts affected findings. `init` explains any skipped proposals on standard error. Resolve the violation or give the item a stable declaration. File limits and manifest inventory use their existing keys.
+
 ## Required checks in CI
 
 Keep the expected policy and build matrix in trusted configuration. Run the checker on a clean checkout of the intended revision in an isolated job. Give it a new report directory. Collect the reports on failure too. Treat output from a workspace as data. Its build scripts and macros execute during the check.

@@ -1,15 +1,18 @@
-use crate::report::{Finding, Location, Severity};
+use crate::report::{Finding, Location, Paths};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 #[derive(Clone, Default, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Declaration {
     pub candidate: bool,
-    pub derived_in: Option<String>,
-    pub exposed_by: Option<String>,
-    pub owner_type: Option<(String, String)>,
+    pub derived_in: Option<u32>,
+    #[serde(default)]
+    pub generated_by: Vec<(String, u32)>,
+    pub exposed_by: Option<u32>,
+    pub owner_type: Option<(String, u32)>,
     pub roots: Vec<String>,
-    pub trait_member: Option<(String, String)>,
+    pub trait_member: Option<(String, u32)>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
@@ -20,10 +23,61 @@ pub(crate) struct Export {
 }
 
 #[derive(Clone, Default, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Identity {
+    #[default]
+    Plain,
+    Named(String),
+    Linked(Box<(String, Vec<String>)>),
+    Unproven,
+}
+
+impl Identity {
+    // The driver only knows compiler-local crate IDs. Resolve every nested
+    // type to its Cargo target before granting any authority to that key.
+    pub(crate) fn qualify(&mut self, owners: &BTreeMap<String, Rc<str>>) {
+        if let Self::Linked(link) = self {
+            let mut name = std::mem::take(&mut link.0);
+            for id in &link.1 {
+                let Some(scope) = owners.get(id) else {
+                    *self = Self::Unproven;
+                    return;
+                };
+                name.push_str(&format!("@[{scope}]"));
+            }
+            *self = Self::Named(name);
+        }
+    }
+
+    pub(crate) fn name<'a>(&'a self, raw: &'a str) -> &'a str {
+        if let Self::Named(path) = self {
+            path
+        } else {
+            raw
+        }
+    }
+}
+
+#[derive(Clone, Default, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Reference {
+    #[serde(skip)]
+    pub owner: Option<Rc<str>>,
+    #[serde(skip)]
+    pub target_owner: Option<Rc<str>>,
+    #[serde(skip)]
+    pub origin_owner: Option<Rc<str>>,
+    pub origin_unit: Option<String>,
+    #[serde(default)]
+    pub source_key: Identity,
+    #[serde(default)]
+    pub target_key: Identity,
+    #[serde(default)]
+    pub origin_key: Identity,
     #[serde(default)]
     pub usage: Option<Declaration>,
-    pub api_owner: Option<String>,
+    pub categories: (String, String),
+    pub source_index: u32,
+    pub target_index: u32,
+    pub module_index: u32,
     #[serde(skip)]
     pub publishable_api: bool,
     #[serde(skip)]
@@ -60,7 +114,95 @@ pub(crate) struct Reference {
     pub exports: Vec<Export>,
 }
 
+fn qualified(owner: Option<&str>, name: &str) -> String {
+    match owner {
+        Some(scope) => format!("rust1[{scope}]::{name}"),
+        None => name.into(),
+    }
+}
+
 impl Reference {
+    pub(crate) fn owner_path(&self, name: &str) -> String {
+        qualified(self.owner.as_deref(), name)
+    }
+
+    pub(crate) fn destination(&self, name: &str) -> String {
+        qualified(self.target_owner.as_deref(), name)
+    }
+
+    pub(crate) fn declaration(&self) -> String {
+        let symbol = self.target_key.name(&self.target);
+        let Some(scope) = &self.owner else {
+            return symbol.into();
+        };
+        let prefix = if self.target_key == Identity::Unproven {
+            "unproven:"
+        } else {
+            ""
+        };
+        format!("{prefix}rust1[{scope}:{}]::{symbol}", self.categories.1)
+    }
+
+    // Match rules against compiler paths first. The same reviewed identity
+    // then drives deduplication, reporting, comparisons and waiver counts.
+    pub(crate) fn hit(&self, rule: &str, reason: &str) -> Finding {
+        let path = self.source_key.name(&self.source);
+        let name = self.target_key.name(&self.target);
+        // Keep a member's actual definition path available to OS exclusions.
+        // Bind its parent category to the source side of the same key.
+        let ancestry = name
+            .strip_suffix(&self.target)
+            .filter(|s| s.starts_with('{'))
+            .unwrap_or("");
+        let mut source = match &self.owner {
+            Some(scope) => format!(
+                "rust1[{scope}:{}:{}{ancestry}]::{path}",
+                self.categories.0, self.categories.1
+            ),
+            None => path.into(),
+        };
+        let target = qualified(
+            self.target_owner
+                .as_deref()
+                .filter(|_| self.target_owner != self.owner),
+            if ancestry.is_empty() {
+                name
+            } else {
+                &self.target
+            },
+        );
+        let origin = qualified(
+            self.origin_owner
+                .as_deref()
+                .filter(|_| self.origin_owner != self.owner),
+            self.origin_key.name(&self.origin),
+        );
+        if [&self.source_key, &self.target_key, &self.origin_key].contains(&&Identity::Unproven) {
+            source.insert_str(0, "unproven:");
+        }
+        Finding {
+            rule: rule.into(),
+            kind: self.kind.clone(),
+            source,
+            target,
+            origin: if origin.is_empty() {
+                "source".into()
+            } else {
+                origin
+            },
+            paths: Some(Paths {
+                source: self.source.clone(),
+                target: self.target.clone(),
+                origin: self.origin.clone(),
+            }),
+            reason: reason.into(),
+            via: self.via.clone(),
+            location: Some(self.location()),
+            occurrence: self.occurrence,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn location(&self) -> Location {
         Location {
             file: self.file.clone(),
@@ -72,14 +214,7 @@ impl Reference {
     pub(crate) fn is_dependency(&self) -> bool {
         !matches!(
             self.kind.as_str(),
-            "construct"
-                | "usage_export"
-                | "module"
-                | "definition"
-                | "api"
-                | "api_hidden"
-                | "unsafe"
-                | "ffi"
+            "construct" | "module" | "definition" | "api" | "api_hidden" | "unsafe" | "ffi"
         )
     }
 }
@@ -118,14 +253,20 @@ pub(crate) fn matches(pattern: &str, path: &str) -> bool {
 // same target through different paths. Keep just the matching paths as
 // evidence, without spending another allowance for each route.
 pub(crate) fn distinct(findings: Vec<Finding>) -> Vec<Finding> {
-    let mut sites = BTreeMap::<Finding, BTreeSet<String>>::new();
+    let mut sites = BTreeMap::<Finding, (BTreeSet<String>, Option<Paths>)>::new();
     for mut hit in findings {
         let via = std::mem::take(&mut hit.via);
-        sites.entry(hit).or_default().extend(via);
+        let paths = hit.paths.take();
+        let (routes, display) = sites.entry(hit).or_default();
+        routes.extend(via);
+        if display.is_none() || paths < *display {
+            *display = paths;
+        }
     }
     sites
         .into_iter()
-        .map(|(mut hit, via)| {
+        .map(|(mut hit, (via, paths))| {
+            hit.paths = paths;
             hit.via = via.into_iter().collect();
             hit
         })
@@ -135,43 +276,14 @@ pub(crate) fn distinct(findings: Vec<Finding>) -> Vec<Finding> {
 pub(crate) fn direct(rules: &[Rule], refs: &[Reference]) -> Vec<Finding> {
     let mut findings = Vec::new();
     for rule in rules {
-        for r in refs {
-            if matches!(
-                r.kind.as_str(),
-                "usage_export"
-                    | "definition"
-                    | "module"
-                    | "api"
-                    | "api_hidden"
-                    | "construct"
-                    | "unsafe"
-                    | "ffi"
-            ) {
-                continue;
-            }
+        for r in refs.iter().filter(|r| r.is_dependency()) {
             if (matches(&rule.from, &r.source_module) || matches(&rule.from, &r.source))
                 && rule
                     .to
                     .iter()
                     .any(|t| matches(t, &r.target) || r.via.iter().any(|v| matches(t, v)))
             {
-                findings.push(Finding {
-                    rule: rule.id.clone(),
-                    source: r.source.clone(),
-                    target: r.target.clone(),
-                    kind: r.kind.clone(),
-                    origin: if r.origin.is_empty() {
-                        "source".into()
-                    } else {
-                        r.origin.clone()
-                    },
-                    reason: rule.reason.clone(),
-                    via: r.via.clone(),
-                    severity: Severity::Error,
-                    location: Some(r.location()),
-                    occurrence: r.occurrence,
-                    ..Default::default()
-                });
+                findings.push(r.hit(&rule.id, &rule.reason));
             }
         }
     }

@@ -1,3 +1,4 @@
+use crate::identity::{Identity, Names};
 use crate::symbols::{api_kind, definition_path};
 use crate::workspace_paths::WorkspacePaths;
 use rustc_hir::def::{DefKind, Res};
@@ -44,6 +45,13 @@ pub(crate) struct Reference {
     target_unit: String,
     impl_trait: Option<String>,
     origin: String,
+    origin_unit: Option<String>,
+    #[serde(skip_serializing_if = "Identity::plain")]
+    source_key: Identity,
+    #[serde(skip_serializing_if = "Identity::plain")]
+    target_key: Identity,
+    #[serde(skip_serializing_if = "Identity::plain")]
+    origin_key: Identity,
     via: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     import_leaf: Option<String>,
@@ -53,8 +61,11 @@ pub(crate) struct Reference {
     kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     usage: Option<crate::usage::Declaration>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    api_owner: Option<String>,
+    // Only the compiler graph uses these indices. They can change on any edit.
+    categories: (&'static str, &'static str),
+    source_index: u32,
+    target_index: u32,
+    module_index: u32,
     occurrence: (u64, usize),
     #[serde(skip_serializing_if = "Option::is_none")]
     substitution: Option<u64>,
@@ -66,6 +77,7 @@ pub(crate) struct Reference {
 
 pub(crate) struct Collector<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
+    names: Names<'tcx>,
     paths: &'a mut WorkspacePaths,
     macros_seen: HashSet<ExpnId>,
     guarded: HashMap<BytePos, Span>,
@@ -82,6 +94,7 @@ pub(crate) struct Collector<'a, 'tcx> {
 impl<'a, 'tcx> Collector<'a, 'tcx> {
     pub(crate) fn new(tcx: TyCtxt<'tcx>, paths: &'a mut WorkspacePaths) -> Self {
         Self {
+            names: Names::new(tcx),
             prelude_bindings: crate::compiler::prelude_bindings(tcx),
             tcx,
             paths,
@@ -237,10 +250,10 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         kind: &'static str,
         mut via: Vec<String>,
     ) {
-        let origin = span
-            .macro_backtrace()
-            .find_map(|exp| exp.macro_def_id)
-            .map_or_else(|| "source".to_owned(), |def| definition_path(self.tcx, def));
+        let expansion = span.macro_backtrace().find_map(|exp| exp.macro_def_id);
+        let origin =
+            expansion.map_or_else(|| "source".to_owned(), |def| definition_path(self.tcx, def));
+        let origin_key = expansion.map_or(Identity::Plain, |def| self.names.evidence(def, &origin));
         let site = crate::macro_sites::occurrence_site(self.tcx, id, kind, span);
         let Some(span) = source_site(span) else {
             return;
@@ -276,13 +289,24 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             ));
         }
         let target_module = self.module_of(target);
+        if self.tcx.is_foreign_item(target)
+            && self.tcx.def_kind(self.tcx.parent(self.tcx.parent(target))) == DefKind::Mod
+            && let Some(name) = self.tcx.opt_item_name(target)
+        {
+            via.push(format!("{target_module}::{name}"));
+        }
         let target_unit = format!("{:?}", self.tcx.stable_crate_id(target.krate));
         let usage = if kind == "definition" || kind == "module" {
             crate::usage::declaration(self.tcx, target)
         } else {
             None
         };
+        let owner = self.source_owner(id);
+        let source = definition_path(self.tcx, owner);
+        let source_key = self.names.evidence(owner, &source);
+        let resolved = target;
         let target = definition_path(self.tcx, target);
+        let target_key = self.names.evidence(resolved, &target);
         via.retain(|path| path != &target);
         via.sort();
         via.dedup();
@@ -294,7 +318,11 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             substitution: None,
             forwarded: Vec::new(),
             conditional: Vec::new(),
-            source: definition_path(self.tcx, self.source_owner(id)),
+            source,
+            source_key,
+            origin_unit: expansion.map(|id| format!("{:?}", self.tcx.stable_crate_id(id.krate))),
+            target_key,
+            origin_key,
             source_module: definition_path(self.tcx, self.tcx.parent_module(id).to_def_id()),
             target,
             target_module,
@@ -309,7 +337,13 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
                 None
             },
             usage,
-            api_owner: None,
+            categories: (
+                crate::identity::category(self.tcx.def_kind(owner)),
+                crate::identity::category(self.tcx.def_kind(resolved)),
+            ),
+            source_index: owner.index.as_u32(),
+            target_index: resolved.index.as_u32(),
+            module_index: self.tcx.parent_module(id).to_def_id().index.as_u32(),
             origin,
             import_leaf: None,
             upstream: Vec::new(),
@@ -353,7 +387,9 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         let before = self.references.len();
         self.record(id, id.owner.to_def_id(), span, kind, Vec::new());
         if self.references.len() != before && matches!(kind, "unsafe" | "ffi") {
-            self.references.last_mut().unwrap().target = format!("@{kind}");
+            let reference = self.references.last_mut().unwrap();
+            reference.target = format!("@{kind}");
+            reference.target_key = Identity::Plain;
         }
     }
 

@@ -28,8 +28,12 @@ macro_rules! fetch { ($r:expr) => { let _ = $r.data; }; }
 """
     # Each function contributes one reference per target and invocation
     # input, whether the compiler observes it in one unit or in both.
-    declaration = ("ffi", "macro_waiver::native::{extern#0}", "@ffi", "ffi", "source")
-    expected = {declaration}
+    # Anonymous extern blocks have no stable label. Their gateway
+    # findings remain open independently of calls to named functions.
+    owner = "rust1[macro-waiver/lib/macro_waiver:"
+    declaration = ("ffi", "unproven:" + owner + "unknown:unknown]::macro_waiver::native::{extern#0}",
+                   "@ffi", "ffi", "source")
+    expected = set()
     targets = set()
 
     def expect(name, target, kind, origin="batch"):
@@ -164,18 +168,26 @@ only_from=[]
 
     def key(row):
         k = row["key"]
-        return row["rule"], k["source"], k["target"], k["kind"], k["origin"]
+        if k["source"].startswith("unproven:"):
+            return row["rule"], k["source"], k["target"], k["kind"], k["origin"]
+        kind = k["kind"]
+        category = {"construct": "struct", "type": "struct", "field": "field",
+                    "trait": "trait", "macro": "macro"}.get(kind, "fn")
+        ancestry = "{0:struct}" if kind == "field" else ""
+        scope = f"{owner}fn:{category}{ancestry}]::"
+        assert k["source"].startswith(scope), k
+        target = k["target"]
+        return row["rule"], k["source"].removeprefix(scope), target, kind, k["origin"]
 
     check = [cli, "check", "--strict-waivers", "--format", "json"]
 
     def verify_counts(command, n):
-        report = json.loads(run(command, ws, n - 1))
+        report = json.loads(run(command, ws, 1))
         assert not report["coverage"]["gaps"]
-        assert len(report["waiver_counts"]) == len(expected)
+        assert {key(row) for row in report["waiver_counts"]} == expected | {declaration}
         for row in report["waiver_counts"]:
-            assert key(row) in expected
-            seen = 1 if key(row) == declaration else n
-            assert (row["observed"], row["allowed"], row["open"]) == (seen, 1, seen - 1), row
+            counts = (1, 0, 1) if key(row) == declaration else (n, 1, n - 1)
+            assert (row["observed"], row["allowed"], row["open"]) == counts, row
 
     for n in (1, 2):
         code = program.replace("VALUES", "any()=>a" if n == 1 else "test=>a,not(test)=>b")
@@ -186,7 +198,6 @@ only_from=[]
         draft = reviewed(run([cli, "init"], ws))
         counts = {key(w): w["count"] for w in tomllib.loads(draft)["waivers"]}
         assert counts.keys() == expected, counts.keys() ^ expected
-        assert counts.pop(declaration) == 1
         assert all(v == n for v in counts.values()), {k: v for k, v in counts.items() if v != n}
         if n == 1:
             config.write_text(draft, encoding="utf-8")

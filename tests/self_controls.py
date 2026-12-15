@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import subprocess
+import tomllib
 
 CLI_CRATE = Path("crates/cratelens")
 DRIVER_CRATE = Path("crates/cratelens-driver")
@@ -134,13 +135,15 @@ def introduce_violations(ws):
 
 
 def unused_waiver(ws, scenario):
-    with (ws / "cratelens.toml").open("a", encoding="utf-8") as out:
-        out.write(f'''\n[[waivers]]
+    retired = f'''\n[[waivers]]
 rule = "pure-judge"
 scenario = {json.dumps(scenario)}
 count = 1
 key = {{ source = "cratelens::judge::retired", target = "std::fs::read", kind = "call", origin = "source" }}
-''')
+'''
+    with (ws / "cratelens.toml").open("a", encoding="utf-8") as out:
+        out.write(retired)
+    return tomllib.loads(retired)["waivers"]
 
 
 def confirm_violations(ws, data):
@@ -163,7 +166,7 @@ def confirm_violations(ws, data):
     cycles = [f["hops"] for f in findings if f["rule"] == "module-cycles"]
     for file, pair in ((CLI_LIB, {"cratelens::init", "cratelens::policy"}),
                        (DRIVER_LIB, {"cratelens_driver::inputs", "cratelens_driver::symbols"})):
-        cycle, = [hops for hops in cycles if {h["source"] for h in hops} == pair]
+        cycle, = [hops for hops in cycles if {h["paths"]["source"] for h in hops} == pair]
         lines = (ws / file).read_text(encoding="utf-8").splitlines()
         for hop in cycle:
             at = hop["location"]

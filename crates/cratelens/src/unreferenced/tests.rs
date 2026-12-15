@@ -1,0 +1,151 @@
+use super::*;
+use crate::judge::Declaration;
+
+// Give the small graph fixtures distinct local indices.
+fn index(symbol: &str) -> u32 {
+    symbol
+        .bytes()
+        .fold(0u32, |n, b| n.wrapping_mul(31).wrapping_add(b.into()))
+}
+
+fn declaration(unit: &str, symbol: &str, entry: bool) -> Reference {
+    Reference {
+        kind: "definition".into(),
+        unit: unit.into(),
+        target_unit: unit.into(),
+        target: symbol.into(),
+        source: symbol.into(),
+        target_index: index(symbol),
+        source_index: index(symbol),
+        usage: Some(Declaration {
+            candidate: true,
+            roots: if entry { vec!["entry".into()] } else { vec![] },
+            ..Default::default()
+        }),
+        file: "src/lib.rs".into(),
+        line: 2,
+        column: 1,
+        ..Default::default()
+    }
+}
+
+fn call(unit: &str, source: &str, target_unit: &str, target: &str) -> Reference {
+    Reference {
+        kind: "call".into(),
+        unit: unit.into(),
+        source: source.into(),
+        source_index: index(source),
+        target_index: index(target),
+        target_unit: target_unit.into(),
+        target: target.into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn foreign_dispatch_depends_on_the_reachable_workspace_receiver() {
+    let rule = Rule::default();
+    let mut refs = vec![
+        declaration("app", "app::main", true),
+        declaration("domain", "domain::Live", false),
+        declaration("domain", "domain::Dead", false),
+        declaration("contracts", "contracts::Trait::dispatch", false),
+        call("app", "app::main", "domain", "domain::Live"),
+    ];
+    for (method, owner) in [
+        ("app::live_impl", Some(("domain", "domain::Live"))),
+        ("app::dead_impl", Some(("domain", "domain::Dead"))),
+        ("app::foreign_impl", Some(("std", "std::Foreign"))),
+        ("app::non_adt_impl", None),
+    ] {
+        let mut implementation = declaration("app", method, false);
+        let d = implementation.usage.as_mut().unwrap();
+        d.owner_type = owner.map(|(u, n)| (u.into(), index(n)));
+        d.trait_member = Some(("contracts".into(), index("contracts::Trait::dispatch")));
+        refs.push(implementation);
+    }
+    let observed = observe(&rule, &refs);
+    let dead: BTreeSet<_> = observed
+        .findings(&rule, &observed.reached)
+        .into_iter()
+        .map(|f| f.target)
+        .collect();
+    assert_eq!(
+        dead,
+        BTreeSet::from(["app::dead_impl".into(), "domain::Dead".into()])
+    );
+    for method in ["app::foreign_impl", "app::non_adt_impl"] {
+        assert!(observed.roots[method].contains("potential-external-trait-dispatch"));
+    }
+    assert!(!observed.roots.contains_key("app::live_impl"));
+}
+
+#[test]
+fn test_units_contribute_neither_candidates_nor_edges_when_excluded() {
+    let mut test = declaration("tests", "tests::case", false);
+    test.usage.as_mut().unwrap().roots.push("test".into());
+    test.test_unit = true;
+    let mut test_call = call("tests", "tests::case", "app", "app::used_by_test");
+    test_call.test_unit = true;
+    let refs = [
+        declaration("app", "app::used_by_test", false),
+        test,
+        test_call,
+    ];
+    let rule: Rule = toml::from_str("").unwrap();
+    let with_tests = observe(&rule, &refs);
+    assert!(with_tests.findings(&rule, &with_tests.reached).is_empty());
+    let rule: Rule = toml::from_str("include_tests = false").unwrap();
+    let production = observe(&rule, &refs);
+    let findings = production.findings(&rule, &production.reached);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].target, "app::used_by_test");
+    assert!(production.roots.is_empty());
+}
+
+#[test]
+fn uses_only_paths_present_together_in_a_compilation() {
+    let rule = Rule {
+        from: "domain::unused".into(),
+        ..Default::default()
+    };
+    let observations = [("debug", true), ("optimized", false)].map(|(unit, first)| {
+        let mut refs = vec![
+            declaration(unit, "app::main", true),
+            declaration(unit, "domain::bridge", false),
+            declaration(unit, "domain::unused", false),
+        ];
+        refs.push(if first {
+            call(unit, "app::main", unit, "domain::bridge")
+        } else {
+            call(unit, "domain::bridge", unit, "domain::unused")
+        });
+        observe(&rule, &refs)
+    });
+    let reached = observations
+        .iter()
+        .flat_map(|o| o.reached.iter().cloned())
+        .collect();
+    for observation in observations {
+        assert_eq!(observation.findings(&rule, &reached).len(), 1);
+    }
+}
+
+#[test]
+fn cross_crate_use_matches_the_compiler_unit_and_traverses_outside_the_selection() {
+    let rule = Rule {
+        from: "domain::api".into(),
+        ..Default::default()
+    };
+    let mut refs = vec![
+        declaration("app", "app::main", true),
+        declaration("linked", "domain::api", false),
+        call("app", "app::main", "app", "app::bridge"),
+        call("app", "app::bridge", "unrelated", "domain::api"),
+    ];
+    let initial = observe(&rule, &refs);
+    assert_eq!(initial.findings(&rule, &initial.reached).len(), 1);
+    refs.push(call("app", "app::bridge", "linked", "domain::api"));
+    let observed = observe(&rule, &refs);
+    assert!(observed.findings(&rule, &observed.reached).is_empty());
+}

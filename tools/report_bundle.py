@@ -125,6 +125,10 @@ def verify(files, code=None, require_policy=False, selected=()):
         for fmt in ("markdown", "json"):
             if props.get(fmt + "Sha256") != hashlib.sha256(files[fmt]).hexdigest():
                 raise ValueError(f"Missing or inconsistent CrateLens {fmt} digest")
+    if "rust_evidence_version" in report or "rustEvidenceVersion" in props:
+        versions = (report.get("rust_evidence_version"), props.get("rustEvidenceVersion"))
+        if "jsonSha256" not in props or any(type(v) is not int or v != 1 for v in versions):
+            raise ValueError("Missing or inconsistent CrateLens evidence version or digests")
     policy = report["policy_snapshot"] or {}
     if not isinstance(policy, dict):
         raise ValueError("Invalid CrateLens policy snapshot")

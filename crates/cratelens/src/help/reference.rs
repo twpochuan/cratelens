@@ -17,7 +17,7 @@ Add this to a version = 1 policy for a crate named app. Use one source
 module or item and one or more destinations. Use ::** to include children.
 Imports, aliases, type uses and function values can count even without a
 call. Calling a helper outside domain that reads the file is indirect.
-To cover all routes to a definition, include its resolved target. An
+To cover all routes to a definition, use paths.target. An
 alias behind a dependency outside the workspace can be missing from via
 when compiler metadata omits the upstream binding.
 
@@ -70,7 +70,7 @@ public items.
 To narrow this example to one type, expose it in a disposable copy. Start
 with a broad selector and run
   cratelens check --config cratelens.toml --format json
-Read target on the matching finding. The compiler can resolve the public spelling
+Read paths.target on the finding. The compiler can resolve the spelling
 std::io::Error to std::io::error::Error or core::io::error::Error. If both
 module selectors miss the type, try ["**"] on a tiny example. Use the
 reported definition path and repeat the failing test.
@@ -311,7 +311,7 @@ direct read in app::domain::load under dev.
 rule = "domain-files"
 scenario = "dev"
 count = 1
-key = { source = "app::domain::load", target = "std::fs::read", kind = "call", origin = "source" }
+key = { source = "rust1[app/lib/app:fn:fn]::app::domain::load", target = "std::fs::read", kind = "call", origin = "source" }
 ```
 
 Without named scenarios copy the entire configuration signature. The rule,
@@ -324,9 +324,14 @@ each reported cycle group. The waiver count includes each distinct site
 on that edge once across all cyclic groups in the scenario. The primary
 location points to an open edge, which can be outside the shortest cycle.
 
-Recheck keys containing compiler-generated names such as {impl#0} or
-{use#1} after reordering declarations or changing conditional builds.
-A number can move to a different definition.
+Rust evidence keys include a rust1[ prefix with the Cargo package and
+target. Use paths and via for selectors. A changed impl number alone
+does not change a verified key. A key with an unproven:rust1[ endpoint
+cannot be waived. The policy notice counts affected findings. The init
+command explains skipped proposals on stderr. Fix the violation or
+give the declaration a stable name and recheck.
+After upgrading, compare old grants with the new waiver_counts.
+Review each replacement. An identity_changed row cannot prove a fix.
 
 Run 'cratelens check --config cratelens.toml --strict-waivers'.
 With complete applicable evidence, unused_allow now fails. After a fix reduce count or delete the entry at
@@ -369,7 +374,8 @@ Prefer cratelens.json for automation. Check schema_version before parsing.
   execution.inactive_items  Sampled locations and broad cfg conditions
   execution.inactive_items_truncated  More than twelve samples available
   scenarios.NAME          Named build verdict, execution and coverage
-  findings                Rule, source, target, kind, severity and location
+  findings                Rule, kind, severity, location and evidence key
+  findings[].paths        Rust source, target and origin paths for display
                           when available. Inspect via, origin and reason.
   waiver_counts           Observed, allowed and open counts by evidence key
   policy_snapshot         Policy recorded for comparison

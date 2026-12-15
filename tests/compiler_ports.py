@@ -97,20 +97,20 @@ def imports(ws, check):
             public = {"sample::exports::Public", "sample::facade::Token", "sample::generated::Generated"}
             if name == "all":
                 public.add("sample::hidden::Hidden")
-            assert sorted(f["source"] for f in findings if f["rule"] == name) == sorted(public), findings
+            assert sorted(f["paths"]["source"] for f in findings if f["rule"] == name) == sorted(public), findings
         observed = []
         for f in findings:
             if f["rule"] not in {"io", "memory", "trait"}:
                 continue
             assert f["location"]["file"] == "sample/src/lib.rs", f
-            observed.append((f["location"]["line"], f["kind"], f["source"].split("::")[-1]))
+            observed.append((f["location"]["line"], f["kind"], f["paths"]["source"].split("::")[-1]))
             if f["rule"] == "trait":
-                assert "api::a::Trait::value" in f["via"] and f["target"].endswith("::value"), f
+                assert "api::a::Trait::value" in f["via"] and f["paths"]["target"].endswith("::value"), f
             if f["rule"] == "memory":
-                path = "mem::forget" if f["source"] == "sample::nested" else "mem::drop"
-                assert f["target"] == "core::" + path and "std::" + path in f["via"], f
+                path = "mem::forget" if f["paths"]["source"] == "sample::nested" else "mem::drop"
+                assert f["paths"]["target"] == "core::" + path and "std::" + path in f["via"], f
             if f["rule"] == "io":
-                assert f["target"] == "std::fs::read" and "std::read" not in f.get("via", []), f
+                assert f["paths"]["target"] == "std::fs::read" and "std::read" not in f.get("via", []), f
         assert sorted(observed) == [
             (2, "import", "check"), (3, "call", "check"), (4, "call", "check"),
             (7, "call", "before"), (8, "import", "before"), (9, "method", "before"),
@@ -200,7 +200,7 @@ to = ["std::option::Option::Some", "std::sync::atomic::Ordering::SeqCst", "std::
         ("type", "type", ["type_only", "qualified", "nested", "surviving"]),
     ]:
         rows = [f for f in result["findings"] if f["rule"] == rule]
-        assert sorted((f["source"], f["kind"]) for f in rows) == sorted(
+        assert sorted((f["paths"]["source"], f["kind"]) for f in rows) == sorted(
             ("sample::" + name, kind) for name in wanted
         ), rows
 
@@ -208,8 +208,8 @@ to = ["std::option::Option::Some", "std::sync::atomic::Ordering::SeqCst", "std::
     expected += [("sample::" + name, kind) for name in ("inline", "wrapped", "deep", "reexport")
                  for kind in ("type", "call")]
     rows = result["findings"]
-    assert sorted((f["source"], f["kind"]) for f in rows if f["rule"] == "wrapper") == sorted(expected), rows
-    assert sorted((f["source"], f["kind"]) for f in rows if f["rule"] == "variant") == [
+    assert sorted((f["paths"]["source"], f["kind"]) for f in rows if f["rule"] == "wrapper") == sorted(expected), rows
+    assert sorted((f["paths"]["source"], f["kind"]) for f in rows if f["rule"] == "variant") == [
         ("sample::variant", "call"), ("sample::variant", "value"), ("sample::variant", "value")
     ], rows
 
@@ -277,18 +277,18 @@ only_from=[]
     assert len(references) == len(calls), references
     for line, hit in calls.items():
         if line in (21, 23, 24):
-            assert hit["target"].endswith("::read") and "actions::Worker::read" in hit["via"], hit
+            assert hit["paths"]["target"].endswith("::read") and "actions::Worker::read" in hit["via"], hit
             assert "actions::Port::read" in hit["via"], hit
     assert {line: hit["kind"] for line, hit in calls.items()} == {
         21: "method", 22: "method", 23: "call", 24: "call", 25: "value",
         27: "value", 29: "value", 31: "value", 32: "call", 35: "method", 36: "method",
     }, calls
     for line in (22, 25, 36):
-        assert calls[line]["target"] == "actions::Port::read", calls[line]
-    assert calls[35]["target"] == "actions::Dyn::send"
-    assert calls[31]["target"] == "actions::Port::X"
-    assert calls[32]["target"] == "actions::Ticket"
-    assert sorted((f["location"]["line"], f["target"]) for f in findings if f["rule"] == "native") == [
+        assert calls[line]["paths"]["target"] == "actions::Port::read", calls[line]
+    assert calls[35]["paths"]["target"] == "actions::Dyn::send"
+    assert calls[31]["paths"]["target"] == "actions::Port::X"
+    assert calls[32]["paths"]["target"] == "actions::Ticket"
+    assert sorted((f["location"]["line"], f["paths"]["target"]) for f in findings if f["rule"] == "native") == [
         (33, "@ffi"), (33, "@unsafe"), (37, "@ffi")
     ]
     # The library has no reachable roots. Named trait, impl and free constants
@@ -361,7 +361,7 @@ include_doc_hidden=true
 forbid_types=["api::Ticket"]
 """, 1)
     def rows(rule, kind=None):
-        return sorted((f["source"], f["location"]["line"]) for f in result["findings"]
+        return sorted((f["paths"]["source"], f["location"]["line"]) for f in result["findings"]
                       if f["rule"] == rule and f["location"] and (kind is None or f["kind"] == kind))
     assert rows("renamed", "call") == [
         ("sample::bad", 2), ("sample::parent::child::nested", 14), ("sample::through_parent", 16)
@@ -400,11 +400,11 @@ from="sample::**"
 to=["std::mem::drop"]
 """, 1)
     calls = [f for f in result["findings"] if f["kind"] == "call"]
-    resolved = {f["source"]: f["via"] for f in calls if f["rule"] == "definition"}
+    resolved = {f["paths"]["source"]: f["via"] for f in calls if f["rule"] == "definition"}
     assert len(resolved) == 2 and "store::allowed" in resolved["sample::selected"], resolved
     assert "store::blocked" in resolved["sample::sibling"], resolved
     assert "api::blocked" not in resolved["sample::sibling"], resolved
-    matched = [f["source"] for f in calls if f["rule"] == "facade"]
+    matched = [f["paths"]["source"] for f in calls if f["rule"] == "facade"]
     if result["execution"]["compiler"]["release"] == "1.97.1":
         # The older metadata ends at the excluded crate.
         assert not matched or matched == ["sample::selected"], matched
@@ -431,10 +431,10 @@ from="sample::**"
 to=["std::mem::drop", "std::mem::renamed", "api::renamed"]
 """, 1)
     calls = [f for f in report["findings"] if f["kind"] == "call"]
-    assert sorted(f["target"] for f in calls if f["rule"] == "resolved") == [
+    assert sorted(f["paths"]["target"] for f in calls if f["rule"] == "resolved") == [
         "core::mem::drop", "core::mem::forget"
     ], calls
-    hits = [f["source"] for f in calls if f["rule"] == "spelling"]
+    hits = [f["paths"]["source"] for f in calls if f["rule"] == "spelling"]
     assert hits in ([], ["sample::wild"]), hits
     if report["execution"]["compiler"]["release"] != "1.97.1":
         assert hits == ["sample::wild"], calls

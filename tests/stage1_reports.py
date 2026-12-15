@@ -71,7 +71,10 @@ def portable(workspace, newline, validator):
     assert reads == {name: hashlib.sha256((ws / name).read_bytes()).hexdigest()
                      for name in ["src/lib.rs", "src/odd file.rs"]}
     site, = report["findings"]
-    assert (site["rule"], site["source"], site["target"]) == ("path-check", "portable::logic::caller", "portable::logic::blocked")
+    assert (site["rule"], site["source"], site["target"]) == (
+        "path-check", "rust1[portable/lib/portable:fn:fn]::portable::logic::caller", "portable::logic::blocked")
+    assert site["paths"] == {"source": "portable::logic::caller",
+                             "target": "portable::logic::blocked", "origin": "source"}
     assert site["location"]["file"] == "src/odd file.rs" and site["location"]["line"] == 2
     assert site["location"]["column"] == 19
     txt = check(ws, "text", 1)

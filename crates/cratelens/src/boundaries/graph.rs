@@ -1,12 +1,13 @@
 use super::rules::{BoundaryPolicy, CycleRule, Scope};
 use crate::judge::Reference;
-use crate::report::{Finding, Hop, Location};
+use crate::report::{Finding, Hop, Location, Paths};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct Node {
     name: String,
     unit: String,
+    path: String,
 }
 // Compiler-generated source and target names can be renumbered by
 // unrelated conditional imports or impls. Count sites on the logical
@@ -139,6 +140,11 @@ fn hop(from: &Node, to: &Node, edges: &Edges, ranks: Option<&Ranks<'_>>) -> Hop 
         }
     }
     Hop {
+        paths: Paths {
+            source: from.path.clone(),
+            target: to.path.clone(),
+            ..Paths::default()
+        },
         source: from.name.clone(),
         target: to.name.clone(),
         count: values.values().map(BTreeSet::len).sum(),
@@ -153,11 +159,20 @@ pub(super) fn cycles(
     refs: &[Reference],
     out: &mut Vec<Finding>,
 ) {
-    let units = refs
-        .iter()
-        .filter(|r| r.kind == "module")
-        .map(|r| r.unit.as_str())
-        .collect::<BTreeSet<_>>();
+    let mut units = BTreeSet::new();
+    let mut modules = BTreeMap::new();
+    for r in refs.iter().filter(|r| r.kind == "module") {
+        units.insert(r.unit.as_str());
+        let key = (r.unit.as_str(), r.target.as_str());
+        let known = r.target_key != crate::judge::Identity::Unproven;
+        modules.insert(key, known && !modules.contains_key(&key));
+    }
+    let endpoint = |unit: &str, path: &str, mut name: String| {
+        if rule.scope == Scope::Module && modules.get(&(unit, path)) != Some(&true) {
+            name.insert_str(0, "unproven:");
+        }
+        name
+    };
     let mut edges = Edges::new();
     let mut forward = Links::new();
     let mut reverse = Links::new();
@@ -174,11 +189,13 @@ pub(super) fn cycles(
             continue;
         };
         let from = Node {
-            name: a,
+            name: endpoint(&r.unit, &a, r.owner_path(&a)),
+            path: a,
             unit: r.unit.clone(),
         };
         let to = Node {
-            name: b,
+            name: endpoint(&r.target_unit, &b, r.destination(&b)),
+            path: b,
             unit: r.target_unit.clone(),
         };
         if from == to {
@@ -212,6 +229,15 @@ pub(super) fn cycles(
         }
         out.push(Finding {
             rule: rule.id.clone(),
+            paths: Some(Paths {
+                source: path[0].path.clone(),
+                target: path
+                    .iter()
+                    .map(|n| n.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" -> "),
+                ..Paths::default()
+            }),
             source: path[0].name.clone(),
             target: path
                 .iter()

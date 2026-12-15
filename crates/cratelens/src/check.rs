@@ -137,6 +137,12 @@ fn analyze_selected(
                 }
             }
             for rule in &p.unreferenced {
+                missing_usage.extend(crate::unreferenced::Observation::reconcile(
+                    runs.iter_mut()
+                        .filter_map(|run| run.analysis.usage.get_mut(&rule.id)),
+                    &rule.id,
+                    &reached[&rule.id],
+                ));
                 for selector in &rule.roots {
                     let reason = format!("explicit: {selector}");
                     if !runs

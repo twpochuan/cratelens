@@ -431,16 +431,16 @@ impl<'tcx> Collector<'_, 'tcx> {
             upstream.sort();
             upstream.dedup();
             reference.upstream = upstream;
-            reference.import_leaf = leaf.map(|leaf| {
-                // A shared terminal or alias alone cannot distinguish
-                // repetitions that substitute different module prefixes.
+            if let Some(leaf) = leaf {
+                let label = leaf.label(path.res.ns());
+                reference.source_key = reference.source_key.imported(&reference.source, &label);
                 let inputs: Vec<_> = leaf
                     .inputs()
                     .filter(|s| !s.is_dummy())
                     .filter_map(|s| self.paths.location(self.tcx.sess.source_map(), s))
                     .collect();
-                format!("{} {inputs:?}", leaf.label(path.res.ns()))
-            });
+                reference.import_leaf = Some(format!("{label} {inputs:?}"));
+            }
             reference.exports = exports;
         }
     }

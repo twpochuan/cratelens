@@ -284,10 +284,10 @@ pub mod infra {
                     if f["scenario"] == name and f["severity"] == "error"]
         # Both directions occur in the cycle. Only domain -> infra must be blocked.
         for rule in ("direction", "modules.app"):
-            edges = {(f["source"], f["target"]) for f in findings if f["rule"] == rule}
+            edges = {(f["paths"]["source"], f["paths"]["target"]) for f in findings if f["rule"] == rule}
             assert edges == {("app::domain::load", "app::infra::command")}, (name, rule, edges)
         assert any(f["rule"] == "process-access" and f["kind"] == "call"
-                   and f["source"] == "app::domain::load"
+                   and f["paths"]["source"] == "app::domain::load"
                    and "std::process::Command::new" in f.get("via", []) for f in findings), findings
         leaked = {f["target"] for f in findings if f["rule"] == "portable-api"}
         compiler = violations["scenarios"][name]["execution"]["compiler"]["release"]
@@ -360,7 +360,7 @@ def main():
         assert probe(0, "rule_changed")["rules"][0]["change"] == "modified"
         cfg.write_text(POLICY + '[[waivers]]\nrule="store"\ncount=1\nscenario=' +
                        json.dumps(orig["execution"]["scenario"]) +
-                       '\nkey={source="demo::caller",target="demo::blocked",kind="call",origin="source"}\n')
+                       '\nkey={source="rust1[demo/lib/demo:fn:fn]::demo::caller",target="demo::blocked",kind="call",origin="source"}\n')
         assert probe(0, "waived")["waivers"][0]["change"] == "added"
         summary = run(offline, "diff", base, head, status=0)
         assert "Waivers with changes: 1" in summary[:8000] and "VIOLATION → PASS" in summary[:8000]

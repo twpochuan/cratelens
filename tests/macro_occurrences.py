@@ -346,20 +346,23 @@ macro_rules! helper { () => { 0 }; }
         targets.append(destination)
         if kind == "method":
             # The selector uses the public path, the key uses the definition.
-            destination = module + "::infra::{impl#0}::write"
+            destination = f"{module}::infra::{{impl {module}::infra::X fn}}::write"
         if isinstance(count, tuple):
             targets.append(f"{module}::send")
         for rule in ["direct", "gate"]:
-            caller = module + "::check"
+            def caller(category):
+                return f"rust1[macro-waiver/lib/macro_waiver:fn:{category}]::{module}::check"
+
+            owner = caller("method" if kind == "method" else "fn")
             if isinstance(count, tuple):
                 calls, direct, relayed = count
-                expected[rule, caller, module + "::send", "macro", module + "::batch"] = calls
+                expected[rule, caller("macro"), module + "::send", "macro", module + "::batch"] = calls
                 if direct:
-                    expected[rule, caller, destination, kind, module + "::send"] = direct
+                    expected[rule, owner, destination, kind, module + "::send"] = direct
                 if relayed:
-                    expected[rule, caller, destination, kind, module + "::relay"] = relayed
+                    expected[rule, owner, destination, kind, module + "::relay"] = relayed
             else:
-                expected[rule, caller, destination, kind, module + "::batch"] = count
+                expected[rule, owner, destination, kind, module + "::batch"] = count
 
     (ws / "src/lib.rs").write_text(source, encoding="utf-8")
     config = ws / "cratelens.toml"

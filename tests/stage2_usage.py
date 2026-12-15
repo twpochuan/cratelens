@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import tempfile
 
+import usage_owners
+
 ROOT = Path(__file__).resolve().parents[1]
 CLI = (ROOT / Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug" /
        ("cratelens.exe" if os.name == "nt" else "cratelens")).resolve()
@@ -27,7 +29,11 @@ def check(ws, expected, *args):
 
 
 def usage_findings(report):
-    return {f["source"]: f for f in report["findings"] if f["kind"] == "unreferenced"}
+    # These fixtures have one declaration per path per scenario. Never let a
+    # dictionary silently discard multiple observations from the same build.
+    rows = [f for f in report["findings"] if f["kind"] == "unreferenced"]
+    assert len({(f.get("scenario"), f["paths"]["source"]) for f in rows}) == len(rows), rows
+    return {f["paths"]["source"]: f for f in rows}
 
 
 def assert_roots(execution):
@@ -218,6 +224,7 @@ def forwarded_glob(ws):
 def main():
     os.environ.setdefault("RUSTUP_TOOLCHAIN", subprocess.check_output(
         ["rustup", "show", "active-toolchain"], cwd=ROOT, encoding="utf-8").split()[0])
+    usage_owners.verify(CLI, check)
     with tempfile.TemporaryDirectory(prefix="cratelens reexports ") as tmp:
         forwarded_glob(Path(tmp))
     with tempfile.TemporaryDirectory(prefix="cratelens usage ") as tmp:
@@ -232,6 +239,7 @@ def main():
         subprocess.run(["cargo", "metadata", "--offline", "--format-version=1"], cwd=ws,
                        stdout=subprocess.DEVNULL, check=True)
         derive_and_test_usage(ws)
+        usage_owners.derive(ws, check)
     with tempfile.TemporaryDirectory(prefix="cratelens const body ") as tmp:
         ws = Path(tmp)
         (ws / "src").mkdir()

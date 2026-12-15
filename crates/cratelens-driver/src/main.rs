@@ -13,6 +13,7 @@ extern crate rustc_span;
 
 mod compiler;
 mod facts;
+mod identity;
 mod inputs;
 mod macro_sites;
 mod symbols;
@@ -160,7 +161,7 @@ fn main() -> ExitCode {
         }
         [flag] if flag == "--identity" => {
             println!(
-                "{} {} {} facts-v6",
+                "{} {} {} facts-v7",
                 env!("CRATELENS_RUSTC_COMMIT"),
                 env!("CRATELENS_RUSTC_HOST"),
                 env!("CARGO_PKG_VERSION")

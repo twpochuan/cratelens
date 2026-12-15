@@ -8,6 +8,7 @@ import tempfile
 
 import compiler_ports
 import cycle_sites
+import evidence_owners
 from review_waivers import reviewed
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,9 +44,9 @@ def qualification(ws):
     for caller in ["qualified", "renamed", "glob", "direct"]:
         result = check(ws, rule.format(caller=caller), 1)
         assert any(
-            f["target"] == "core::mem::drop"
+            f["paths"]["target"] == "core::mem::drop"
             and f["location"]["file"] == "app/src/lib.rs"
-            and f["source"] == "app::consumer::" + caller
+            and f["paths"]["source"] == "app::consumer::" + caller
             for f in result["findings"]
         ), result
     check(ws, rule.format(caller="explicit_core"), 0)
@@ -54,23 +55,23 @@ def qualification(ws):
         '[[rules.forbid]]\nfrom="app::consumer::implicit_prelude"\nto=["std::**"]',
         1,
     )
-    assert any(f["target"] == "core::mem::drop" for f in implicit["findings"]), implicit
+    assert any(f["paths"]["target"] == "core::mem::drop" for f in implicit["findings"]), implicit
     check(ws, '[[rules.forbid]]\nfrom="store::**"\nto=["std::**"]', 0)
     check(ws, '[[rules.forbid]]\nfrom="app::consumer::local_core"\nto=["std::**"]', 0)
     gateway = '[[rules.gateway]]\nid="named"\ntargets=["store::raw::secret","store::raw::Handle"]\nonly_from=["app::surface","store::**"]'
     result = check(ws, gateway, 1)
     assert {
-        f["target"] for f in result["findings"] if f["source"] == "app::consumer::uses"
+        f["paths"]["target"] for f in result["findings"] if f["paths"]["source"] == "app::consumer::uses"
     } >= {"store::raw::secret", "store::raw::Handle"}, result
     sensitive = '[[rules.gateway]]\nid="native"\ntargets=["@unsafe","@ffi"]\nonly_from='
     check(ws, sensitive + '["app::platform"]', 0)
     result = check(ws, sensitive + "[]", 1)
-    assert {f["target"] for f in result["findings"]} == {"@unsafe", "@ffi"}, result
+    assert {f["paths"]["target"] for f in result["findings"]} == {"@unsafe", "@ffi"}, result
     assert len({f["location"]["line"] for f in result["findings"]}) >= 2, result
 
     ctor = '[[rules.construct]]\nid="receipt"\ntype="store::Record"\nonly_from=["store","app::factory"]'
     result = check(ws, ctor, 1)
-    assert {f["source"] for f in result["findings"]} == {
+    assert {f["paths"]["source"] for f in result["findings"]} == {
         "app::craft::literal",
         "app::craft::update",
     }, result
@@ -89,23 +90,23 @@ def qualification(ws):
     )
     assert (
         len(restricted) == 1
-        and restricted[0]["target"] == "store::Record"
+        and restricted[0]["paths"]["target"] == "store::Record"
         and "store::Other" in restricted[0]["via"]
         and restricted[0]["location"]["line"] == rejected_line
     ), restricted
     all_traits = check(ws, permit_modules + "\nallowed_traits=[]", 1)["findings"]
     assert (
         len(all_traits) == 4
-        and len([f for f in all_traits if f["origin"] != "source"]) == 2
+        and len([f for f in all_traits if f["paths"]["origin"] != "source"]) == 2
     ), all_traits
     result = check(ws, ctor.replace("store::Record", "store::Token"), 1)
     assert len(result["findings"]) == 3 and {
-        f["source"] for f in result["findings"]
+        f["paths"]["source"] for f in result["findings"]
     } == {"app::craft::variants"}, result
 
     api = '[[rules.public_api_forbid]]\nid="api"\ncrate="app"\nforbid_types=["store::raw::Handle"]\ninclude_doc_hidden='
     result = check(ws, api + "false", 1)
-    actual = {f["source"] for f in result["findings"]}
+    actual = {f["paths"]["source"] for f in result["findings"]}
     required = {
         "app::surface::Envelope::visible",
         "app::surface::Message::Payload::0",
@@ -119,9 +120,9 @@ def qualification(ws):
         "<app::surface::Envelope as app::surface::Interface>::Result",
     }
     assert actual == required and all(
-        f["target"] == "store::raw::Handle" for f in result["findings"]
+        f["paths"]["target"] == "store::raw::Handle" for f in result["findings"]
     ), result
-    assert {f["source"] for f in check(ws, api + "true", 1)["findings"]} == required | {
+    assert {f["paths"]["source"] for f in check(ws, api + "true", 1)["findings"]} == required | {
         "app::surface::Hidden",
         "app::surface::HiddenType::hidden_method",
     }
@@ -130,12 +131,12 @@ def qualification(ws):
     result = check(ws, cycles, 1)
     assert len(result["findings"]) == 2, result
     c, second = result["findings"]
-    assert [h["source"] for h in second["hops"]] == [
+    assert [h["paths"]["source"] for h in second["hops"]] == [
         "app::u",
         "app::v",
         "app::w",
     ], second
-    assert [h["source"] for h in c["hops"]] == ["app::a", "app::b"] and len(
+    assert [h["paths"]["source"] for h in c["hops"]] == ["app::a", "app::b"] and len(
         c["edges"]
     ) == 4, c
     assert all(
@@ -161,46 +162,47 @@ def qualification(ws):
             source.write_text(alternate.replace("crate::d::leaf();", calls))
             expanded = check(ws, body, 1)
             excess, = [w for w in expanded["waiver_counts"] if w["open"]]
-            assert (excess["key"]["source"], excess["key"]["target"]) == ("app::a", "app::d"), expanded
+            assert (excess["key"]["source"], excess["key"]["target"]) == (
+                "rust1[app/lib/app]::app::a", "rust1[app/lib/app]::app::d"), expanded
             assert (excess["observed"], excess["allowed"], excess["open"]) == (2, 1, 1), expanded
             cycle = next(f for f in expanded["findings"] if f["kind"] == "cycle")
-            assert [h["source"] for h in cycle["hops"]] == ["app::a", "app::d"], cycle
+            assert [h["paths"]["source"] for h in cycle["hops"]] == ["app::a", "app::d"], cycle
     finally:
         source.write_text(original)
 
     layers = '[[rules.layers]]\nid="layers"\nscope="crate"\nlayers=[["app"],["store"]]'
     assert all(
-        f["source"].startswith("app::") for f in check(ws, layers, 1)["findings"]
+        f["paths"]["source"].startswith("app::") for f in check(ws, layers, 1)["findings"]
     )
     check(ws, layers.replace('[["app"],["store"]]', '[["store"],["app"]]'), 0)
 
     local = '[modules.app]\nallow_internal={""=[],facade=[],stage=["facade"],consumer=["stage"],factory=[],craft=[],platform=[],surface=[],"surface::aliases"=[],"surface::globs"=[],a=["b","d"],b=[],d=[],x=["y"],y=[],u=[],v=[],w=[],dag=["leaf"],leaf=[]}\n'
     result = check(ws, local, 1)
     assert {
-        f["source_module"] if "source_module" in f else f["source"]
+        f["source_module"] if "source_module" in f else f["paths"]["source"]
         for f in result["findings"]
     } >= {"app::b::leaf", "app::d::leaf"}, result
     assert all(
-        f["source"] != "app::consumer::transitive" for f in result["findings"]
+        f["paths"]["source"] != "app::consumer::transitive" for f in result["findings"]
     ), result
     narrowed = check(ws, local.replace('stage=["facade"]', "stage=[]"), 1)
     assert any(
-        f["source"] == "app::consumer::transitive"
-        and f["target"] == "app::facade::permit"
+        f["paths"]["source"] == "app::consumer::transitive"
+        and f["paths"]["target"] == "app::facade::permit"
         for f in narrowed["findings"]
     ), narrowed
     extra = check(ws, local + "allow_external={consumer=[]}", 1)
     assert any(
-        f["source"] == "app::consumer::uses" and f["target"] == "store::raw::secret"
+        f["paths"]["source"] == "app::consumer::uses" and f["paths"]["target"] == "store::raw::secret"
         for f in extra["findings"]
     ), extra
     root_only = check(ws, local + 'allow_external={consumer=["store"]}', 1)
     assert not any(
-        f["source"] == "app::consumer::uses" and f["target"] == "store::provide"
+        f["paths"]["source"] == "app::consumer::uses" and f["paths"]["target"] == "store::provide"
         for f in root_only["findings"]
     ), root_only
     assert any(
-        f["source"] == "app::consumer::uses" and f["target"] == "store::raw::secret"
+        f["paths"]["source"] == "app::consumer::uses" and f["paths"]["target"] == "store::raw::secret"
         for f in root_only["findings"]
     ), root_only
     owners = (
@@ -212,7 +214,7 @@ def qualification(ws):
         ws, owners + cycles.replace('scope="module"', 'scope="owner"'), 1
     )
     c = next(f for f in owner_cycles["findings"] if f["rule"] == "cycles")
-    assert [h["source"] for h in c["hops"]] == ["app::left", "app::right"], c
+    assert [h["paths"]["source"] for h in c["hops"]] == ["app::left", "app::right"], c
     assert all(h["count"] == 2 for h in c["hops"]), c
     for scope, lower, upper in (
         ("owner", "app::left", "app::right"),
@@ -223,7 +225,7 @@ def qualification(ws):
             f for f in check(ws, owners + layer, 1)["findings"] if f["rule"] == "layers"
         ]
         assert violations and all(
-            f["source"] == "app::a::edge" for f in violations
+            f["paths"]["source"] == "app::a::edge" for f in violations
         ), violations
     check(ws, owners.replace('right=["b","d"]', 'right=["a","d"]'), 3)
     check(ws, local.replace('stage=["facade"]', 'stage=["facade","consumer"]'), 3)
@@ -264,11 +266,11 @@ pub mod external {
     rule = '[[rules.forbid]]\nfrom="app::external::**"\nto=["std::mem::drop"]'
     result = check(ws, rule, 1)
     callers = {
-        f["source"]
+        f["paths"]["source"]
         for f in result["findings"]
         if f["kind"] == "call"
         and "std::mem::drop" in f["via"]
-        and f["target"] == "core::mem::drop"
+        and f["paths"]["target"] == "core::mem::drop"
     }
     assert callers == {
         "app::external::" + name
@@ -314,7 +316,7 @@ pub mod child {
     }""")
     # A newer :: path must bypass local aliases.
     found = check(ws, rule, 1)
-    assert [f["source"] for f in found["findings"] if f["kind"] == "call"] == ["legacy::child::relative"], found
+    assert [f["paths"]["source"] for f in found["findings"] if f["kind"] == "call"] == ["legacy::child::relative"], found
 
     code.write_text("""pub use std::mem::drop as red;
 pub fn bare() { red(1); }
@@ -325,7 +327,7 @@ pub fn shadow() { use crate::alternate::*; red(4); }
 pub fn rename() { use crate::alternate::red as red; red(5); }
 """)
     alias = check(ws, '[[rules.forbid]]\nfrom="legacy::**"\nto=["legacy::red"]', 1)
-    assert sorted(f["source"] for f in alias["findings"]) == ["legacy::bare", "legacy::qualified"], alias
+    assert sorted(f["paths"]["source"] for f in alias["findings"]) == ["legacy::bare", "legacy::qualified"], alias
 
     # A 2015 macro can resolve ::selected in a 2024 consumer.
     (ws / "old/src").mkdir(parents=True)
@@ -346,7 +348,7 @@ pub mod child {
     found = check(ws, rule, 1)
     calls = [f for f in found["findings"] if f["kind"] == "call"]
     assert len(calls) == 3 and all("legacy::selected" in f["via"] for f in calls), found
-    assert {f["source"] for f in calls} == {"legacy::child::nested"}, found
+    assert {f["paths"]["source"] for f in calls} == {"legacy::child::nested"}, found
 
 
 def main():
@@ -362,6 +364,7 @@ def main():
         cross_crate_facades(ws)
         compiler_ports.imports(Path(tmp) / "ports", check)
         cycle_sites.verify(Path(tmp) / "cycles", CLI)
+        evidence_owners.verify(Path(tmp) / "owners", CLI)
     print(
         "Native ownership, compatible cycles, gateway, construction and API controls passed."
     )

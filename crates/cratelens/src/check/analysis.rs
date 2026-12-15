@@ -156,12 +156,6 @@ pub(super) fn analyze(
                     }
                 }
                 crate::boundaries::link_bindings(&mut scan.refs);
-                raw.extend(judge::direct(&p.forbid, &scan.refs));
-                let findings = p.boundaries.evaluate(&scan.refs);
-                raw.extend(findings.findings);
-                r.coverage
-                    .gaps
-                    .extend(findings.gaps.iter().map(|g| Diagnostic::parse(g)));
                 for rule in &p.unreferenced {
                     let observation = unreferenced::observe(rule, &scan.refs);
                     r.execution
@@ -169,6 +163,15 @@ pub(super) fn analyze(
                         .insert(rule.id.clone(), observation.roots.clone());
                     state.usage.insert(rule.id.clone(), observation);
                 }
+                // Auxiliary visibility edges are not direct references or rule targets.
+                scan.refs
+                    .retain(|r| !matches!(r.kind.as_str(), "usage_export" | "usage_field"));
+                raw.extend(judge::direct(&p.forbid, &scan.refs));
+                let findings = p.boundaries.evaluate(&scan.refs);
+                raw.extend(findings.findings);
+                r.coverage
+                    .gaps
+                    .extend(findings.gaps.iter().map(|g| Diagnostic::parse(g)));
                 if r.coverage.gaps.is_empty() {
                     raw.extend(p.health(&scan.refs));
                 }
@@ -224,7 +227,11 @@ impl Analysis {
             }
         }
         let retirement_known = |id: &str| {
-            complete && (reached.contains_key(id) || !p.unreferenced.iter().any(|r| r.id == id))
+            complete
+                && self
+                    .usage
+                    .get(id)
+                    .is_none_or(|o| reached.contains_key(id) && !o.uncertain)
         };
         let w = waivers::apply(
             &effective,

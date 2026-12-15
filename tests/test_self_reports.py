@@ -51,6 +51,8 @@ class SelfReports(unittest.TestCase):
         sarif["runs"][0]["properties"]["markdownSha256"] = hashlib.sha256(md.encode()).hexdigest()
         sarif["runs"][0]["properties"]["jsonSha256"] = hashlib.sha256(json.dumps(report).encode()).hexdigest()
         data = [report, md, sarif]
+        policy = {**report["policy_snapshot"], "rules": {
+            key: {"kind": "forbid"} for key in expected_ids or {"sample"}}}
         change(data)
         raw = b"native diagnostic\n"
 
@@ -66,16 +68,25 @@ class SelfReports(unittest.TestCase):
              patch.object(gate.self_controls, "confirm_violations"):
             self.log = stderr.buffer
             report, _ = gate.check(self.root if negative else gate.ROOT, "dev", self.compiler,
-                                   verdict, code, self.dest, expected_ids or {"sample"})
+                                   verdict, code, self.dest, policy)
             return report
 
     def test_reject_wrong_context_and_preserve_diagnostics(self):
+        # Recompute valid digests to exercise the actual context checks.
+        def other_profile(data):
+            data[1] = data[1].replace("profile=dev", "profile=release")
+            data[2]["runs"][0]["properties"]["markdownSha256"] = hashlib.sha256(data[1].encode()).hexdigest()
+
+        def other_scenario(data):
+            data[0]["execution"]["scenario"] = "other"
+            data[2]["runs"][0]["properties"]["jsonSha256"] = hashlib.sha256(json.dumps(data[0]).encode()).hexdigest()
+
         for negative in (False, True):
             for index, change in enumerate((
                 lambda d: d[2]["runs"][0]["properties"].update(verdict="OBSERVED"),
                 lambda d: d[2]["runs"][0]["properties"]["configuration"].update(profile="release"),
-                lambda d: d.__setitem__(1, d[1].replace("profile=dev", "profile=release")),
-                lambda d: d[0]["execution"].update(scenario="other"),
+                other_profile,
+                other_scenario,
                 lambda d: d[2]["runs"][0]["properties"].pop("ruleIds"),
                 lambda d: d[2]["runs"][0]["properties"].pop("markdownSha256"),
                 lambda d: d[2]["runs"][0]["properties"].pop("jsonSha256"),
@@ -122,6 +133,16 @@ class SelfReports(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.run_check(drop_error, True, expected_ids={"sample", "second"})
 
+    def test_same_rule_name_cannot_hide_a_changed_selector(self):
+        def weaken(data):
+            doc, _, sarif = data
+            doc["policy_snapshot"]["rules"]["sample"]["to"] = ["std::fs::read"]
+            sarif["runs"][0]["properties"]["jsonSha256"] = hashlib.sha256(json.dumps(doc).encode()).hexdigest()
+
+        with self.assertRaisesRegex(AssertionError, "Control policy differs"):
+            self.run_check(weaken, True)
+        self.assertTrue((self.dest / "unverified.stdout.txt").is_file())
+
     def test_failed_unowned_control_keeps_raw_output(self):
         report, _, _ = delivery.bundle("INCOMPLETE")
         report["analysis_scope"] = "selected only"
@@ -132,7 +153,7 @@ class SelfReports(unittest.TestCase):
         with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 2, raw, b"")), \
              patch.object(gate.self_controls, "confirm_unowned", side_effect=AssertionError("wrong gap")), \
              patch("sys.stderr") as stderr, self.assertRaisesRegex(AssertionError, "wrong gap"):
-            gate.check(self.root, "dev", self.compiler, "INCOMPLETE", 2, rule_ids={"sample"})
+            gate.check(self.root, "dev", self.compiler, "INCOMPLETE", 2, policy=report["policy_snapshot"])
         stderr.buffer.write.assert_called_once_with(raw)
 
     def test_log_survives_failed_diagnostic_writes(self):
@@ -151,7 +172,7 @@ class SelfReports(unittest.TestCase):
 
     def test_summary_uses_verified_bytes(self):
         def checked(*args):
-            return {"rule_ids": ["sample"]}, args[1] + " verified\n"
+            return {"policy_snapshot": {}}, args[1] + " verified\n"
 
         with patch("subprocess.check_output", return_value="test"), patch.object(gate, "compiler"), \
              patch.object(gate, "check", side_effect=checked), patch.object(gate, "controls"):
@@ -168,7 +189,7 @@ class SelfReports(unittest.TestCase):
             destination = args[-1]
             destination.mkdir(parents=True)
             (destination / "cratelens.md").write_bytes(b"## CrateLens PASS\n")
-            return {"rule_ids": ["sample"]}, "## CrateLens PASS\n"
+            return {"policy_snapshot": {}}, "## CrateLens PASS\n"
 
         with patch("subprocess.check_output", return_value="test"), patch.object(gate, "compiler"), \
              patch.object(gate, "check", side_effect=passing), \

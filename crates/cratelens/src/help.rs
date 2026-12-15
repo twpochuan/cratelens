@@ -174,6 +174,8 @@ waivers row's before and after count (missing means zero). Review scenario
 changes and initial adoption separately. Protect the baseline and policy.
 A lower count marked coverage_changed cannot confirm a fix.
 Even evidence_changed can mean a call moved behind an inactive cfg.
+For identity_changed, review the original declarations and grant keys.
+A compiler ordinal or a different evidence version can hide a match.
 Inspect that edit and rerun the relevant builds with the same policy.
 
 For each JSON counts row, check before_complete and after_complete.
@@ -243,8 +245,8 @@ Use Rust paths, e.g. my_app::domain for the default crate name of my-app.
 
 Check rule_ids and coverage. A public spelling can differ from the resolved
 definition path. In a disposable copy start with a broad selector. Trigger
-a known violation and inspect target and via on the matching JSON finding.
-If target contains a compiler-generated segment such as {impl#N}, try a
+a known violation. Check paths.source, paths.target and via in JSON.
+If paths.target contains a generated segment such as {impl#N}, try a
 Rust path from via, e.g. std::process::Command::new, for the rule. For a
 waiver keep the original key from waiver_counts, including its target.
 Narrow the selector, confirm it still fails, undo the edit and recheck.

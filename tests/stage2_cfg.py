@@ -80,7 +80,7 @@ to=["cfgs::blocked"]
         assert moved["execution"]["inactive_items_truncated"] == truncated
         assert not moved["comparison"]["scope"] and not moved["comparison"]["counts"]
     selected = analyze(ws, options=("--features", "choice"), status=1)
-    assert {f["source"] for f in selected["findings"]} == {"cfgs::optional"}
+    assert {f["paths"]["source"] for f in selected["findings"]} == {"cfgs::optional"}
     assert "feature" not in {s["condition"] for s in selected["execution"]["inactive_items"]}
     write(ws, "cratelens.toml", policy + "[scenarios.dev]\n[scenarios.optimized]\nprofile=\"release\"\n")
     named = analyze(ws)

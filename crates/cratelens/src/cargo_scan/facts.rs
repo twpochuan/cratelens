@@ -123,6 +123,15 @@ fn valid_reference(r: &Reference) -> bool {
         && r.file.as_bytes().get(1..3) != Some(b":/")
 }
 
+// Keep Cargo names separate from punctuation in portable evidence keys.
+fn escape(name: &str) -> String {
+    name.replace('%', "%25")
+        .replace('/', "%2F")
+        .replace(':', "%3A")
+        .replace('[', "%5B")
+        .replace(']', "%5D")
+}
+
 pub(super) fn reconcile(
     build: Build,
     packages: &BTreeMap<String, Package>,
@@ -141,6 +150,7 @@ pub(super) fn reconcile(
         crate::workspace_paths::canonical(build_dir).unwrap_or_else(|_| build_dir.to_owned());
     let mut seen = BTreeSet::new();
     let mut active_features = BTreeMap::<&str, BTreeSet<&str>>::new();
+    let mut owners = BTreeMap::<String, std::rc::Rc<str>>::new();
     let mut observations = Vec::new();
     let mut ambiguous = BTreeMap::<u64, String>::new();
     for artifact in &build.artifacts {
@@ -226,6 +236,25 @@ pub(super) fn reconcile(
                             name.clone_from(&label);
                         }
                     }
+                    // Test harnesses and normal builds of the same Cargo
+                    // target share approvals. Sibling targets never do.
+                    if let Some(first) = unit.refs.first() {
+                        let logical = format!(
+                            "{}/{}/{}",
+                            escape(&package.name),
+                            target.kind.join(","),
+                            escape(&target.name)
+                        );
+                        if owners.get(&first.unit).is_some_and(|old| **old != logical)
+                            || unit.refs.iter().any(|r| r.unit != first.unit)
+                        {
+                            scan.gaps.push(format!(
+                                "driver_io_error: {label}: ambiguous Cargo target identity"
+                            ));
+                            continue;
+                        }
+                        owners.insert(first.unit.clone(), logical.into());
+                    }
                     let start = scan.refs.len();
                     scan.refs.extend(unit.refs);
                     observations.push((start..scan.refs.len(), label.clone()));
@@ -240,6 +269,18 @@ pub(super) fn reconcile(
                 .push(format!("driver_io_error: {label}: {reason}")),
         }
         scan.units.push(label);
+    }
+    for r in &mut scan.refs {
+        r.source_key.qualify(&owners);
+        r.target_key.qualify(&owners);
+        r.origin_key.qualify(&owners);
+        r.owner = owners.get(&r.unit).cloned();
+        r.target_owner = owners.get(&r.target_unit).cloned();
+        r.origin_owner = r
+            .origin_unit
+            .as_ref()
+            .and_then(|unit| owners.get(unit))
+            .cloned();
     }
     super::occurrences::reconcile(&mut scan.refs, &mut scan.gaps, observations, ambiguous);
     if pool.values().any(|units| !units.is_empty()) {

@@ -24,7 +24,16 @@ pub(crate) struct Location {
 }
 
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub(crate) struct Paths {
+    pub source: String,
+    pub target: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub origin: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) struct Hop {
+    pub paths: Paths,
     pub source: String,
     pub target: String,
     pub count: usize,
@@ -45,6 +54,8 @@ pub(crate) struct Finding {
     pub target: String,
     pub kind: String,
     pub origin: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Paths>,
     pub reason: String,
     pub severity: Severity,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -60,6 +71,15 @@ pub(crate) struct Finding {
     // Internal identity for deduplication across units, never a waiver key.
     #[serde(skip)]
     pub occurrence: (u64, usize),
+}
+
+impl Finding {
+    pub fn display(&self) -> (&str, &str) {
+        match &self.paths {
+            Some(p) => (&p.source, &p.target),
+            None => (&self.source, &self.target),
+        }
+    }
 }
 
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -158,6 +178,13 @@ pub(crate) struct Coverage {
     pub exclusions: Vec<Diagnostic>,
 }
 
+// These names are useful to locate open findings but cannot bind an allowance.
+pub(crate) fn unproven(source: &str, target: &str) -> bool {
+    [source, target]
+        .iter()
+        .any(|p| p.starts_with("unproven:rust1["))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EvidenceKey {
@@ -190,6 +217,7 @@ pub(crate) struct ScenarioReport {
 #[derive(Serialize)]
 pub(crate) struct Report {
     pub schema_version: u32,
+    pub rust_evidence_version: u32,
     pub analysis_scope: &'static str,
     pub analyzer_version: &'static str,
     pub scenarios: BTreeMap<String, ScenarioReport>,
@@ -210,6 +238,7 @@ impl Default for Report {
     fn default() -> Self {
         Self {
             schema_version: 2,
+            rust_evidence_version: 1,
             analysis_scope: "Reference checks cover selected builds only. Inactive cfg samples can miss entire regions, including inline statements.",
             analyzer_version: env!("CARGO_PKG_VERSION"),
             scenarios: BTreeMap::new(),
@@ -271,6 +300,17 @@ impl Report {
             if unused > 0 {
                 notice.push_str(&format!(" Unused allowances: {unused} ({level})."));
             }
+        }
+        let unverified = self
+            .findings
+            .iter()
+            .filter(|f| {
+                unproven(&f.source, &f.target)
+                    || f.edges.iter().any(|e| unproven(&e.source, &e.target))
+            })
+            .count();
+        if unverified > 0 {
+            notice.push_str(&format!(" Findings with unverified Rust declarations: {unverified}. Those keys cannot be waived. See 'cratelens help waivers'."));
         }
         if exclusions > 0 {
             notice.push_str(&format!(" Exclusions: {exclusions}."));

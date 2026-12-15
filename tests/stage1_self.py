@@ -26,7 +26,7 @@ def compiler():
     return {"host": host, "release": fields["release"], "commit": fields["commit-hash"]}
 
 
-def check(workspace, profile, expected, verdict, code, destination=None, rule_ids=None):
+def check(workspace, profile, expected, verdict, code, destination=None, policy=None):
     env = os.environ.copy()
     if workspace == ROOT:
         env["RUSTC_BOOTSTRAP"] = "cratelens_driver"
@@ -77,13 +77,14 @@ def check(workspace, profile, expected, verdict, code, destination=None, rule_id
                 assert execution["checked_sha"] == sha, execution["checked_sha"]
         else:
             assert execution["checked_sha"] is None, execution["checked_sha"]
-            assert set(data["rule_ids"]) == rule_ids
+            assert data["policy_snapshot"] == policy, "Control policy differs from the repository policy"
             if code == 0:
                 assert all(f["kind"] == "rule_target_absent" for f in data["findings"])
             elif code == 1:
                 self_controls.confirm_violations(workspace, data)
-                assert rule_ids == {f["rule"] for f in data["findings"]
-                                    if f["severity"] == "error" and f["kind"] != "unused_allow"}
+                errors = {f["rule"] for f in data["findings"]
+                          if f["severity"] == "error" and f["kind"] != "unused_allow"}
+                assert errors == set(policy["rules"]), errors
             else:
                 self_controls.confirm_unowned(data)
     except Exception:
@@ -95,16 +96,18 @@ def check(workspace, profile, expected, verdict, code, destination=None, rule_id
     return data, markdown
 
 
-def controls(profile, expected, destination, rule_ids):
+def controls(profile, expected, destination, policy):
     with tempfile.TemporaryDirectory(prefix=f"cratelens self controls {profile} ") as tmp:
         ws = Path(tmp)
         self_controls.fixture(ws, (ROOT / "cratelens.toml").read_text(encoding="utf-8"))
-        clean, _ = check(ws, profile, expected, "PASS", 0, rule_ids=rule_ids)
-        self_controls.unused_waiver(ws, clean["execution"]["scenario"])
+        clean, _ = check(ws, profile, expected, "PASS", 0, policy=policy)
+        # Only the retired allowance may differ from the actual policy.
+        retired = self_controls.unused_waiver(ws, clean["execution"]["scenario"])
+        negative = {**policy, "waivers": retired}
         self_controls.introduce_violations(ws)
-        check(ws, profile, expected, "VIOLATION", 1, destination, rule_ids)
+        check(ws, profile, expected, "VIOLATION", 1, destination, negative)
         self_controls.introduce_unowned(ws)
-        check(ws, profile, expected, "INCOMPLETE", 2, rule_ids=rule_ids)
+        check(ws, profile, expected, "INCOMPLETE", 2, policy=negative)
 
 
 def main():
@@ -119,7 +122,7 @@ def main():
         for profile in ("dev", "release"):
             destination = root if profile == "dev" else root / profile
             result, markdown = check(ROOT, profile, expected, "PASS", 0, destination)
-            controls(profile, expected, destination / "negative-controls", set(result["rule_ids"]))
+            controls(profile, expected, destination / "negative-controls", result["policy_snapshot"])
             summaries.append(markdown.encode("utf-8"))
             print(f"Repository and paired architecture controls passed under strict waivers ({profile}).")
         if summary := os.environ.get("GITHUB_STEP_SUMMARY"):

@@ -34,7 +34,13 @@ impl<'tcx> Collector<'_, 'tcx> {
         let len = self.references.len();
         self.record(id, def, span, kind, Vec::new());
         if let Some(hit) = self.references.get_mut(len) {
-            hit.api_owner = Some(std::mem::replace(&mut hit.source, source.to_owned()));
+            // Keep source_index bound to the actual declaration.
+            hit.source = source.to_owned();
+            // An exported name already identifies the selected binding.
+            // An associated item's display name, in contrast, omits impl arguments.
+            if self.tcx.def_kind(id.owner) == DefKind::Use {
+                hit.source_key = crate::identity::Identity::Plain;
+            }
         }
     }
 
@@ -173,7 +179,15 @@ impl<'tcx> Collector<'_, 'tcx> {
         span: Span,
         kind: &'static str,
     ) {
-        self.api_record(id, &source, target, span, "usage_export");
+        // An anonymous trait can still bring extension methods into scope.
+        if !source.ends_with("::_")
+            || matches!(
+                self.tcx.def_kind(target),
+                DefKind::Trait | DefKind::TraitAlias
+            )
+        {
+            self.api_record(id, &source, target, span, "usage_export");
+        }
         match self.tcx.def_kind(target) {
             DefKind::Struct
             | DefKind::Union
@@ -195,7 +209,17 @@ impl<'tcx> Collector<'_, 'tcx> {
     }
 
     pub(super) fn api_field(&mut self, field: &'tcx hir::FieldDef<'tcx>) {
-        if let Some(kind) = api_kind(self.tcx, field.def_id) {
+        let kind = api_kind(self.tcx, field.def_id).or_else(|| {
+            // A returned type can expose a public field without a public
+            // name. This edge is conditional on reaching the parent type.
+            (self
+                .tcx
+                .effective_visibilities(())
+                .is_reachable(field.def_id)
+                && self.tcx.visibility(field.def_id).is_public())
+            .then_some("usage_field")
+        });
+        if let Some(kind) = kind {
             self.api_value(field.def_id, field.hir_id, field.ty.span, kind);
         }
         if field.safety.is_unsafe() {

@@ -240,7 +240,7 @@ cratelens check
 
 Without a `cratelens.toml`, a complete check reports `OBSERVED`. This lets you explore a workspace before choosing rules. If you expect rules, use `cratelens check --config cratelens.toml` so a missing file fails the check.
 
-**Review waivers before checking the draft.** Published versions through v0.1.3 can add active waivers or increase existing counts. Even `--strict-waivers` can then pass with the violation still present. Check `cratelens init --help` for the behavior of your binary. When upgrading, review any waivers previously copied into your policy. The new version preserves their counts.
+**Review waivers before checking the draft.** Published versions through v0.1.3 can add active waivers or increase existing counts. Even `--strict-waivers` can then pass with the violation still present. Check `cratelens init --help` for the behavior of your binary. When upgrading, review any waivers previously copied into your policy. The new version preserves their counts. If the report has `rust_evidence_version = 1`, review older Rust waivers against the new `waiver_counts`. [Check the declaration before replacing a key](docs/CHECKING.md#upgrading-rust-waivers).
 
 Capture the draft in a **new** file. Redirecting into `cratelens.toml` can erase your policy before the command starts. In PowerShell on Windows use `cmd /d /c "cratelens init > cratelens.draft.toml"` to preserve the UTF-8 bytes. Check multiline rule IDs carefully when copying from older versions.
 

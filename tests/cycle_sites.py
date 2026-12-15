@@ -59,7 +59,7 @@ allow_internal={""=[],a=["b"],b=[]}
         counts = [c for c in report["waiver_counts"] if c["key"]["kind"] == "cycle"]
         assert len(counts) == 4 and {c["rule"] for c in counts} == {"owners", "modules"}, counts
         for c in counts:
-            expected = total if c["key"]["source"] == "loops::a" else 1
+            expected = total if c["key"]["source"] == "rust1[loops/lib/loops]::loops::a" else 1
             assert (c["observed"], c["allowed"], c["open"]) == (expected, 1, expected - 1), c
         assert {f["rule"] for f in report["findings"]} == {"owners", "modules"}, report
         for field in ["edges", "hops"]:
@@ -67,7 +67,7 @@ allow_internal={""=[],a=["b"],b=[]}
             for finding in report["findings"]:
                 rows = finding[field]
                 assert all("sites" not in row and "last_rank" not in row for row in rows)
-                observed = {row["source"]: row["count"] for row in rows}
+                observed = {row["paths"]["source"]: row["count"] for row in rows}
                 assert observed["loops::b"] == 1
                 local.append(observed["loops::a"])
             assert max(local) == (2 if "any()" in arguments else 1)
@@ -170,7 +170,7 @@ pub mod c { pub fn forward() { crate::a::back(); } }
     header, *entries = draft().split("[[waivers]]")
     assert len(entries) == 8
     policy.write_text(header + "".join("[[waivers]]" + e for e in entries
-                                     if 'source = "loops::a"' not in e or 'scenario = "release"' in e))
+                                     if 'source = "rust1[loops/lib/loops]::loops::a"' not in e or 'scenario = "release"' in e))
     report = check_sites(1)
     open_site, = [c for c in report["waiver_counts"] if c["open"]]
     assert open_site["scenario"] == "dev" and open_site["observed"] == open_site["open"] == 1
