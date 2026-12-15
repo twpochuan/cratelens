@@ -224,8 +224,33 @@ pub(super) fn parse(value: &Value) -> Result<Input, String> {
             evidence.insert(name.clone(), scope(&d.overall, &usage_rules));
         }
     } else {
+        let mut errors = BTreeSet::new();
+        if d.schema_version == 2 {
+            for finding in &d.findings {
+                let name = finding["scenario"]
+                    .as_str()
+                    .ok_or("missing finding scenario")?;
+                if !d.scenarios.contains_key(name) {
+                    return Err(format!("finding names an unknown scenario {name}"));
+                }
+                if finding["severity"] == "error" {
+                    errors.insert(name);
+                }
+            }
+        }
         for (name, run) in &d.scenarios {
             check_run(run, d.schema_version, false)?;
+            if d.schema_version == 2 {
+                if let (Some(sha), Some(expected)) =
+                    (&run.execution.checked_sha, &d.overall.execution.checked_sha)
+                    && sha != expected
+                {
+                    return Err(format!("scenario {name} has a different checked revision"));
+                }
+                if run.exit_code < 2 && errors.contains(name.as_str()) != (run.exit_code == 1) {
+                    return Err(format!("scenario {name} findings contradict its verdict"));
+                }
+            }
             evidence.insert(name.clone(), scope(run, &usage_rules));
         }
     }

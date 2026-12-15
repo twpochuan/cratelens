@@ -23,6 +23,10 @@ def failures(ws, run, current, failed):
             legacy.update(configuration_errors=[], verdict="INCOMPLETE", exit_code=2,
                           coverage={"gaps": [{"code": "compile_failed", "detail": "no build"}],
                                     "exclusions": []})
+        else:
+            legacy.update(configuration_errors=["invalid policy"], verdict="CONFIG_ERROR", exit_code=3,
+                          coverage={"gaps": [], "exclusions": []})
+        assert legacy["exit_code"] == code
         for before, after in [(current, legacy), (legacy, current)]:
             result = compare(ws, run, before, after)
             assert not result["waivers"] and not result["rules"]
@@ -142,7 +146,7 @@ def preview(ws, run, policy, src):
     assert "PASS → INCOMPLETE" in md
     assert "Evidence keys with more open" not in compare(ws, run, partial, good, "markdown")
 
-    assert "(call)" in md[:8000] and "concluding the issue is fixed" not in md[:8000]
+    assert "(call)" in md[:8000] and "Compare the same build" not in md[:8000]
     assert "Evidence keys with more open" not in compare(ws, run, partial, partial, "markdown")
     source.write_text(src.replace("blocked();", "blocked(); blocked();"))
     twice = json.loads(run(ws, "check", "--format", "json", status=2))
@@ -167,3 +171,82 @@ def preview(ws, run, policy, src):
     md = compare(ws, run, old, partial, "markdown")
     assert "Base and head" in md[:8000] and "src/z_required.rs" in md[:8000]
     assert "src/a000.rs" in md[:8000] and shared["detail"] in md.split("## Coverage and verdict")[1]
+
+
+def profile_witnesses(ws, run, policy):
+    # Single-profile reports store the scenario on the execution only.
+    (ws / "src").mkdir(parents=True)
+    (ws / "Cargo.toml").write_text('[package]\nname="demo"\nversion="0.1.0"\nedition="2024"\n')
+    config = ws / "cratelens.toml"
+    policy += '[[rules.acyclic]]\nid="ring"\nscope="module"\n'
+    config.write_text(policy)
+    (ws / "src/lib.rs").write_text('''fn blocked() {}
+pub fn caller() {
+    #[cfg(debug_assertions)]
+    blocked();
+    #[cfg(not(debug_assertions))]
+    blocked();
+}
+pub mod left {
+    pub fn call() {
+        #[cfg(debug_assertions)]
+        crate::right::call();
+        #[cfg(not(debug_assertions))]
+        crate::right::call();
+    }
+}
+pub mod right { pub fn call() { crate::left::call(); } }
+''')
+    dev = json.loads(run(ws, "check", "--format", "json", "--profile", "dev", status=1))
+    (ws / "dev.json").write_text(json.dumps(dev))
+    release = json.loads(run(ws, "check", "--format", "json", "--profile", "release",
+                             "--base", "dev.json", "--report-dir", "bundle", status=1))
+    md = (ws / "bundle/cratelens.md").read_text(encoding="utf-8")
+    assert "Exclusions" not in md and "src/lib.rs:4:" in md and "src/lib.rs:6:" in md
+    sarif, = json.loads((ws / "bundle/cratelens.sarif").read_bytes())["runs"]
+    assert sarif["properties"]["comparison"] == release["comparison"]
+    assert release["comparison"] == compare(ws, run, dev, release)
+    config.write_text(policy + '[scenarios.optimized]\nprofile="release"\n')
+    named = json.loads(run(ws, "check", "--format", "json", status=1))
+    for left, right in [(dev, release), (release, dev), (dev, named), (named, dev)]:
+        result = compare(ws, run, left, right)
+        assert len(result["counts"]) == 6
+        for row in result["counts"]:
+            side = "base" if row["scenario"] in (left["execution"]["scenario"], *left["scenarios"]) else "head"
+            assert row["witness_side"] == side, row
+            debug = row["scenario"] == dev["execution"]["scenario"]
+            if row["rule"] == "store":
+                line = 4 if debug else 6
+            elif row["key"]["source"].endswith("left"):
+                line = 11 if debug else 13
+            else:
+                line = 16
+            witness = row["witness"]
+            assert witness["location"]["line"] == line, row
+            if row["rule"] == "ring":
+                doc = left if side == "base" else right
+                cycle = doc["findings"][witness["finding_index"]]
+                assert witness["edges"][0] in cycle["edges"]
+
+    # The selected revision and the scenario verdict must agree with the
+    # aggregate and with the actual errors tagged for that scenario.
+    missing = copy.deepcopy(named)
+    missing["execution"]["checked_sha"] = "a" * 40
+    assert not compare(ws, run, missing, named)["counts"]
+    for mismatch in ("revision", "unknown", "untagged", "false-pass", "false-failure"):
+        bad = copy.deepcopy(named)
+        scenario = bad["scenarios"]["optimized"]
+        if mismatch == "revision":
+            bad["execution"]["checked_sha"] = "a" * 40
+            scenario["execution"]["checked_sha"] = "b" * 40
+        elif mismatch == "unknown":
+            bad["findings"][0]["scenario"] = "unselected"
+        elif mismatch == "untagged":
+            del bad["findings"][0]["scenario"]
+        elif mismatch == "false-failure":
+            bad["scenarios"]["other"] = copy.deepcopy(scenario)
+        else:
+            scenario.update(verdict="PASS", exit_code=0)
+        (ws / "bad.json").write_text(json.dumps(bad))
+        run(ws, "diff", "dev.json", "bad.json", status=3)
+        run(ws, "diff", "bad.json", "dev.json", status=3)

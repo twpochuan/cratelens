@@ -92,6 +92,10 @@ to=["cfgs::blocked"]
     write(ws, "cratelens.toml", policy)
     inline = analyze(ws)
     assert inline["execution"]["inactive_items"] == [] and "inline" in inline["analysis_scope"]
+    write(ws, "src/lib.rs", '#[cfg(unix = "custom_value")] pub fn optional() {}\n')
+    valued = analyze(ws)
+    assert {s["condition"] for s in valued["execution"]["inactive_items"]} == {"other"}
+    assert "custom_value" not in json.dumps(valued)
 
 
 def main():

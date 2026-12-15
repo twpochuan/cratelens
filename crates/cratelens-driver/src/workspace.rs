@@ -82,14 +82,16 @@ impl Callbacks for Capture {
                 }
                 let (file, line, column) = self.paths.location(tcx.sess.source_map(), *span)?;
                 let condition = match cfg {
-                    rustc_hir::attrs::CfgEntry::NameValue { name, .. } => match name.as_str() {
-                        "windows" => "windows",
-                        "unix" => "unix",
-                        "test" => "test",
-                        "feature" => "feature",
-                        "debug_assertions" => "debug_assertions",
-                        _ => "other",
-                    },
+                    rustc_hir::attrs::CfgEntry::NameValue { name, value, .. } => {
+                        match (name.as_str(), value) {
+                            ("windows", None) => "windows",
+                            ("unix", None) => "unix",
+                            ("test", None) => "test",
+                            ("feature", Some(_)) => "feature",
+                            ("debug_assertions", None) => "debug_assertions",
+                            _ => "other",
+                        }
+                    }
                     _ => "other",
                 };
                 Some((file, line, column, condition))

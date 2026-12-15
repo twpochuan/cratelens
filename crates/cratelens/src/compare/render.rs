@@ -94,7 +94,7 @@ fn counts(out: &mut String, v: &Value, increases: bool) {
         )
         .unwrap();
         if change == "coverage_changed" && !increases {
-            out.push_str("  - Coverage changed. Recheck the same build before concluding the issue is fixed.\n");
+            out.push_str("  - Coverage changed. Compare the same build on both sides.\n");
         }
         let f = &row["witness"];
         if !f.is_null() {
@@ -266,7 +266,13 @@ pub(crate) fn markdown(v: &Value) -> String {
             field(row, "id")
         )
         .unwrap();
-        if row["before"]["exclusions"] != row["after"]["exclusions"] {
+        if row["before"]["exclusions"] != row["after"]["exclusions"]
+            && ["before", "after"].iter().any(|s| {
+                row[*s]["exclusions"]
+                    .as_array()
+                    .is_some_and(|v| !v.is_empty())
+            })
+        {
             writeln!(
                 out,
                 "  - Exclusions `{}` → `{}`",

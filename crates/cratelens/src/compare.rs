@@ -144,7 +144,13 @@ fn retained(a: &Input, b: &Input, rule: &str, scenario: &str) -> bool {
     coverage_retained(a, b, scenario)
 }
 
-fn witness(i: &Input, (rule, scenario, key): &Identity) -> Option<Value> {
+fn witness(i: &Input, id: &Identity) -> Option<Value> {
+    // Standalone findings inherit their scenario from the execution.
+    // Never borrow a matching path from another build.
+    if i.counts.get(id)?.0 == 0 {
+        return None;
+    }
+    let (rule, scenario, key) = id;
     i.findings.iter().enumerate().find_map(|(index, f)| {
         if f["rule"] != rule.as_str()
             || f["scenario"].as_str().is_some_and(|s| s != scenario)
