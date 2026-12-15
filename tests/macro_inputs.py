@@ -9,6 +9,8 @@ def verify(ws, cli, run):
     source = ws / "src/lib.rs"
     program = """#![allow(unused)]
 pub struct Record { pub data: u8 }
+pub struct Tuple(pub u8);
+pub mod native { unsafe extern "C" { pub safe fn consume(x: u8); } }
 pub struct Boxed<T>(T);
 pub struct Fields { pub data: u8, pub next: u8 }
 pub struct Bound { pub data: Option<u8>, pub debug: u8 }
@@ -25,7 +27,8 @@ macro_rules! fetch { ($r:expr) => { let _ = $r.data; }; }
 """
     # Each function contributes one reference per target and invocation
     # input, whether the compiler observes it in one unit or in both.
-    expected = set()
+    declaration = ("ffi", "macro_waiver::native::{extern#0}", "@ffi", "ffi", "source")
+    expected = {declaration}
     targets = set()
 
     def expect(name, target, kind, origin="batch"):
@@ -99,6 +102,23 @@ pub mod {name} {{
     pub fn check({args}) {{ batch!({values}); }}
 }}
 """
+    # An expr fragment retains the caller's span even when the compiler
+    # records the same callee as both a call and a construction or FFI use.
+    for kind, item, target in [("construct", "Tuple", "macro_waiver::Tuple"), ("ffi", "consume", "@ffi")]:
+        for fragment in ("expr", "path", "ident"):
+            name = f"{kind}_{fragment}"
+            module = f"macro_waiver::{name}"
+            origin = "source" if fragment == "expr" else module + "::batch"
+            expected.add((kind, module + "::check", target, kind, origin))
+            program += f"""
+pub mod {name} {{
+    use super::{{Tuple, native::consume}};
+    macro_rules! batch {{ ($new:{fragment}; $($skip:meta => $x:expr),+) => {{{{
+        $(#[cfg_attr($skip, cfg(feature="extra"))] {{ let _ = $new($x); }})+
+    }}}}; }}
+    pub fn check() {{ batch!({item}; LITERALS); }}
+}}
+"""
     # A conditional receiver or initializer is still one read per iteration.
     for name, body in [
         ("receiver", "let _ = (match () { #[cfg(test)] () => $a, #[cfg(not(test))] () => $b }).data;"),
@@ -127,6 +147,14 @@ only_from=[]
 id="make"
 type="macro_waiver::Fields"
 only_from=[]
+[[rules.construct]]
+id="construct"
+type="macro_waiver::Tuple"
+only_from=[]
+[[rules.gateway]]
+id="ffi"
+targets=["@ffi"]
+only_from=[]
 [[rules.gateway]]
 id="safe"
 targets=["@unsafe"]
@@ -138,13 +166,15 @@ only_from=[]
         return row["rule"], k["source"], k["target"], k["kind"], k["origin"]
 
     check = [cli, "check", "--strict-waivers", "--format", "json"]
+
     def verify_counts(command, n):
         report = json.loads(run(command, ws, n - 1))
         assert not report["coverage"]["gaps"]
         assert len(report["waiver_counts"]) == len(expected)
         for row in report["waiver_counts"]:
             assert key(row) in expected
-            assert (row["observed"], row["allowed"], row["open"]) == (n, 1, n - 1), row
+            seen = 1 if key(row) == declaration else n
+            assert (row["observed"], row["allowed"], row["open"]) == (seen, 1, seen - 1), row
 
     for n in (1, 2):
         code = program.replace("VALUES", "any()=>a" if n == 1 else "test=>a,not(test)=>b")
@@ -155,6 +185,7 @@ only_from=[]
         draft = run([cli, "init"], ws)
         counts = {key(w): w["count"] for w in tomllib.loads(draft)["waivers"]}
         assert counts.keys() == expected, counts.keys() ^ expected
+        assert counts.pop(declaration) == 1
         assert all(v == n for v in counts.values()), {k: v for k, v in counts.items() if v != n}
         if n == 1:
             config.write_text(draft, encoding="utf-8")

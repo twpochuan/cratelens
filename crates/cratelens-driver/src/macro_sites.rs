@@ -113,6 +113,13 @@ pub(crate) fn occurrence_site(tcx: TyCtxt<'_>, id: HirId, kind: &str, span: Span
         return span;
     }
     match kind {
+        // These two call-site facts are recorded on the call itself.
+        "construct" | "ffi"
+            if let hir::Node::Expr(expr) = tcx.hir_node(id)
+                && matches!(expr.kind, hir::ExprKind::Call(..)) =>
+        {
+            expr.span
+        }
         "call" | "method" | "value" | "field" | "type" | "trait" => {
             let node = tcx.hir_span_with_body(id);
             if kind == "call" && node.ctxt().is_root() {
