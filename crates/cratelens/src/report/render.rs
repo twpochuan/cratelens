@@ -24,9 +24,10 @@ fn scope(r: &Report, out: &mut impl Write, markdown: bool) -> io::Result<()> {
             )?;
         }
         if let Some(c) = &run.configuration {
+            let tick = if markdown { "`" } else { "" };
             writeln!(
                 out,
-                "- {} configuration profile={} target={} features={} all_features={} no_default_features={}",
+                "- {} configuration {tick}profile={} target={} features={} all_features={} no_default_features={}{tick}",
                 quote(scenario),
                 quote(&c.profile),
                 quote(&c.target),
@@ -70,7 +71,7 @@ fn scope(r: &Report, out: &mut impl Write, markdown: bool) -> io::Result<()> {
 pub(super) fn text(r: &Report, mut out: impl Write) -> io::Result<()> {
     writeln!(out, "{}", r.verdict)?;
     if let Some(changes) = &r.comparison {
-        writeln!(out, "{}", crate::compare::markdown(changes))?;
+        writeln!(out, "{}", crate::compare::summary(changes, false))?;
     }
     for (name, run) in &r.scenarios {
         writeln!(
@@ -177,7 +178,7 @@ pub(super) fn text(r: &Report, mut out: impl Write) -> io::Result<()> {
             "Run 'cratelens doctor' and see 'cratelens doctor --help' for setup."
         }
         "INCOMPLETE" if gap("compile_failed") => {
-            "For diagnostics, run 'cargo check --workspace --all-targets' with the same profile, target and features."
+            "Check the failing build with the analysis compiler. See 'cratelens check --help'."
         }
         "INCOMPLETE" if gap("unowned_module") => {
             "Review module ownership. See 'cratelens help rules' for an example."
@@ -205,7 +206,7 @@ fn escape(s: &str) -> String {
 
 pub(super) fn markdown(r: &Report, mut out: impl Write) -> io::Result<()> {
     if let Some(changes) = &r.comparison {
-        writeln!(out, "{}", crate::compare::markdown(changes))?;
+        writeln!(out, "{}", crate::compare::summary(changes, true))?;
     }
     writeln!(out, "## CrateLens {}\n", r.verdict)?;
     for (name, run) in &r.scenarios {
@@ -233,7 +234,12 @@ pub(super) fn markdown(r: &Report, mut out: impl Write) -> io::Result<()> {
     }
     let gaps = r.coverage.gaps.iter().filter(|_| r.comparison.is_none());
     for d in gaps.chain(&r.coverage.exclusions) {
-        writeln!(out, "- {}: {}", escape(&d.code), escape(&d.detail))?;
+        writeln!(
+            out,
+            "- {}: {}",
+            escape(&d.code),
+            crate::compare::gap_detail(&d.code, &d.detail, true)
+        )?;
     }
     if !r.findings.is_empty() {
         writeln!(

@@ -101,6 +101,61 @@ pub(super) fn feature_args(command: &mut Command, selection: &Selection) {
     }
 }
 
+pub(super) fn workspace_check(s: &Selection, host: &str) -> Command {
+    let target = s.target.as_deref().unwrap_or(host);
+    let mut check = cargo();
+    check.args([
+        "check",
+        "--workspace",
+        "--all-targets",
+        "--keep-going",
+        "--profile",
+        &s.profile,
+        "--target",
+        target,
+    ]);
+    feature_args(&mut check, s);
+    check
+}
+
+// This is a diagnostic command for a human, never an invocation by the scanner.
+// Do not turn arbitrary configuration text into shell input.
+pub(super) fn reproduce(s: &Selection, release: &str, host: &str, private_lock: bool) -> String {
+    let target = s.target.as_deref().unwrap_or(host);
+    let context = if private_lock {
+        "in a disposable copy (Cargo will create a lockfile)"
+    } else {
+        "at the workspace root"
+    };
+    if [release, &s.profile, target]
+        .into_iter()
+        .chain(s.features.iter().map(String::as_str))
+        .any(|arg| {
+            arg.is_empty()
+                || arg.starts_with('-')
+                || !arg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_./+".contains(&b))
+        })
+    {
+        let lock = if private_lock { "" } else { " with --locked" };
+        return format!(
+            "Run cargo check --workspace --all-targets --keep-going manually {context}{lock}. \
+             Use the reported compiler, profile, target, requested features and default-feature settings."
+        );
+    }
+    let mut check = workspace_check(s, host);
+    if !private_lock {
+        check.arg("--locked");
+    }
+    let args = check
+        .get_args()
+        .map(|arg| arg.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("For full diagnostics with rustup {context}, run\n  rustup run {release} cargo {args}")
+}
+
 pub(super) fn missing_lock_message(stderr: &str) -> bool {
     stderr.lines().any(|line| {
         line.starts_with("error: cannot create the lock file ")

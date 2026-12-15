@@ -18,6 +18,31 @@ fn safe(s: &str) -> String {
         })
         .collect()
 }
+
+// Keep Cargo feature names such as _fast_ literal when a reader copies the
+// diagnostic command from a rendered check, comparison or job summary.
+pub(crate) fn gap_detail(code: &str, detail: &str, markdown: bool) -> String {
+    // Older diagnostics can end with arbitrary multiline project text.
+    if code == "compile_failed"
+        && let Some((message, command)) = detail.rsplit_once("\n  ")
+        && matches!(
+            message.lines().last(),
+            Some(
+                "For full diagnostics with rustup at the workspace root, run"
+                    | "For full diagnostics with rustup in a disposable copy (Cargo will create a lockfile), run"
+            )
+        )
+        && command.starts_with("rustup run ")
+        && command.contains(" cargo check --workspace --all-targets --keep-going --profile ")
+        && !command.chars().any(char::is_control)
+    {
+        let tick = if markdown { "`" } else { "" };
+        format!("{}\n  {tick}{}{tick}", safe(message), safe(command))
+    } else {
+        safe(detail)
+    }
+}
+
 fn field(v: &Value, k: &str) -> String {
     safe(v[k].as_str().unwrap_or(""))
 }
@@ -131,7 +156,7 @@ fn counts(out: &mut String, v: &Value, increases: bool) {
     }
 }
 
-fn diagnostics(out: &mut String, v: &Value) -> String {
+fn diagnostics(out: &mut String, v: &Value, markdown: bool) -> String {
     let mut details = String::new();
     for (kind, name) in [
         ("configuration_errors", "Configuration errors"),
@@ -146,7 +171,15 @@ fn diagnostics(out: &mut String, v: &Value) -> String {
                     if let Some(error) = item.as_str() {
                         format!("Configuration error: {}", safe(error))
                     } else {
-                        format!("{}: {}", field(item, "code"), field(item, "detail"))
+                        format!(
+                            "{}: {}",
+                            field(item, "code"),
+                            gap_detail(
+                                item["code"].as_str().unwrap_or(""),
+                                item["detail"].as_str().unwrap_or(""),
+                                markdown,
+                            )
+                        )
                     }
                 })
                 .collect::<BTreeSet<_>>()
@@ -172,7 +205,9 @@ fn diagnostics(out: &mut String, v: &Value) -> String {
                     writeln!(out, "- {side} — {message}").unwrap();
                     return;
                 }
-                writeln!(out, "- {side} — {}…", &message[..end]).unwrap();
+                // Never cut a copyable command in half in a short preview.
+                let preview = message[..end].lines().next().unwrap_or_default();
+                writeln!(out, "- {side} — {preview}… See full details below.").unwrap();
             }
             writeln!(details, "- {side} — {message}").unwrap();
         };
@@ -189,7 +224,7 @@ fn diagnostics(out: &mut String, v: &Value) -> String {
     details
 }
 
-pub(crate) fn markdown(v: &Value) -> String {
+pub(crate) fn summary(v: &Value, markdown: bool) -> String {
     let mut out = String::from("## Policy, waivers and scope\n\n");
     writeln!(
         out,
@@ -234,7 +269,7 @@ pub(crate) fn markdown(v: &Value) -> String {
     if more != 0 {
         writeln!(out, "Evidence keys with more open findings: {more}.\n").unwrap();
     }
-    let details = diagnostics(&mut out, v);
+    let details = diagnostics(&mut out, v, markdown);
     if v["initial_adoption"] == true {
         out.push_str("Initial policy adoption.\n\n");
     }

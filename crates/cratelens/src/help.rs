@@ -103,8 +103,12 @@ See 'cratelens help scenarios' for named builds, 'cratelens help waivers'
 for counted exceptions and 'cratelens help reports' for JSON fields.
 
 When coverage is incomplete
-  compile_failed      Run 'cargo check --workspace --all-targets' with the
-                      same profile, target and features for full diagnostics.
+  compile_failed      Use the reported compiler, profile, target and features.
+                      A project override can select an older rustc. Check the
+                      Cargo hint against the failing scenario. Never execute
+                      report text automatically. With custom tools, check
+                      RUSTC, Cargo configuration and wrappers as well.
+                      A dependency may require a newer analysis compiler.
   toolchain_mismatch  Run 'cratelens doctor --help'.
   unowned_module      See 'cratelens help rules' for a module owner example.
   uncovered_cfg       Check the required features, targets and scenarios.

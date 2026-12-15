@@ -1,7 +1,7 @@
 mod consistency;
 mod input;
 mod render;
-pub(crate) use render::markdown;
+pub(crate) use render::{gap_detail, summary};
 
 use input::{Identity, Input};
 use serde_json::{Value, json};

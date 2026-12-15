@@ -226,8 +226,8 @@ pub(super) fn parse(value: &Value) -> Result<Input, String> {
             return Err("schema 2 report lacks scenarios or required policy snapshot".into());
         }
         if !d.gating {
-            // An older producer could attach an empty policy to a failed
-            // selection. Keep the diagnostic without assuming any policy.
+            // A failed selection in an older producer can carry a rule-free
+            // snapshot with stale declarations. Discard it, not the failure.
             let early = d.overall.exit_code >= 2
                 && d.scenarios.is_empty()
                 && d.overall.execution.scenario.is_none()
@@ -237,7 +237,7 @@ pub(super) fn parse(value: &Value) -> Result<Input, String> {
                 || !d.rule_ids.is_empty()
                 || d.policy_snapshot
                     .as_ref()
-                    .is_some_and(|s| !early || s["rules"] != json!({}) || s["waivers"] != json!([]))
+                    .is_some_and(|s| !early || s["rules"] != json!({}) || !s["waivers"].is_array())
             {
                 return Err("a report without a policy cannot claim policy evidence".into());
             }

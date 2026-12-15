@@ -72,9 +72,11 @@ Evaluate the overall verdict in this order: `CONFIG_ERROR` (3), `INCOMPLETE` (2)
 
 ### Coverage diagnostics
 
+For a failed Cargo check, give a diagnostic command with the analysis compiler, profile, target and feature selection when safe to display. A local toolchain override may choose a different compiler. Preserve literal options in rendered Markdown. Keep existing locks read-only and direct users without a lock to a disposable copy, including when they must assemble the command manually. Treat project diagnostics as untrusted text. This command requests normal Cargo diagnostics and does not reproduce CrateLens wrappers or isolated build directories.
+
 | `INCOMPLETE` reason | What the report identifies |
 |---|---|
-| `compile_failed` | The build unit that failed, its configuration and the Cargo or rustc diagnostic. |
+| `compile_failed` | The build unit that failed, its configuration and the Cargo or rustc diagnostic. Include the error or lint code, up to two primary workspace locations and short guidance when available. Show up to five distinct Cargo package minimum Rust requirements and indicate how many more were omitted. |
 | `toolchain_mismatch` | The required and observed compiler, driver, target or missing sysroot component. |
 | `unowned_module` | A required module with no owner under a policy that requires explicit ownership. |
 | `uncovered_cfg` | A required file, target, feature or conditional region the run did not observe, with the attempted configurations. |
@@ -247,7 +249,7 @@ Lead PR summaries with both verdicts, the extent of policy and scope changes, co
 
 Keep the policy snapshot, gating mode and rule IDs together when a valid policy loads but scenario selection fails. Preserve both sides' diagnostics. Unknown policy history cannot establish adoption, rule removal or waiver removal. For schema 2, reject conflicting known Git revisions, contradictory verdicts and counts that disagree with the completed scenario's findings or known allowances. A scenario revision cannot supply a missing top-level base SHA.
 
-Check each reported allowance against its declaration, including inactive rows. A concrete build may supply several named scenarios, but two declarations cannot cover the same row. Match each unused allowance to its warning or error. Preserve reports from failed builds and configuration errors where waiver application did not complete. An older selection failure with an empty policy and no execution may lack the policy mode. Keep its diagnostics and mark policy history unknown.
+Check each reported allowance against its declaration, including inactive rows. A concrete build may supply several named scenarios, but two declarations cannot cover the same row. Match each unused allowance to its warning or error. Preserve reports from failed builds and configuration errors where waiver application did not complete. An older selection failure with no rules or execution may lack the policy mode. Keep its diagnostics, ignore any stale declarations and mark policy history unknown.
 
 Check cycle hops against their component edges. For one directed edge the sum of counts across visible components bounds the open count from above. It cannot establish the total observed count because components can overlap or be fully waived. These checks detect contradictions within a report. They cannot establish who produced it or whether all inputs were reported.
 
