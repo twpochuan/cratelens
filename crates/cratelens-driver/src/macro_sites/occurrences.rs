@@ -1,53 +1,10 @@
-use super::templates;
-use rustc_ast::tokenstream::{AttrTokenStream, AttrTokenTree};
-use rustc_ast::{ast, visit};
+use super::templates::{Templates, fingerprint};
 use rustc_hir::intravisit::{self, Visitor};
 use rustc_hir::{self as hir, HirId};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::{BytePos, ExpnId, Span, SyntaxContext};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
-
-#[derive(Default)]
-struct Groups {
-    inputs: Vec<BTreeSet<BytePos>>,
-    by_offset: HashMap<BytePos, Vec<usize>>,
-}
-
-impl Groups {
-    fn insert(&mut self, inputs: BTreeSet<BytePos>) {
-        for &offset in &inputs {
-            self.by_offset
-                .entry(offset)
-                .or_default()
-                .push(self.inputs.len());
-        }
-        self.inputs.push(inputs);
-    }
-
-    // Start with the rarest surviving input. A shared prefix alone
-    // cannot distinguish which of several repetitions a call came from.
-    fn unique(&self, offsets: &BTreeSet<BytePos>) -> Option<u64> {
-        let candidates = offsets
-            .iter()
-            .filter_map(|p| self.by_offset.get(p))
-            .min_by_key(|v| v.len())?;
-        let mut matching = candidates
-            .iter()
-            .map(|&i| &self.inputs[i])
-            .filter(|group| group.is_superset(offsets));
-        let first = matching.next()?;
-        matching
-            .all(|other| other == first)
-            .then(|| fingerprint(first))
-    }
-}
-
-pub(super) fn fingerprint(inputs: &BTreeSet<BytePos>) -> u64 {
-    let mut hash = DefaultHasher::new();
-    inputs.hash(&mut hash);
-    hash.finish()
-}
 
 #[derive(Default)]
 pub(crate) struct Expansions {
@@ -57,66 +14,34 @@ pub(crate) struct Expansions {
     indirect: HashMap<ExpnId, BTreeMap<u64, BTreeSet<BytePos>>>,
     roots: BTreeMap<BytePos, Span>,
     nested: HashMap<SyntaxContext, Vec<Span>>,
-    groups: HashMap<Span, Groups>,
     matched: HashMap<HirId, Option<u64>>,
-    templates: templates::Templates,
-}
-
-// An attributed expression can keep both inputs of pick!($a, $b) even
-// when lowering retains just one. Record positions, never token values.
-impl<'a> visit::Visitor<'a> for Expansions {
-    fn visit_expr(&mut self, expr: &'a ast::Expr) {
-        if expr.span.from_expansion()
-            && !expr.attrs.is_empty()
-            && let Some(tokens) = &expr.tokens
-        {
-            let mut inputs = BTreeSet::new();
-            collect(
-                &tokens.to_attr_token_stream(),
-                expr.span.source_callsite(),
-                &mut inputs,
-            );
-            if !inputs.is_empty() {
-                self.groups
-                    .entry(expr.span.with_parent(None))
-                    .or_default()
-                    .insert(inputs);
-            }
-        }
-        visit::walk_expr(self, expr);
-    }
-}
-
-fn collect(tokens: &AttrTokenStream, invocation: Span, inputs: &mut BTreeSet<BytePos>) {
-    for tree in tokens.0.iter() {
-        match tree {
-            AttrTokenTree::Token(t, _)
-                if t.span.ctxt().is_root() && invocation.contains(t.span) =>
-            {
-                inputs.insert(t.span.lo() - invocation.lo());
-            }
-            AttrTokenTree::Delimited(spans, _, _, nested) => {
-                // Empty tuples and arrays have no inner tokens.
-                if spans.open.ctxt().is_root() && invocation.contains(spans.open) {
-                    inputs.insert(spans.open.lo() - invocation.lo());
-                }
-                collect(nested, invocation, inputs);
-            }
-            AttrTokenTree::AttrsTarget(target) => {
-                collect(&target.tokens.to_attr_token_stream(), invocation, inputs);
-            }
-            _ => {}
-        }
-    }
+    templates: Templates,
 }
 
 impl Expansions {
+    pub(crate) fn expanded(&mut self, krate: &rustc_ast::ast::Crate) {
+        rustc_ast::visit::Visitor::visit_crate(&mut self.templates, krate);
+    }
+
     pub(super) fn invocation(&mut self, span: Span) {
         if span.ctxt().is_root() {
             self.roots.insert(span.lo(), span);
         } else {
             self.nested.entry(span.ctxt()).or_default().push(span);
         }
+    }
+
+    // A surrounding invocation such as select!(arm, call!()) can also
+    // decide which copy survives. A macro cannot select itself.
+    fn selected(&mut self, tcx: TyCtxt<'_>, site: Span) -> bool {
+        self.templates
+            .at(tcx, site)
+            .is_some_and(|t| t.selects_iteration(site))
+            || self.nested.get(&site.ctxt()).is_some_and(|sites| {
+                sites
+                    .iter()
+                    .any(|s| s.contains(site) && !s.source_equal(site))
+            })
     }
 
     // Only an enclosing repetition can supply the identity of this instance.
@@ -143,6 +68,8 @@ struct Substitutions<'a, 'tcx> {
     call: &'tcx hir::Expr<'tcx>,
     roots: &'a BTreeMap<BytePos, Span>,
     projects: bool,
+    guarded: Vec<Span>,
+    types: BTreeSet<BytePos>,
     direct: BTreeSet<BytePos>,
     uncertain: BTreeSet<BytePos>,
 }
@@ -151,6 +78,16 @@ impl<'tcx> Visitor<'tcx> for Substitutions<'_, 'tcx> {
     type NestedFilter = rustc_middle::hir::nested_filter::OnlyBodies;
     fn maybe_tcx(&mut self) -> Self::MaybeTyCtxt {
         self.tcx
+    }
+
+    // A type argument can distinguish two attributed generic calls
+    // without appearing in any value expression.
+    fn visit_ty(&mut self, ty: &'tcx hir::Ty<'tcx, hir::AmbigArg>) {
+        if ty.span.ctxt().is_root() && self.invocation.contains(ty.span) {
+            self.types.insert(ty.span.lo() - self.invocation.lo());
+        } else {
+            intravisit::walk_ty(self, ty);
+        }
     }
 
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
@@ -175,7 +112,13 @@ impl<'tcx> Visitor<'tcx> for Substitutions<'_, 'tcx> {
         let conditional = std::iter::once(expr.hir_id)
             .chain(self.tcx.hir_parent_id_iter(expr.hir_id))
             .take_while(|&node| node != self.call.hir_id)
-            .any(|node| hir::find_attr!(self.tcx.hir_attrs(node), CfgTrace(..) | CfgAttrTrace));
+            .any(|node| {
+                hir::find_attr!(self.tcx.hir_attrs(node), CfgTrace(..) | CfgAttrTrace)
+                    || !self.guarded.is_empty()
+                        && call_chain(self.tcx.hir_span_with_body(node))
+                            .take_while(|span| span.from_expansion())
+                            .any(|span| self.guarded.contains(&span))
+            });
         if self.projects || conditional {
             self.uncertain.insert(offset);
         } else {
@@ -196,16 +139,25 @@ impl Expansions {
             invocation,
             call,
             roots: &self.roots,
-            projects: self.nested.get(&call.span.ctxt()).is_some_and(|sites| {
-                let template = self.templates.at(tcx, call.span);
-                sites.iter().any(|site| {
-                    call.span.contains(*site) && template.is_some_and(|t| t.projects(*site))
-                })
-            }),
+            projects: false,
+            guarded: Vec::new(),
+            types: BTreeSet::new(),
             direct: BTreeSet::new(),
             uncertain: BTreeSet::new(),
         };
+        if let Some(sites) = self.nested.get(&call.span.ctxt())
+            && let Some(template) = self.templates.at(tcx, call.span)
+        {
+            for &site in sites.iter().filter(|s| call.span.contains(**s)) {
+                if template.guarded(call.span, site) {
+                    inputs.guarded.push(site);
+                } else if template.projects(site) {
+                    inputs.projects = true;
+                }
+            }
+        }
         intravisit::walk_expr(&mut inputs, call);
+        inputs.uncertain.retain(|p| !inputs.direct.contains(p));
         inputs
     }
 
@@ -256,11 +208,7 @@ impl Expansions {
                 break;
             }
             if projected {
-                if self
-                    .templates
-                    .at(tcx, caller)
-                    .is_some_and(|t| t.selects_iteration(caller))
-                {
+                if self.selected(tcx, caller) {
                     self.conditional
                         .entry(expn)
                         .or_default()
@@ -325,20 +273,20 @@ impl Expansions {
         // Use only a uniquely matched set of inputs. One span can describe
         // several active copies. AST and HIR order need not correspond.
         for node in std::iter::once(id).chain(tcx.hir_parent_id_iter(id)) {
-            let hir::Node::Expr(expr) = tcx.hir_node(node) else {
-                continue;
+            let (span, expr) = match tcx.hir_node(node) {
+                hir::Node::Expr(expr) => (expr.span, expr),
+                hir::Node::LetStmt(local) if let Some(init) = local.init => (local.span, init),
+                _ => continue,
             };
             if tcx.hir_attrs(node).is_empty()
-                || !expr.span.source_callsite().source_equal(invocation)
-                || output.is_some_and(|expn| emitted_by(expr.span, expn))
+                || !span.source_callsite().source_equal(invocation)
+                || output.is_some_and(|expn| emitted_by(span, expn))
+                || !repetition.contains(span)
             {
                 continue;
             }
-            if !repetition.contains(expr.span) {
-                continue;
-            }
-            let key = expr.span.with_parent(None);
-            let Some(groups) = self.groups.get(&key) else {
+            let key = span.with_parent(None);
+            let Some(groups) = self.templates.groups.get(&key) else {
                 continue;
             };
             let matched = if let Some(&cached) = self.matched.get(&node) {
@@ -349,8 +297,9 @@ impl Expansions {
                 } else {
                     let mut inputs = self.substitutions(tcx, invocation, expr);
                     inputs.direct.extend(inputs.uncertain);
+                    inputs.direct.extend(inputs.types);
                     let offsets = inputs.direct;
-                    self.groups[&key].unique(&offsets)
+                    self.templates.groups[&key].unique(&offsets)
                 };
                 self.matched.insert(node, matched);
                 matched
@@ -374,7 +323,12 @@ impl Expansions {
             }
             return None;
         }
-        if unmatched {
+        // A lint can retain attributed tokens without governing whether
+        // the call exists. A missing match alone does not imply ambiguity.
+        let selected = call_chain(site)
+            .take_while(|s| s.from_expansion())
+            .any(|s| self.selected(tcx, s));
+        if unmatched && selected {
             self.ambiguous.insert(hash.finish());
             return None;
         }
@@ -402,7 +356,9 @@ impl Expansions {
         }
         let inputs = self.substitutions(tcx, invocation, call?);
         fingerprint(&inputs.direct).hash(hash);
-        Some((inputs.uncertain, enclosing))
+        // An optional argument can only distinguish separate repetitions
+        // when some enclosing expansion can select different copies.
+        selected.then_some((inputs.uncertain, enclosing))
     }
 }
 

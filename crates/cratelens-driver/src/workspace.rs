@@ -62,10 +62,7 @@ impl Callbacks for Capture {
         self.reads.install(config);
     }
     fn after_expansion<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
-        rustc_ast::visit::Visitor::visit_crate(
-            &mut self.sites,
-            &tcx.resolver_for_lowering().borrow().1,
-        );
+        self.sites.expanded(&tcx.resolver_for_lowering().borrow().1);
         Compilation::Continue
     }
     fn after_analysis<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {

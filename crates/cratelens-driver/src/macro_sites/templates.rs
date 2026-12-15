@@ -1,24 +1,63 @@
-use rustc_ast::ast::MacroDef;
+use rustc_ast::ast::{self, MacroDef};
 use rustc_ast::token::{Delimiter, TokenKind};
-use rustc_ast::tokenstream::{TokenStream, TokenTree};
+use rustc_ast::tokenstream::{
+    AttrTokenStream, AttrTokenTree, LazyAttrTokenStream, TokenStream, TokenTree,
+};
+use rustc_ast::visit;
 use rustc_hir::{self as hir, def::DefKind, def_id::DefId};
 use rustc_metadata::creader::{CStore, LoadedMacro};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::hygiene::{ExpnKind, MacroKind};
 use rustc_span::{BytePos, Span, sym};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 #[derive(Default)]
-pub(super) struct Templates(HashMap<DefId, Template>);
+pub(super) struct Templates {
+    definitions: HashMap<DefId, Template>,
+    pub(super) groups: HashMap<Span, Groups>,
+    annotated: HashMap<BytePos, Span>,
+}
 
 impl Templates {
+    fn remember(&mut self, span: Span, tokens: Option<&LazyAttrTokenStream>) {
+        if !span.from_expansion() {
+            return;
+        }
+        self.annotated.insert(span.lo(), span);
+        if let Some(tokens) = tokens {
+            let mut inputs = BTreeSet::new();
+            collect(
+                &tokens.to_attr_token_stream(),
+                span.source_callsite(),
+                &mut inputs,
+            );
+            if !inputs.is_empty() {
+                self.groups
+                    .entry(span.with_parent(None))
+                    .or_default()
+                    .insert(inputs);
+            }
+        }
+    }
+
     pub(super) fn at(&mut self, tcx: TyCtxt<'_>, span: Span) -> Option<&Template> {
         let info = span.ctxt().outer_expn_data();
         if !matches!(info.kind, ExpnKind::Macro(MacroKind::Bang, _)) {
             return None;
         }
         let id = info.macro_def_id?;
-        Some(self.0.entry(id).or_insert_with(|| Template::load(tcx, id)))
+        Some(self.definitions.entry(id).or_insert_with(|| {
+            let mut body = Template::load(tcx, id);
+            // Let rustc supply the extent of a surviving node, even
+            // when the guarded invocation is inside a block or initializer.
+            for (start, _) in &mut body.conditions {
+                if let Some(statement) = self.annotated.get(&start.lo()) {
+                    *start = *statement;
+                }
+            }
+            body
+        }))
     }
 }
 
@@ -26,7 +65,7 @@ impl Templates {
 pub(super) struct Template {
     repetitions: Vec<Span>,
     inputs: Vec<Span>,
-    conditions: HashMap<BytePos, bool>,
+    conditions: Vec<(Span, bool)>,
 }
 
 impl Template {
@@ -75,7 +114,7 @@ impl Template {
             if !matches!(token, TokenTree::Token(t, _) if t.kind == TokenKind::Pound)
                 && let Some(variable) = guard.take()
             {
-                self.conditions.insert(token.span().lo(), variable);
+                self.conditions.push((token.span(), variable));
             }
             match token {
                 TokenTree::Delimited(span, _, delimiter, inner) => {
@@ -103,15 +142,26 @@ impl Template {
             .copied()
     }
 
+    pub(super) fn guarded(&self, outer: Span, call: Span) -> bool {
+        self.conditions.iter().any(|(scope, _)| {
+            outer.contains(*scope)
+                && !outer.source_equal(*scope)
+                && (scope.lo() == call.lo() || scope.contains(call))
+        })
+    }
+
     pub(super) fn projects(&self, call: Span) -> bool {
-        !self.conditions.contains_key(&call.lo())
-            && self.inputs.iter().any(|site| call.contains(*site))
+        self.inputs.iter().any(|site| call.contains(*site))
     }
 
     // A fixed predicate affects the entire path together. Only a
     // substitution can select different iterations of one repetition.
     pub(super) fn selects_iteration(&self, site: Span) -> bool {
-        self.conditions.get(&site.lo()) == Some(&true) && self.repetition(site).is_some()
+        self.conditions.iter().any(|&(scope, variable)| {
+            variable
+                && (scope.lo() == site.lo() || scope.contains(site))
+                && self.repetition(scope).is_some()
+        })
     }
 }
 
@@ -126,6 +176,8 @@ fn has_input(tokens: &TokenStream) -> bool {
 fn gates(tokens: &TokenStream) -> bool {
     let mut items = tokens.iter();
     match (items.next(), items.next()) {
+        // An attribute supplied by the caller may itself be a cfg.
+        (Some(TokenTree::Token(name, _)), _) if name.kind == TokenKind::Dollar => true,
         (Some(TokenTree::Token(name, _)), Some(TokenTree::Delimited(_, _, _, args))) => {
             name.is_ident_named(sym::cfg) || name.is_ident_named(sym::cfg_attr) && has_cfg(args)
         }
@@ -140,12 +192,99 @@ fn has_cfg(args: &TokenStream) -> bool {
     while let Some(token) = items.next() {
         if matches!(token, TokenTree::Token(t, _) if t.kind == TokenKind::Comma)
             && let Some(TokenTree::Token(name, _)) = items.next()
-            && (name.is_ident_named(sym::cfg) || name.is_ident_named(sym::cfg_attr))
-            && let Some(TokenTree::Delimited(_, _, _, inner)) = items.next()
-            && (name.is_ident_named(sym::cfg) || has_cfg(inner))
         {
-            return true;
+            if name.kind == TokenKind::Dollar {
+                return true;
+            }
+            if (name.is_ident_named(sym::cfg) || name.is_ident_named(sym::cfg_attr))
+                && let Some(TokenTree::Delimited(_, _, _, inner)) = items.next()
+                && (name.is_ident_named(sym::cfg) || has_cfg(inner))
+            {
+                return true;
+            }
         }
     }
     false
+}
+
+#[derive(Default)]
+pub(super) struct Groups {
+    pub(super) inputs: Vec<BTreeSet<BytePos>>,
+    by_offset: HashMap<BytePos, Vec<usize>>,
+}
+
+impl Groups {
+    fn insert(&mut self, inputs: BTreeSet<BytePos>) {
+        for &offset in &inputs {
+            self.by_offset
+                .entry(offset)
+                .or_default()
+                .push(self.inputs.len());
+        }
+        self.inputs.push(inputs);
+    }
+
+    // Start with the rarest surviving input. A shared prefix alone
+    // cannot distinguish which of several repetitions a call came from.
+    pub(super) fn unique(&self, offsets: &BTreeSet<BytePos>) -> Option<u64> {
+        let candidates = offsets
+            .iter()
+            .filter_map(|p| self.by_offset.get(p))
+            .min_by_key(|v| v.len())?;
+        let mut matching = candidates
+            .iter()
+            .map(|&i| &self.inputs[i])
+            .filter(|group| group.is_superset(offsets));
+        let first = matching.next()?;
+        matching
+            .all(|other| other == first)
+            .then(|| fingerprint(first))
+    }
+}
+
+pub(super) fn fingerprint(inputs: &BTreeSet<BytePos>) -> u64 {
+    let mut hash = DefaultHasher::new();
+    inputs.hash(&mut hash);
+    hash.finish()
+}
+
+// An attributed expression can keep both inputs of pick!($a, $b) even
+// when lowering retains just one. Record positions, never token values.
+impl<'a> visit::Visitor<'a> for Templates {
+    fn visit_local(&mut self, local: &'a ast::Local) {
+        if !local.attrs.is_empty() {
+            self.remember(local.span, local.tokens.as_ref());
+        }
+        visit::walk_local(self, local);
+    }
+
+    fn visit_expr(&mut self, expr: &'a ast::Expr) {
+        if !expr.attrs.is_empty() {
+            self.remember(expr.span, expr.tokens.as_ref());
+        }
+        visit::walk_expr(self, expr);
+    }
+}
+
+fn collect(tokens: &AttrTokenStream, invocation: Span, inputs: &mut BTreeSet<BytePos>) {
+    for tree in tokens.0.iter() {
+        match tree {
+            AttrTokenTree::Token(t, _)
+                if t.span.ctxt().is_root() && invocation.contains(t.span) =>
+            {
+                inputs.insert(t.span.lo() - invocation.lo());
+            }
+            AttrTokenTree::Delimited(spans, _, _, nested) => {
+                // Empty tuples and arrays have no inner tokens.
+                if spans.open.ctxt().is_root() && invocation.contains(spans.open) {
+                    inputs.insert(spans.open.lo() - invocation.lo());
+                }
+                collect(nested, invocation, inputs);
+            }
+            AttrTokenTree::AttrsTarget(target) => {
+                collect(&target.tokens.to_attr_token_stream(), invocation, inputs);
+            }
+            _ => {}
+        }
+    }
 }

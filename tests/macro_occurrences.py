@@ -25,6 +25,22 @@ pub fn check() { batch!(INPUT); }
     for label, args, n in [("trace_one", "1", 1), ("trace_two", "1,2", 2)]:
         yield label, trace.replace("INPUT", args), n, "call", False
 
+    for label, output in [
+        ("block", '{ println!("{}", $n); }'),
+        ("let", 'let _ = dbg!($n);'),
+        ("local", 'let _ = $n;'),
+        ("branch", 'if true { println!("{}", $n); }'),
+    ]:
+        code = trace.replace('println!("trace");', output)
+        for args, n in [("1", 1), ("1,2", 2)]:
+            yield f"trace_{label}_{n}", code.replace("INPUT", args), n, "call", False
+
+    for label, statement in [("assert", "assert!($m > 0);"), ("different", "let _ = $m;")]:
+        body = trace.replace("println!(\"trace\");", statement)
+        body = body.replace("$n:expr),+", "$n:expr, $m:expr);+")
+        for args, n in [("1,2", 1), ("1,2;3,4", 2)]:
+            yield f"other_{label}_{n}", body.replace("INPUT", args), n, "call", False
+
     conditional = """
 macro_rules! relay { ($v:expr) => { infra::write($v) }; }
 macro_rules! send { ($($key:meta => $item:expr),+) => {
@@ -37,6 +53,11 @@ macro_rules! batch { ($($v:expr,$w:expr);+) => {{
 pub fn check() { batch!(1,2); }
 """
     yield "inner_relay", conditional, (1, 1, 2), "call", False
+    for label, guarded in [("let", "let _ = BODY;"), ("block", "{ BODY; }")]:
+        for method, call in [("relay", "relay!($item)"), ("direct", "infra::write($item)")]:
+            body = conditional.replace("relay!($item);", guarded.replace("BODY", call))
+            expected = (1, 1, 2) if method == "relay" else (1, 3, 0)
+            yield f"inner_{label}_{method}", body, expected, "call", False
     yield "inner_direct", conditional.replace("relay!($item)", "infra::write($item)"), (1, 3, 0), "call", False
     yield "inner_both", conditional.replace("not(test) => $v, test => $w", "all() => $v, all() => $w"), (1, 1, 2), "call", False
     yield "inner_twice", conditional.replace("batch!(1,2)", "batch!(1,2; 3,4)"), (2, 2, 4), "call", False
@@ -100,6 +121,10 @@ pub fn check() { let _ = vec![batch!(5; INPUT)]; }
     wrapper = send + repeated.replace("{ CALL; }", "send!($n);")
     yield "nested", wrapper, (2, 2, 0), "call", False
     yield "guarded", wrapper.replace('cfg_attr($skip, cfg(feature = "extra"))', "cfg($skip)"), (2, 2, 0), "call", False
+    for name, attributes in [("meta", "#[$skip]"), ("inside", "#[cfg_attr(all(), $skip)]")]:
+        body = wrapper.replace('#[cfg_attr($skip, cfg(feature = "extra"))]', attributes)
+        body = body.replace("test => 1, not(test) => 2", "cfg(test) => 1, cfg(not(test)) => 2")
+        yield f"guard_{name}", body, (2, 2, 0), "call", False
     # The attribute around all repetitions cannot identify a single one.
     outer = wrapper.replace("$(#[cfg_attr", "#[cfg_attr(all(), allow(unused))] { $(#[cfg_attr")
     outer = outer.replace("send!($n);)+", "send!($n);)+ }")
@@ -337,4 +362,5 @@ only_from=[]
     macro_controls.conflicts(ws, cli, run, prelude)
     macro_controls.ambiguous(ws, cli, run)
     macro_controls.conditional_routes(ws, cli, run)
+    macro_controls.attributed(ws, cli, run)
     macro_controls.standard_macros(ws, cli, run)

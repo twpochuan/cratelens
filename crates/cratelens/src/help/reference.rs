@@ -323,8 +323,9 @@ incomplete statuses before retiring allowances. Health warnings cannot
 be waived. Review init output for newly added or increased counts.
 
 When conditional macro evidence conflicts, counts may be lower bounds.
-A check returns INCOMPLETE and init withholds the draft. Split the calls
-into separate source sites to make each one identifiable.
+A check returns INCOMPLETE and init withholds the draft. A forwarding
+macro or a substituted lint can look like a selector. Use a fixed
+attribute or split the calls into separate source sites, then recheck.
 
 Conditional repetitions can still look identical across builds if cfg
 removes distinguishing inputs or only nested outputs retain them. Even

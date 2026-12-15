@@ -4,6 +4,18 @@ import json
 import tomllib
 
 
+SELECT = """
+#[cfg(test)] macro_rules! select {
+    (prod, $e:expr) => {{ () }};
+    (test, $e:expr) => {{ $e }};
+}
+#[cfg(not(test))] macro_rules! select {
+    (prod, $e:expr) => {{ $e }};
+    (test, $e:expr) => {{ () }};
+}
+"""
+
+
 def conflicts(ws, cli, run, prelude):
     # Forwarding through send! can erase the original group. Don't guess
     # which input the outer call came from. Keep unrelated findings visible.
@@ -57,6 +69,21 @@ only_from=[]
         assert gap["code"] == "driver_io_error" and "conditional macro" in gap["detail"], report
         assert {f["rule"] for f in report["findings"] if f["source"] == "macro_waiver::separate"} == {"direct", "gate"}
         assert not run([cli, "init"], ws, 2)
+
+    # An outer macro can select different repeated calls even when
+    # the template has no cfg attribute on the call itself.
+    select = prelude + """
+pub mod infra { pub fn write(_: u8) {} }
+""" + SELECT + """
+macro_rules! batch { ($prefix:expr; $($key:ident => $a:expr,$b:expr);+) => {{
+    $(select!($key, infra::write($prefix + { #[cfg(test)] let x=$a; #[cfg(not(test))] let x=$b; x }));)+
+}}; }
+pub fn check() { batch!(0; prod => 1,2; test => 3,4); }
+"""
+    source.write_text(select, encoding="utf-8")
+    report = json.loads(run([cli, "check", "--strict-waivers", "--format", "json"], ws, 2))
+    assert "conditional macro" in report["coverage"]["gaps"][0]["detail"], report
+    assert not run([cli, "init"], ws, 2)
 
 
 def ambiguous(ws, cli, run):
@@ -224,14 +251,42 @@ macro_rules! batch { ($($skip:meta => $arm:ident, $w:expr);+) => {{
 }}; }
 pub fn check() { batch!(any() => empty,0; INPUT); }
 """
+    expr = code.replace("any() => $w);", "any() => $w)")
+    # Even when the inner meta parameter happens to be a lint, the
+    # outer selection may have removed a different copy in each unit.
+    selected = SELECT + expr.replace("skip:meta => $v", "skip:ident => $v")
+    selected = selected.replace('#[cfg_attr($skip, cfg(feature = "extra"))] send!($v, $w);',
+                                'select!($skip, send!($v, $w));')
+    outer = selected
+    selected = selected.replace('#[cfg_attr($skip, cfg(feature = "extra"))]', '#[$skip]')
+    selected = selected.replace('any() => $', 'allow(unused) => $')
+    relay = "macro_rules! relay { ($n:expr) => { infra::write($n + 1) }; }"
+    # An identity wrapper with one child can be indistinguishable from a
+    # selector. Reject a draft if its only remaining inputs disagree.
+    transparent = outer.replace(SELECT, "macro_rules! select { ($k:ident, $e:expr) => {{ $e }}; }")
+    switched = transparent.replace("any() => $v, any() => $w", "test => $v, not(test) => $w")
     for fixture, initial, changed, count in [
+        (outer, "prod => 1,4", "prod => 1,4; test => 2,5", 1),
+        (selected, "prod => 1,4", "prod => 1,4; test => 2,5", 1),
+        (selected.replace("#[$skip]", "#[cfg_attr(all(), $skip)]"),
+         "prod => 1,4", "prod => 1,4; test => 2,5", 1),
+        (relay + selected.replace("infra::write($n)", "relay!($n)"),
+         "prod => 1,4", "prod => 1,4; test => 2,5", 1),
+        (switched, "prod => 1,1", "prod => 1,4", 1),
+        (expr.replace('#[cfg_attr($skip, cfg(feature = "extra"))] send!', '#[$skip] send!'),
+         "cfg(all()) => 1,4", "cfg(test) => 1,4; cfg(not(test)) => 2,5", 1),
+        (expr.replace('#[cfg_attr($skip, cfg(feature = "extra"))] send!', '#[cfg_attr(all(), $skip)] send!'),
+         "cfg(all()) => 1,4", "cfg(test) => 1,4; cfg(not(test)) => 2,5", 1),
+        (expr.replace("send!($v, $w)", "(send!($v, $w))"),
+         "any() => 1,4", "test => 1,4; not(test) => 2,5", 1),
         (code, "any() => 1,4", "test => 1,4; not(test) => 2,5", 1),
         (code.replace('cfg(feature = "extra")', 'cfg_attr(all(), cfg(feature = "extra"))'),
          "any() => 1,4", "test => 1,4; not(test) => 2,5", 1),
         (mixed, "any() => emit,1", "test => emit,1; not(test) => emit,2", 2),
     ]:
         config.write_text(policy, encoding="utf-8")
-        source.write_text(fixture.replace("INPUT", initial), encoding="utf-8")
+        start = transparent if fixture == switched else fixture
+        source.write_text(start.replace("INPUT", initial), encoding="utf-8")
         draft = run([cli, "init"], ws)
         assert [w["count"] for w in tomllib.loads(draft)["waivers"]] == [count, count]
         config.write_text(draft, encoding="utf-8")
@@ -243,3 +298,116 @@ pub fn check() { batch!(any() => empty,0; INPUT); }
         assert all(g["code"] == "driver_io_error" and "conditional macro" in g["detail"] and "src/lib.rs:" in
                    g["detail"] for g in report["coverage"]["gaps"]), report
         assert not run([cli, "init"], ws, 2)
+
+    # The initializer of a surviving local can still identify the outer call.
+    body = expr.replace("send!($v, $w)", "let _ = send!($v, $w)")
+    config.write_text(policy, encoding="utf-8")
+    source.write_text(body.replace("INPUT", "any() => 1,4"), encoding="utf-8")
+    config.write_text(run([cli, "init"], ws), encoding="utf-8")
+    source.write_text(body.replace("INPUT", "test => 1,4; not(test) => 2,5"), encoding="utf-8")
+    result = json.loads(run([cli, "check", "--strict-waivers", "--format", "json"], ws, 1))
+    assert not result["coverage"]["gaps"]
+    assert [(r["observed"], r["allowed"], r["open"]) for r in result["waiver_counts"]] == [(2, 1, 1)] * 2
+
+
+def attributed(ws, cli, run):
+    source = ws / "src/lib.rs"
+    config = ws / "cratelens.toml"
+    config.unlink()
+    # Optional arguments can change shape without changing the number
+    # of calls. A lint attribute on a generic call cannot remove a copy.
+    for attribute in ("", "#[cfg_attr(test, allow(unused))]"):
+        source.write_text("""
+fn push<T>() {}
+macro_rules! batch { ($($n:ty),+) => {{
+    $(ATTR { let _ = stringify!($n); push::<()>(); })+
+}}; }
+pub fn check() { batch!(u8, u16); }
+""".replace("ATTR", attribute), encoding="utf-8")
+        assert json.loads(run([cli, "check", "--format", "json"], ws))["verdict"] == "OBSERVED"
+        assert not tomllib.loads(run([cli, "init"], ws)).get("waivers")
+    source.write_text("""
+pub fn write<T>(_: T) {}
+pub fn push<T>() {}
+macro_rules! batch {
+    ($($n:expr, $m:expr, $t:ty);+) => {{
+        $(
+            write([$n, #[cfg(test)] $m]);
+            write(vec![$n, #[cfg(test)] $m]);
+            write(#[cfg(test)] $n, #[cfg(not(test))] $m);
+            #[cfg_attr(test, allow(unused))] push::<$t>();
+            #[cfg_attr(all(), allow(unused))] push::<$t>();
+        )+
+    }};
+}
+pub fn check() { batch!(1,2,u8; 3,4,u16); }
+""", encoding="utf-8")
+    observed = json.loads(run([cli, "check", "--format", "json"], ws))
+    assert observed["verdict"] == "OBSERVED" and not observed["coverage"]["gaps"]
+    assert not tomllib.loads(run([cli, "init"], ws)).get("waivers")
+    policy = """version=1
+[[rules.forbid]]
+id="direct"
+from="macro_waiver::a::**"
+to=["macro_waiver::b::**"]
+[[rules.gateway]]
+id="gate"
+targets=["macro_waiver::b::**"]
+only_from=[]
+[[rules.acyclic]]
+id="modules"
+scope="module"
+[[rules.acyclic]]
+id="owners"
+scope="owner"
+[[rules.construct]]
+id="build"
+type="macro_waiver::b::Record"
+only_from=[]
+[modules.macro_waiver]
+allow_internal={""=[],a=["b"],b=[]}
+"""
+    code = """
+pub mod b {
+    pub fn push<T>() {}
+    pub struct Record { pub data: u8 }
+    pub fn back() { crate::a::back() }
+}
+pub mod a {
+    pub fn back() {}
+    macro_rules! batch { ($($skip:meta => $n:ty, $m:expr);+) => {{
+        $(
+            #[cfg_attr($skip, cfg(feature = "extra"))] let _ = crate::b::push::<$n>();
+            #[cfg_attr($skip, cfg(feature = "extra"))] let _ = crate::b::Record { data: $m + 1 };
+        )+
+    }}; }
+    pub fn check() { batch!(INPUT); }
+}
+"""
+    config.write_text(policy, encoding="utf-8")
+    source.write_text(code.replace("INPUT", "any()=>u8,1"), encoding="utf-8")
+    config.write_text(run([cli, "init"], ws), encoding="utf-8")
+    for args, n in [("any()=>u8,1", 1), ("test=>u8,1;not(test)=>u16,2", 2),
+                    ("any()=>u8,1;any()=>u16,2", 2),
+                    ("any()=>u8,1;test=>u16,2;not(test)=>u32,3", 3)]:
+        source.write_text(code.replace("INPUT", args), encoding="utf-8")
+        check = [cli, "check", "--strict-waivers", "--format", "json"]
+        result = json.loads(run(check, ws, int(n > 1)))
+        assert not result["coverage"]["gaps"]
+        rows = result["waiver_counts"]
+        assert {c["rule"] for c in rows} == {"direct", "gate", "modules", "owners", "build", "modules.macro_waiver"}, rows
+        for row in rows:
+            cycle = row["rule"] in {"modules", "owners"}
+            back = row["rule"] == "modules.macro_waiver" or (
+                cycle and row["key"]["source"] == "macro_waiver::b"
+            )
+            allowed = 3 if cycle and not back else 1
+            expected = 1 if back else n * allowed
+            assert (row["observed"], row["allowed"], row["open"]) == (expected, allowed, expected - allowed), row
+        if n == 3:
+            config.write_text(policy, encoding="utf-8")
+            both = json.loads(run([*check, "--features", "extra"], ws, 1))
+            assert not both["coverage"]["gaps"]
+            assert [(r["rule"], r["key"], r["observed"]) for r in both["waiver_counts"]] == [
+                (r["rule"], r["key"], r["observed"]) for r in rows
+            ]

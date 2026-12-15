@@ -3,13 +3,14 @@ mod templates;
 
 use crate::workspace_paths::WorkspacePaths;
 pub(crate) use occurrences::Expansions;
-use occurrences::{call_chain, emitted_by, fingerprint};
+use occurrences::{call_chain, emitted_by};
 use rustc_hir::{self as hir, HirId, def_id::DefId};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::hygiene::{ExpnData, MacroKind};
 use rustc_span::{DUMMY_SP, ExpnId, ExpnKind, LocalExpnId, Span, Symbol};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use templates::fingerprint;
 
 // The pinned compiler assigns dense, append-only local expansion IDs but has no
 // public iterator. Reserve a fully initialized end marker after analysis. Never
