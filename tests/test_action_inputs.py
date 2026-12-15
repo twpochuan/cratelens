@@ -86,13 +86,16 @@ class ActionInputs(unittest.TestCase):
 
         self.invoke("check", value="VIOLATION", status=1, CL_BASE="base", CL_BASE_SHA="expected",
                     change=lambda d: d["comparison"].update(base_sha="other"), expected=2)
-        self.invoke("check", value="CONFIG_ERROR", status=3, CL_BASE="missing")
+        self.invoke("check", value="CONFIG_ERROR", status=3, CL_BASE="missing",
+                    change=lambda d: d.update(configuration_errors=["base comparison: missing report"]))
         self.invoke("check", change=lambda d: d["execution"]["inputs"][0].update(file="\u00a0"))
 
     def test_failed_checks_require_requested_comparisons_unless_the_base_is_invalid(self):
         for verdict, status in (("VIOLATION", 1), ("INCOMPLETE", 2)):
             self.invoke("check", value=verdict, status=status, CL_BASE="base", CL_BASE_SHA="expected")
             self.invoke("check", value=verdict, status=status, CL_BASE="base", expected=2)
+        self.invoke("check", value="CONFIG_ERROR", status=3, CL_BASE="base", expected=3)
+        self.invoke("check", value="CONFIG_ERROR", status=3, CL_BASE="base", CL_BASE_SHA="expected")
         self.invoke("check", value="CONFIG_ERROR", status=3, CL_BASE="base", CL_BASE_SHA="expected",
                     change=lambda d: d["comparison"].update(base_sha="other"), expected=3)
 

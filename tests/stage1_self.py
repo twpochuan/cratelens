@@ -1,5 +1,6 @@
 """Verify each native self-check and its controls from one analysis per case."""
 
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
@@ -25,7 +26,7 @@ def compiler():
     return {"host": host, "release": fields["release"], "commit": fields["commit-hash"]}
 
 
-def check(workspace, profile, expected, verdict, code, destination=None):
+def check(workspace, profile, expected, verdict, code, destination=None, rule_ids=None):
     env = os.environ.copy()
     if workspace == ROOT:
         env["RUSTC_BOOTSTRAP"] = "cratelens_driver"
@@ -37,10 +38,11 @@ def check(workspace, profile, expected, verdict, code, destination=None):
         destination.mkdir(parents=True, exist_ok=True)
         args.extend(["--report-dir", destination])
     run = subprocess.run(args, cwd=workspace, capture_output=True, env=env)
-    if destination and run.stderr:
-        (destination / "json.stderr.txt").write_bytes(run.stderr)
+    markdown = None
     try:
         if destination:
+            if run.stderr:
+                (destination / "json.stderr.txt").write_bytes(run.stderr)
             data, markdown, props = report_bundle.read(destination, run, "json", require_policy=True)
             assert props["ruleIds"] == data["rule_ids"] and props["markdownSha256"]
             host = expected["host"]
@@ -59,37 +61,50 @@ def check(workspace, profile, expected, verdict, code, destination=None):
         assert config == {"profile": profile, "target": expected["host"], "requested_features": [],
                           "all_features": False, "no_default_features": False}, config
         assert execution["scenario"] == f"{profile};target={expected['host']};features=;all=false;no-default=false"
-        assert execution["inputs"] and execution["units"] and set(execution["units"]) == set(execution["unit_cfg"])
+        # The unowned-module control must still complete the build and load the policy.
+        if code == 2:
+            report_bundle.verify_build(execution)
+            report_bundle.verify_policy(data, True, ())
         assert data["analysis_scope"] and not data["scenarios"]
         if workspace == ROOT:
+            units = {name.partition(" features=")[0] for name in execution["units"]}
+            inputs = {row["file"] for row in execution["inputs"]}
+            for binary in ("cratelens", "cratelens-driver"):
+                assert f"{binary}::{binary} [bin]" in units, units
+                assert f"crates/{binary}/src/main.rs" in inputs, inputs
             assert not data["findings"] and not data["waiver_counts"] and not data["policy_snapshot"]["waivers"]
             if sha := env.get("GITHUB_SHA"):
                 assert execution["checked_sha"] == sha, execution["checked_sha"]
         else:
             assert execution["checked_sha"] is None, execution["checked_sha"]
+            assert set(data["rule_ids"]) == rule_ids
             if code == 0:
                 assert all(f["kind"] == "rule_target_absent" for f in data["findings"])
-    except (AssertionError, KeyError, TypeError, ValueError, OSError):
-        if destination:
-            (destination / "unverified.stdout.txt").write_bytes(run.stdout)
+            elif code == 1:
+                self_controls.confirm_violations(workspace, data)
+                assert rule_ids == {f["rule"] for f in data["findings"]
+                                    if f["severity"] == "error" and f["kind"] != "unused_allow"}
+            else:
+                self_controls.confirm_unowned(data)
+    except Exception:
         sys.stderr.buffer.write(run.stderr + run.stdout)
+        if destination:
+            with suppress(OSError):
+                (destination / "unverified.stdout.txt").write_bytes(run.stdout)
         raise
-    return data
+    return data, markdown
 
 
 def controls(profile, expected, destination, rule_ids):
     with tempfile.TemporaryDirectory(prefix=f"cratelens self controls {profile} ") as tmp:
         ws = Path(tmp)
         self_controls.fixture(ws, (ROOT / "cratelens.toml").read_text(encoding="utf-8"))
-        clean = check(ws, profile, expected, "PASS", 0)
+        clean, _ = check(ws, profile, expected, "PASS", 0, rule_ids=rule_ids)
         self_controls.unused_waiver(ws, clean["execution"]["scenario"])
         self_controls.introduce_violations(ws)
-        negative = check(ws, profile, expected, "VIOLATION", 1, destination)
-        self_controls.confirm_violations(ws, negative)
-        assert rule_ids == {f["rule"] for f in negative["findings"]}
+        check(ws, profile, expected, "VIOLATION", 1, destination, rule_ids)
         self_controls.introduce_unowned(ws)
-        partial = check(ws, profile, expected, "INCOMPLETE", 2)
-        self_controls.confirm_unowned(partial)
+        check(ws, profile, expected, "INCOMPLETE", 2, rule_ids=rule_ids)
 
 
 def main():
@@ -103,9 +118,9 @@ def main():
         summaries = []
         for profile in ("dev", "release"):
             destination = root if profile == "dev" else root / profile
-            result = check(ROOT, profile, expected, "PASS", 0, destination)
+            result, markdown = check(ROOT, profile, expected, "PASS", 0, destination)
             controls(profile, expected, destination / "negative-controls", set(result["rule_ids"]))
-            summaries.append((destination / "cratelens.md").read_bytes())
+            summaries.append(markdown.encode("utf-8"))
             print(f"Repository and paired architecture controls passed under strict waivers ({profile}).")
         if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
             with Path(summary).open("ab") as output:
