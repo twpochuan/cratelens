@@ -16,22 +16,17 @@ use std::{
     process::ExitCode,
 };
 
-fn prepare(opts: &Options) -> Result<(PathBuf, Option<Policy>), cargo_scan::Error> {
-    let explicit = opts
-        .config
-        .as_deref()
-        .map(|p| policy::load(p, true))
-        .transpose()
-        .map_err(cargo_scan::Error::Config)?
-        .flatten();
+fn prepare(opts: &Options, policy: &mut Option<Policy>) -> Result<PathBuf, cargo_scan::Error> {
+    if let Some(path) = &opts.config {
+        *policy = policy::load(path, true).map_err(cargo_scan::Error::Config)?;
+    }
     let root = cargo_scan::workspace_root()
         .map_err(|e| cargo_scan::Error::Incomplete(format!("compile_failed: {e}")))?;
-    let p = if opts.config.is_some() {
-        explicit
-    } else {
-        policy::load(&root.join("cratelens.toml"), false).map_err(cargo_scan::Error::Config)?
-    };
-    Ok((root, p))
+    if opts.config.is_none() {
+        *policy =
+            policy::load(&root.join("cratelens.toml"), false).map_err(cargo_scan::Error::Config)?;
+    }
+    Ok(root)
 }
 
 fn emit(mut r: Report, fmt: Format, directory: Option<&Path>) -> ExitCode {
@@ -151,18 +146,23 @@ fn analyze_selected(
         for run in &mut runs {
             run.analysis
                 .finalize(p, run.name.as_deref(), opts.strict, &reached);
-            run.analysis
-                .report
-                .coverage
-                .gaps
-                .extend(
-                    missing_usage
-                        .iter()
-                        .map(|detail| crate::report::Diagnostic {
-                            code: "uncovered_cfg".into(),
-                            detail: detail.clone(),
-                        }),
-                );
+            // Missing roots or sibling builds affect proofs of absence.
+            // Keep direct checks comparable on otherwise complete builds.
+            if !missing_usage.is_empty() {
+                run.analysis.report.coverage.usage_only_gap = run.analysis.complete();
+                run.analysis
+                    .report
+                    .coverage
+                    .gaps
+                    .extend(
+                        missing_usage
+                            .iter()
+                            .map(|detail| crate::report::Diagnostic {
+                                code: "uncovered_cfg".into(),
+                                detail: detail.clone(),
+                            }),
+                    );
+            }
         }
     }
     Ok(runs)
@@ -200,21 +200,24 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
             return emit(config_error(e), format, None);
         }
     };
-    let mut report = match prepare(&opts) {
-        Ok((root, p)) => {
-            let snapshot = p.as_ref().map(crate::snapshot::capture);
-            let mut result = analyze_selected(&root, &opts, p.as_ref(), false)
-                .map(summary)
-                .unwrap_or_else(config_error);
-            result.policy_snapshot = snapshot;
-            result
-        }
+    let mut policy = None;
+    let mut report = match prepare(&opts, &mut policy) {
+        Ok(root) => analyze_selected(&root, &opts, policy.as_ref(), false)
+            .map(summary)
+            .unwrap_or_else(config_error),
         Err(e) => {
             let mut r = Report::default();
             diagnose(&mut r, e);
             r
         }
     };
+    // A valid policy can precede a failed workspace or scenario selection.
+    // Report it as loaded without inventing a completed execution.
+    if let Some(policy) = policy {
+        report.policy_snapshot = Some(crate::snapshot::capture(&policy));
+        report.gating = true;
+        report.rule_ids = policy.ids;
+    }
     if report.execution.checked_sha.is_none() {
         // A failed policy load can still be attributed to the checked Git revision.
         report.execution.checked_sha = crate::repository::checked_sha(Path::new("."));
@@ -241,7 +244,8 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
 
 pub(crate) fn init(strict_deps: bool) -> ExitCode {
     let opts = options(&[]).expect("default options");
-    let (root, p) = match prepare(&opts) {
+    let mut p = None;
+    let root = match prepare(&opts, &mut p) {
         Ok(input) => input,
         Err(e) => {
             let mut r = Report::default();

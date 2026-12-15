@@ -128,6 +128,13 @@ pub(super) fn analyze(
                 })
                 .collect();
             r.execution.inputs = scan.inputs;
+            use crate::report::INACTIVE_LIMIT;
+            r.execution.inactive_items_truncated = scan.inactive_items.len() > INACTIVE_LIMIT;
+            r.execution.inactive_items = scan
+                .inactive_items
+                .into_iter()
+                .take(INACTIVE_LIMIT)
+                .collect();
             if let Some(p) = policy.as_mut() {
                 match tc.target_cfg(target) {
                     Ok(cfg) => {

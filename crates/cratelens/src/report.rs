@@ -85,6 +85,17 @@ impl Format {
     }
 }
 
+pub(crate) const INACTIVE_LIMIT: usize = 12;
+
+#[derive(Eq, PartialEq, Ord, PartialOrd, Serialize)]
+pub(crate) struct InactiveItem {
+    pub file: String,
+    pub line: usize,
+    pub column: usize,
+    pub unit: String,
+    pub condition: String,
+}
+
 #[derive(Default, Serialize)]
 pub(crate) struct Execution {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -97,6 +108,8 @@ pub(crate) struct Execution {
     pub units: Vec<String>,
     pub unit_cfg: BTreeMap<String, String>,
     pub inputs: Vec<Input>,
+    pub inactive_items: Vec<InactiveItem>,
+    pub inactive_items_truncated: bool,
 }
 
 #[derive(Serialize)]
@@ -139,6 +152,8 @@ impl Diagnostic {
 
 #[derive(Default, Serialize)]
 pub(crate) struct Coverage {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub usage_only_gap: bool,
     pub gaps: Vec<Diagnostic>,
     pub exclusions: Vec<Diagnostic>,
 }
@@ -175,6 +190,8 @@ pub(crate) struct ScenarioReport {
 #[derive(Serialize)]
 pub(crate) struct Report {
     pub schema_version: u32,
+    pub analysis_scope: &'static str,
+    pub analyzer_version: &'static str,
     pub scenarios: BTreeMap<String, ScenarioReport>,
     pub policy_snapshot: Option<Value>,
     pub comparison: Option<Value>,
@@ -193,6 +210,8 @@ impl Default for Report {
     fn default() -> Self {
         Self {
             schema_version: 2,
+            analysis_scope: "Reference checks cover selected builds only. Inactive cfg samples can miss entire regions, including inline statements.",
+            analyzer_version: env!("CARGO_PKG_VERSION"),
             scenarios: BTreeMap::new(),
             policy_snapshot: None,
             comparison: None,

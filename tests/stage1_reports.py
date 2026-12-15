@@ -80,6 +80,8 @@ def portable(workspace, newline, validator):
     sarif = check(ws, "sarif", 1)
     validator.validate(sarif)
     run, = sarif["runs"]
+    version = subprocess.check_output([CLI, "--version"], cwd=ws, encoding="utf-8").strip()
+    assert version == "cratelens " + report.pop("analyzer_version") == "cratelens " + run["tool"]["driver"]["version"]
     issue, = run["results"]
     assert run["properties"]["verdict"] == "VIOLATION" and issue["ruleId"] == "path-check"
     assert run["columnKind"] == "unicodeCodePoints"
@@ -124,6 +126,9 @@ def portable(workspace, newline, validator):
     assert error.startswith("policy cratelens.toml:") and str(ws) not in error, error
     # The native target, candidate SHA and actual read-byte hashes legitimately differ.
     # All policy outputs except the explicitly selected scenario must have identical bytes.
+    scope = report.pop("analysis_scope")
+    assert "selected builds only" in scope and "inline statements" in scope
+    assert run["properties"]["analysisScope"] == scope
     selected = report.pop("execution")["scenario"]
     for entry in report["waiver_counts"]:
         assert entry["scenario"] == selected

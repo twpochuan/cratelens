@@ -158,7 +158,7 @@ fn main() -> ExitCode {
         }
         [flag] if flag == "--identity" => {
             println!(
-                "{} {} {} facts-v3",
+                "{} {} {} facts-v4",
                 env!("CRATELENS_RUSTC_COMMIT"),
                 env!("CRATELENS_RUSTC_HOST"),
                 env!("CARGO_PKG_VERSION")

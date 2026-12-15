@@ -46,8 +46,8 @@ fn coverage_retained(a: &Input, b: &Input, scenario: &str) -> bool {
         && old["files"]
             .as_object()
             .is_some_and(|files| files.keys().all(|file| new["files"].get(file).is_some()))
-        && old["complete"] == true
-        && new["complete"] == true
+        && old["direct_complete"] == true
+        && new["direct_complete"] == true
         && old["units"]
             .as_array()
             .unwrap()
@@ -61,21 +61,125 @@ fn snap(i: &Input, field: &str) -> Value {
         .map(|s| s[field].clone())
         .unwrap_or(Value::Null)
 }
-fn witness<'a>(i: &'a Input, (rule, scenario, key): &Identity) -> Option<&'a Value> {
-    i.findings.iter().find(|f| {
-        f["rule"] == rule.as_str()
-            && f.get("scenario")
-                .and_then(Value::as_str)
-                .is_none_or(|s| s == scenario)
-            && f["kind"] == key.kind
-            && ((f["source"] == key.source
-                && f["target"] == key.target
-                && f["origin"] == key.origin)
-                || f["edges"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|e| e["source"] == key.source && e["target"] == key.target))
+// Absence is established over the union of all required builds. A direct
+// reference in a successful build remains observable if a sibling fails.
+fn usage(i: &Input, rule: &str) -> bool {
+    i.rules
+        .get(rule)
+        .is_some_and(|r| r["kind"] == "unreferenced")
+}
+
+fn unavailable<'a>(i: &'a Input, id: &Identity) -> Option<&'a str> {
+    if i.policy_known && !i.rules.contains_key(&id.0) {
+        return Some("rule-absent");
+    }
+    i.unavailable.get(id).map(|(status, _)| status.as_str())
+}
+
+fn complete(i: &Input, id: &Identity) -> bool {
+    let (rule, scenario, _) = id;
+    if !i.policy_known || unavailable(i, id).is_some() {
+        return false;
+    }
+    let Some(run) = i.evidence.get(scenario) else {
+        return false;
+    };
+    if !usage(i, rule) {
+        return run["direct_complete"] == true;
+    }
+    run["complete"] == true
+        && i.snapshot
+            .as_ref()
+            .and_then(|s| s["scenarios"].as_object())
+            .is_some_and(|required| {
+                required
+                    .keys()
+                    .all(|s| i.evidence.get(s).is_some_and(|r| r["complete"] == true))
+            })
+}
+
+// A declaration can survive a failed build, or apply only on another host.
+// Its allowance is still known even when its use cannot be measured.
+fn count(i: &Input, id: &Identity) -> ((u64, u64, u64), bool) {
+    if let Some(n) = i.counts.get(id) {
+        return (*n, true);
+    }
+    if let Some((_, allowed)) = i.unavailable.get(id) {
+        return ((0, *allowed, 0), true);
+    }
+    let (rule, scenario, key) = id;
+    let declaration = |name: &str| {
+        i.declared_waivers
+            .get(&json!([rule, name, key]).to_string())
+            .and_then(|w| w["count"].as_u64())
+    };
+    let signature = i
+        .evidence
+        .get(scenario)
+        .and_then(|r| r["signature"].as_str());
+    let named = declaration(scenario);
+    let alias = signature.filter(|s| s != scenario).and_then(declaration);
+    // An early failure can leave a named build without its concrete
+    // signature. That can hide an older allowance for this key only.
+    let unresolved = signature.is_none()
+        && !scenario.contains(";target=")
+        && i.declared_waivers.values().any(|w| {
+            w["rule"] == rule.as_str()
+                && w["scenario"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(";target="))
+                && w["key"] == json!(key)
+        });
+    let known = i.waivers_known && !unresolved && !(named.is_some() && alias.is_some());
+    ((0, named.or(alias).unwrap_or_default(), 0), known)
+}
+
+fn retained(a: &Input, b: &Input, rule: &str, scenario: &str) -> bool {
+    if usage(a, rule) || usage(b, rule) {
+        return a.evidence.keys().eq(b.evidence.keys())
+            && a.evidence
+                .keys()
+                .all(|name| coverage_retained(a, b, name) && coverage_retained(b, a, name));
+    }
+    coverage_retained(a, b, scenario)
+}
+
+fn witness(i: &Input, id: &Identity) -> Option<Value> {
+    // Standalone findings inherit their scenario from the execution.
+    // Never borrow a matching path from another build.
+    if i.counts.get(id)?.0 == 0 {
+        return None;
+    }
+    let (rule, scenario, key) = id;
+    i.findings.iter().enumerate().find_map(|(index, f)| {
+        if f["rule"] != rule.as_str()
+            || f["scenario"].as_str().is_some_and(|s| s != scenario)
+            || f["kind"] != key.kind
+            || f["origin"] != key.origin
+        {
+            return None;
+        }
+        let matches = |e: &Value| e["source"] == key.source && e["target"] == key.target;
+        let Some(edges) = f["edges"].as_array() else {
+            return matches(f).then(|| f.clone());
+        };
+        // Repeating the full component or even its path once per key
+        // makes a ring quadratic. Point back to the original finding.
+        let edge = edges.iter().find(|e| matches(e))?;
+        let mut example: Value = f
+            .as_object()?
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "edges" | "hops" | "source" | "target"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        example["finding_index"] = json!(index);
+        example["hops"] = json!([]);
+        example["hop_count"] = json!(f["hops"].as_array().map_or(0, Vec::len));
+        example["source"] = edge["source"].clone();
+        example["target"] = edge["target"].clone();
+        example["edges"] = json!([edge]);
+        example["location"] = edge["location"].clone();
+        Some(example)
     })
 }
 
@@ -94,16 +198,25 @@ pub(crate) fn changes(
         return Err("base report does not match the required base SHA".into());
     }
     let mut evidence = Vec::new();
-    let mut rule_changes = maps(&a.rules, &b.rules);
+    let known = a.policy_known && b.policy_known;
+    let mut rule_changes = if known {
+        maps(&a.rules, &b.rules)
+    } else {
+        vec![]
+    };
     rule_changes
         .retain(|r| r["change"] != "modified" || a.snapshot.is_some() && b.snapshot.is_some());
     let has_snapshots = a.snapshot.is_some() && b.snapshot.is_some();
     for id in changed(&a.counts, &b.counts) {
         let (rule, scenario, key) = &id;
-        let old = a.counts.get(&id).copied().unwrap_or_default();
-        let new = b.counts.get(&id).copied().unwrap_or_default();
-        let class = if b.verdict == "CONFIG_ERROR" {
+        let (old, before_allowed_known) = count(&a, &id);
+        let (new, after_allowed_known) = count(&b, &id);
+        let before_complete = complete(&a, &id);
+        let after_complete = complete(&b, &id);
+        let class = if !known {
             "policy_unknown"
+        } else if !a.rules.contains_key(rule) && b.rules.contains_key(rule) {
+            "rule_added"
         } else if !b.rules.contains_key(rule) && a.rules.contains_key(rule) {
             "rule_removed"
         } else if has_snapshots
@@ -112,13 +225,15 @@ pub(crate) fn changes(
             && a.rules.get(rule) != b.rules.get(rule)
         {
             "rule_changed"
+        } else if !before_complete || !after_complete {
+            "coverage_changed"
         } else if new.0 == old.0 && new.2 < old.2 {
             "waived"
         } else if new.0 == old.0 && new.2 > old.2 {
             "allowance_reduced"
         } else if new.0 < old.0 && !has_snapshots {
             "legacy_policy_unknown"
-        } else if new.0 < old.0 && !coverage_retained(&a, &b, scenario) {
+        } else if new.0 < old.0 && !retained(&a, &b, rule, scenario) {
             "coverage_changed"
         } else if new.0 < old.0
             && (!rule_changes.is_empty()
@@ -126,10 +241,10 @@ pub(crate) fn changes(
                 || snap(&a, "scenarios") != snap(&b, "scenarios"))
         {
             "policy_changed"
-        } else if new.0 < old.0 && a.evidence[scenario]["files"] == b.evidence[scenario]["files"] {
-            "evidence_changed"
         } else if new.0 < old.0 {
-            "code_fix"
+            // A removed call and a call moved behind an inactive inline
+            // condition can leave exactly the same compilation evidence.
+            "evidence_changed"
         } else if new.2 > old.2 && old.2 == 0 {
             "new"
         } else if new.2 > old.2 {
@@ -141,8 +256,14 @@ pub(crate) fn changes(
         };
         let count =
             |(observed, allowed, open)| json!({"observed":observed,"allowed":allowed,"open":open});
+        let example = witness(&b, &id)
+            .map(|f| ("head", f))
+            .or_else(|| witness(&a, &id).map(|f| ("base", f)));
         evidence.push(json!({"rule":rule,"scenario":scenario,"key":key,"change":class,"before":count(old),"after":count(new),
-            "witness":witness(&b,&id).or_else(||witness(&a,&id))}));
+            "before_complete":before_complete,"after_complete":after_complete,
+            "before_allowed_known":before_allowed_known,"after_allowed_known":after_allowed_known,
+            "before_unavailable":unavailable(&a, &id),"after_unavailable":unavailable(&b, &id),
+            "witness_side":example.as_ref().map(|(side, _)| side),"witness":example.map(|(_, f)| f)}));
     }
     let names = |v: Value| {
         v.as_object()
@@ -168,8 +289,12 @@ pub(crate) fn changes(
     scope_changes.retain(|row| row["before"] != row["after"]);
     Ok(
         json!({"base_sha":a.sha,"head_sha":b.sha,"base_verdict":a.verdict,"verdict":b.verdict,
-        "initial_adoption":a.verdict == "OBSERVED" && !a.gating && b.gating,"policy_history_complete":has_snapshots,
-        "rules":rule_changes,"waivers":maps(&a.declared_waivers,&b.declared_waivers),
+        "base_analyzer_version":a.version,"analyzer_version":b.version,
+        "initial_adoption":has_snapshots && a.rules.is_empty() && a.declared_waivers.is_empty()
+            && a.verdict == "OBSERVED" && !a.gating && b.gating && matches!(b.verdict.as_str(),"PASS"|"VIOLATION"),"policy_history_complete":has_snapshots,
+        "rules":rule_changes,"waivers":if a.waivers_known && b.waivers_known { maps(&a.declared_waivers,&b.declared_waivers) } else { vec![] },
+        "base_configuration_errors":base["configuration_errors"],"base_gaps":base["coverage"]["gaps"],
+        "configuration_errors":head["configuration_errors"],"gaps":head["coverage"]["gaps"],
         "scenarios":if has_snapshots { maps(&names(snap(&a,"scenarios")),&names(snap(&b,"scenarios"))) } else { vec![] },
         "coverage_policy":if has_snapshots { json!({"before":snap(&a,"coverage"),"after":snap(&b,"coverage")}) } else {Value::Null},
         "scope":scope_changes,"counts":evidence,

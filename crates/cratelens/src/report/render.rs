@@ -3,6 +3,70 @@ use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
+fn scope(r: &Report, out: &mut impl Write, markdown: bool) -> io::Result<()> {
+    if r.execution.configuration.is_none() && r.scenarios.is_empty() {
+        return Ok(());
+    }
+    writeln!(out, "{}", r.analysis_scope)?;
+    for (scenario, run) in std::iter::once(("selected", &r.execution)).chain(
+        r.scenarios
+            .iter()
+            .map(|(name, run)| (name.as_str(), &run.execution)),
+    ) {
+        let quote = |s: &str| if markdown { escape(s) } else { s.to_owned() };
+        if let Some(c) = &run.compiler {
+            writeln!(
+                out,
+                "- {} host {} (rustc {})",
+                quote(scenario),
+                quote(&c.host),
+                quote(&c.release)
+            )?;
+        }
+        if let Some(c) = &run.configuration {
+            writeln!(
+                out,
+                "- {} configuration profile={} target={} features={} all_features={} no_default_features={}",
+                quote(scenario),
+                quote(&c.profile),
+                quote(&c.target),
+                quote(&c.requested_features.join(",")),
+                c.all_features,
+                c.no_default_features
+            )?;
+        }
+        let mut locations = std::collections::BTreeSet::new();
+        let samples = run
+            .inactive_items
+            .iter()
+            .filter(|s| locations.insert((&s.file, s.line, s.column)))
+            .take(2);
+        for sample in samples {
+            writeln!(
+                out,
+                "- Inactive cfg ({}) at {}:{}:{} in {}",
+                sample.condition,
+                quote(&sample.file),
+                sample.line,
+                sample.column,
+                quote(&sample.unit)
+            )?;
+        }
+        if run.inactive_items.len() > locations.len() {
+            writeln!(
+                out,
+                "- See the JSON report for more inactive cfg samples{}.",
+                if run.inactive_items_truncated {
+                    " (truncated)"
+                } else {
+                    ""
+                }
+            )?;
+        }
+    }
+    writeln!(out)
+}
+
 pub(super) fn text(r: &Report, mut out: impl Write) -> io::Result<()> {
     writeln!(out, "{}", r.verdict)?;
     if let Some(changes) = &r.comparison {
@@ -19,37 +83,14 @@ pub(super) fn text(r: &Report, mut out: impl Write) -> io::Result<()> {
                 .unwrap_or("configuration unavailable")
         )?;
     }
-    if let Some(c) = &r.execution.configuration {
-        writeln!(
-            out,
-            "configuration profile={} target={} features={} all_features={} no_default_features={}",
-            c.profile,
-            c.target,
-            c.requested_features.join(","),
-            c.all_features,
-            c.no_default_features
-        )?;
-    }
-    for (scenario, execution) in std::iter::once(("selected", &r.execution)).chain(
-        r.scenarios
-            .iter()
-            .map(|(name, run)| (name.as_str(), &run.execution)),
-    ) {
-        for (rule, roots) in &execution.usage_roots {
-            writeln!(
-                out,
-                "usage roots [{rule}] ({scenario}): {}",
-                serde_json::to_string(roots)?
-            )?;
+    scope(r, &mut out, false)?;
+    if r.comparison.is_none() {
+        for error in &r.configuration_errors {
+            writeln!(out, "{error}")?;
         }
     }
-    for u in &r.execution.units {
-        writeln!(out, "unit {u}")?;
-    }
-    for error in &r.configuration_errors {
-        writeln!(out, "{error}")?;
-    }
-    for d in r.coverage.gaps.iter().chain(&r.coverage.exclusions) {
+    let gaps = r.coverage.gaps.iter().filter(|_| r.comparison.is_none());
+    for d in gaps.chain(&r.coverage.exclusions) {
         writeln!(out, "{}: {}", d.code, d.detail)?;
     }
     for f in &r.findings {
@@ -104,6 +145,22 @@ pub(super) fn text(r: &Report, mut out: impl Write) -> io::Result<()> {
                 w.scenario
             )?;
         }
+    }
+    for (scenario, execution) in std::iter::once(("selected", &r.execution)).chain(
+        r.scenarios
+            .iter()
+            .map(|(name, run)| (name.as_str(), &run.execution)),
+    ) {
+        for (rule, roots) in &execution.usage_roots {
+            writeln!(
+                out,
+                "usage roots [{rule}] ({scenario}): {}",
+                serde_json::to_string(roots)?
+            )?;
+        }
+    }
+    for u in &r.execution.units {
+        writeln!(out, "unit {u}")?;
     }
     let gap = |code: &str| r.coverage.gaps.iter().any(|d| d.code == code);
     let hint = match r.verdict {
@@ -168,29 +225,15 @@ pub(super) fn markdown(r: &Report, mut out: impl Write) -> io::Result<()> {
     if !r.scenarios.is_empty() {
         writeln!(out)?;
     }
-    if let Some(c) = &r.execution.configuration {
-        writeln!(
-            out,
-            "Profile `{}` on `{}`. {} Cargo units observed.\n",
-            escape(&c.profile),
-            escape(&c.target),
-            r.execution.units.len()
-        )?;
-    }
-    for (scenario, execution) in std::iter::once(("selected", &r.execution)).chain(
-        r.scenarios
-            .iter()
-            .map(|(name, run)| (name.as_str(), &run.execution)),
-    ) {
-        for (rule, roots) in &execution.usage_roots {
-            writeln!(
-                out,
-                "- Usage roots for `{}` in `{}`: `{}`",
-                escape(rule),
-                escape(scenario),
-                escape(&serde_json::to_string(roots)?)
-            )?;
+    scope(r, &mut out, true)?;
+    if r.comparison.is_none() {
+        for e in &r.configuration_errors {
+            writeln!(out, "- Configuration error: {}", escape(e))?;
         }
+    }
+    let gaps = r.coverage.gaps.iter().filter(|_| r.comparison.is_none());
+    for d in gaps.chain(&r.coverage.exclusions) {
+        writeln!(out, "- {}: {}", escape(&d.code), escape(&d.detail))?;
     }
     if !r.findings.is_empty() {
         writeln!(
@@ -263,11 +306,20 @@ pub(super) fn markdown(r: &Report, mut out: impl Write) -> io::Result<()> {
             )?;
         }
     }
-    for e in &r.configuration_errors {
-        writeln!(out, "- Configuration error: {}", escape(e))?;
-    }
-    for d in r.coverage.gaps.iter().chain(&r.coverage.exclusions) {
-        writeln!(out, "- {}: {}", escape(&d.code), escape(&d.detail))?;
+    for (scenario, execution) in std::iter::once(("selected", &r.execution)).chain(
+        r.scenarios
+            .iter()
+            .map(|(name, run)| (name.as_str(), &run.execution)),
+    ) {
+        for (rule, roots) in &execution.usage_roots {
+            writeln!(
+                out,
+                "- Usage roots for `{}` in `{}`: `{}`",
+                escape(rule),
+                escape(scenario),
+                escape(&serde_json::to_string(roots)?)
+            )?;
+        }
     }
     Ok(())
 }
@@ -355,7 +407,9 @@ pub(super) fn sarif(r: &Report) -> Value {
         "columnKind":"unicodeCodePoints",
         "tool":{"driver":{"name":"CrateLens", "version":env!("CARGO_PKG_VERSION")}},
         "invocations":[{"executionSuccessful":r.exit_code<2,"exitCode":r.exit_code,"toolExecutionNotifications":notices}],
-        "properties":{"verdict":r.verdict,"gating":r.gating,"waiverCounts":r.waiver_counts,"checkedSha":r.execution.checked_sha,"usageRoots":r.execution.usage_roots,"scenarios":r.scenarios,"comparison":r.comparison},"results":results}]})
+        "properties":{"analysisScope":r.analysis_scope,"configuration":r.execution.configuration,"compiler":r.execution.compiler,
+        "units":r.execution.units,"inactiveItems":r.execution.inactive_items,"inactiveItemsTruncated":r.execution.inactive_items_truncated,
+        "verdict":r.verdict,"gating":r.gating,"waiverCounts":r.waiver_counts,"checkedSha":r.execution.checked_sha,"usageRoots":r.execution.usage_roots,"scenarios":r.scenarios,"comparison":r.comparison},"results":results}]})
 }
 
 impl Report {

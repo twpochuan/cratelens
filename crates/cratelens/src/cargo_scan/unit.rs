@@ -20,8 +20,44 @@ pub(super) struct Unit {
     host: String,
     pub(super) ambiguous_templates: BTreeSet<u64>,
     pub(super) unattributed_references: usize,
+    inactive_items: Vec<(String, usize, usize, String)>,
     pub(super) unmatched_macro: Option<(String, usize, usize)>,
     pub(super) refs: Vec<Reference>,
+}
+
+impl Unit {
+    pub(super) fn sample_inactive(
+        &self,
+        inputs: &[crate::report::Input],
+        label: &str,
+        samples: &mut BTreeSet<crate::report::InactiveItem>,
+    ) {
+        let files: BTreeSet<_> = inputs.iter().map(|i| i.file.as_str()).collect();
+        for (path, line, column, condition) in &self.inactive_items {
+            let Some(file) = crate::workspace_paths::reported(path) else {
+                continue;
+            };
+            if !files.contains(file.as_str()) || *line == 0 || *column == 0 {
+                continue;
+            }
+            samples.insert(crate::report::InactiveItem {
+                file,
+                line: *line,
+                column: *column,
+                unit: label.to_owned(),
+                condition: match condition.as_str() {
+                    "windows" | "unix" | "test" | "feature" | "debug_assertions" => {
+                        condition.clone()
+                    }
+                    _ => "other".into(),
+                },
+            });
+            // Keep one extra distinct sample to detect truncation across units.
+            if samples.len() > crate::report::INACTIVE_LIMIT + 1 {
+                samples.pop_last();
+            }
+        }
+    }
 }
 
 type Source = (PathBuf, PathBuf, String);
@@ -162,6 +198,7 @@ mod tests {
             host: "test".into(),
             ambiguous_templates: BTreeSet::new(),
             unattributed_references: 0,
+            inactive_items: Vec::new(),
             unmatched_macro: None,
             refs: vec![],
         };

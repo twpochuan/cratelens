@@ -1,0 +1,252 @@
+"""Check comparison evidence, applicability and PR transport independently."""
+
+import copy
+import io
+import json
+from pathlib import Path
+import runpy
+from zipfile import ZIP_DEFLATED, ZipFile
+
+
+def compare(ws, run, left, right, label="json"):
+    for path, doc in [("before", left), ("after", right)]:
+        (ws / path).write_text(json.dumps(doc), encoding="utf-8")
+    output = run(ws, "diff", "before", "after", "--format", label, status=0)
+    return json.loads(output) if label == "json" else output
+
+
+def failures(ws, run, current, failed):
+    # Simulate an early schema 1 return with no allowance inventory.
+    for code in [2, 3]:
+        legacy = dict(failed, schema_version=1, policy_snapshot=None)
+        if code == 2:
+            legacy.update(configuration_errors=[], verdict="INCOMPLETE", exit_code=2,
+                          coverage={"gaps": [{"code": "compile_failed", "detail": "no build"}],
+                                    "exclusions": []})
+        else:
+            legacy.update(configuration_errors=["invalid policy"], verdict="CONFIG_ERROR", exit_code=3,
+                          coverage={"gaps": [], "exclusions": []})
+        assert legacy["exit_code"] == code
+        for before, after in [(current, legacy), (legacy, current)]:
+            result = compare(ws, run, before, after)
+            assert not result["waivers"] and not result["rules"]
+            row, = result["counts"]
+            assert row["after_allowed_known"] == (after is current)
+            assert row["before_allowed_known"] == (before is current)
+            assert row["after_complete"] == (after is current)
+            assert row["before_complete"] == (before is current)
+
+    # Same rule and allowance, using a concrete legacy scenario alias.
+    # The host on one side excluded the target. Its zero is not a reading.
+    active = copy.deepcopy(current)
+    scenario = "dev"
+    active["policy_snapshot"]["scenarios"] = {scenario: {"profile": scenario}}
+    active["scenarios"] = {scenario: {k: active[k] for k in (
+        "coverage", "configuration_errors", "execution", "verdict", "exit_code")}}
+    active["waiver_counts"][0]["scenario"] = scenario
+    # The old unnamed build can neither prove nor refute the effective
+    # allowance for a new named run. The declaration itself did not change.
+    for before, after in [(current, active), (active, current)]:
+        result = compare(ws, run, before, after)
+        assert not result["waivers"]
+        named, = [r for r in result["counts"] if r["scenario"] == scenario]
+        assert named["before_allowed_known"] == (before is active)
+        assert named["after_allowed_known"] == (after is active)
+    inactive = copy.deepcopy(active)
+    inactive["waiver_counts"][0].update(status="not-applicable-on-host", observed=0)
+    for before, after in [(active, inactive), (inactive, active)]:
+        result = compare(ws, run, before, after)
+        assert not result["waivers"]
+        row, = result["counts"]
+        assert row["change"] == "coverage_changed"
+        assert row["before"]["allowed"] == row["after"]["allowed"] == 1, row
+        missing = "before" if before is inactive else "after"
+        assert row[missing + "_unavailable"] == "not-applicable-on-host", row
+        assert not row[missing + "_complete"]
+        assert "not-applicable-on-host" in compare(ws, run, before, after, "markdown")
+
+    for status in ["not-applicable-on-host", "outside-scenario"]:
+        row = active["waiver_counts"][0]
+        hidden = dict(row, status=status, observed=0)
+        for rows in [[dict(row, status=status)], [row, hidden], [hidden, row], [hidden, hidden]]:
+            (ws / "conflicting-count.json").write_text(json.dumps(dict(active, waiver_counts=rows)))
+            run(ws, "diff", "before", "conflicting-count.json", status=3)
+
+    # A failed named build may still have a concrete alias in the
+    # declaration. Its allowed count is known only with a signature.
+    stopped = copy.deepcopy(active)
+    stopped["waiver_counts"] = []
+    for doc in (stopped, stopped["scenarios"][scenario]):
+        doc.update(verdict="INCOMPLETE", exit_code=2,
+                   coverage={"gaps": [{"code": "compile_failed", "detail": "no build"}], "exclusions": []})
+    known, = compare(ws, run, stopped, active)["counts"]
+    assert known["before_allowed_known"] and known["before"]["allowed"] == 1
+    stopped["scenarios"][scenario]["execution"]["scenario"] = None
+    unknown, = compare(ws, run, stopped, active)["counts"]
+    assert not unknown["before_allowed_known"] and not unknown["before_complete"]
+
+
+def cycle_bundle(ws, run):
+    # A long ring and a component whose shortest cycle omits most edges.
+    (ws / "src").mkdir(parents=True)
+    (ws / "Cargo.toml").write_text('[package]\nname="ring"\nversion="0.1.0"\nedition="2024"\n')
+    (ws / "cratelens.toml").write_text('version=1\n[[rules.acyclic]]\nscope="module"\n')
+    source = ws / "src/lib.rs"
+    source.write_text("pub fn start() {}")
+    (ws / "base").write_text(run(ws, "check", "--format", "json", status=0), encoding="utf-8")
+    ring = [f"pub mod r{i} {{ pub fn run() {{ crate::r{(i+1)%300}::run(); }} }}" for i in range(300)]
+    for i in range(10):
+        calls = " ".join(f"crate::s{j}::run();" for j in range(10) if i != j)
+        ring.append(f"pub mod s{i} {{ pub fn run() {{ {calls} }} }}")
+    source.write_text("\n".join(ring))
+    run(ws, "check", "--base", "base", "--report-dir", "bundle", status=1)
+    archive = io.BytesIO()
+    with ZipFile(archive, "w", ZIP_DEFLATED) as bundle:
+        for item in (ws / "bundle").iterdir():
+            bundle.write(item, item.name)
+    feedback = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/pr-feedback.py"))
+    head, markdown, sarif = feedback["report_files"](archive.getvalue())
+    offline = run(ws, "diff", "base", "bundle/cratelens.json", "--format", "json", status=0)
+    result = json.loads(offline)
+    assert result == head["comparison"] == sarif["runs"][0]["properties"]["comparison"]
+    assert len(result["counts"]) == 390 and len(offline.encode()) < 2 * 1024 * 1024
+    preview = markdown[:8000]
+    assert "Representative head evidence" in preview and "(error)" in preview
+    assert "Evidence keys with more open findings: 390" in preview
+    assert "PASS → VIOLATION" in preview
+    assert {len(f["hops"]) for f in head["findings"]} == {2, 300}
+    for row in result["counts"]:
+        key = row["key"]
+        witness = row["witness"]
+        assert row["witness_side"] == "head" and witness["hops"] == []
+        original = head["findings"][witness["finding_index"]]
+        edge, = witness["edges"]
+        assert edge in original["edges"] and edge["location"] == witness["location"]
+        assert witness["hop_count"] == len(original["hops"])
+        for side in ("source", "target"):
+            assert edge[side] == witness[side] == key[side]
+
+
+def preview(ws, run, policy, src):
+    (ws / "src").mkdir(parents=True)
+    (ws / "Cargo.toml").write_text('[package]\nname="demo"\nversion="0.1.0"\nedition="2024"\n')
+    config = ws / "cratelens.toml"
+    config.write_text(policy + '[coverage]\nrequired_files=["src/z_required.rs"]\n')
+    source = ws / "src/lib.rs"
+    (ws / "src/z_required.rs").write_text("pub fn present() {}")
+    source.write_text("pub mod z_required;")
+    good = json.loads(run(ws, "check", "--format", "json", status=0))
+    source.write_text(src)
+    partial = json.loads(run(ws, "check", "--format", "json", status=2))
+    row, = compare(ws, run, good, partial)["counts"]
+    assert row["change"] == "coverage_changed" and not row["after_complete"]
+    md = compare(ws, run, good, partial, "markdown")
+    assert "Evidence keys with more open findings: 1" in md
+    assert "open 0 → at least 1" in md.split("## Policy changes")[0]
+    assert "PASS → INCOMPLETE" in md
+    assert "Evidence keys with more open" not in compare(ws, run, partial, good, "markdown")
+
+    assert "(call)" in md[:8000] and "Compare the same build" not in md[:8000]
+    assert "Evidence keys with more open" not in compare(ws, run, partial, partial, "markdown")
+    source.write_text(src.replace("blocked();", "blocked(); blocked();"))
+    twice = json.loads(run(ws, "check", "--format", "json", status=2))
+    source.write_text("pub mod z_required;\n" + src)
+    one = json.loads(run(ws, "check", "--format", "json", status=1))
+    assert "open 1 → at least 2" in compare(ws, run, one, twice, "markdown").split("## Policy changes")[0]
+    source.write_text("pub mod z_required;\n" + src.replace("blocked();", "blocked(); blocked();"))
+    two = json.loads(run(ws, "check", "--format", "json", status=1))
+    assert "Evidence keys with more open" not in compare(ws, run, partial, two, "markdown")
+    source.write_text(src)
+
+    # Over a page of old gaps must not displace the only new one.
+    files = [f"src/a{i:03}.rs" for i in range(110)]
+    config.write_text(policy + '[coverage]\nrequired_files=' + json.dumps(files) + '\n')
+    old = json.loads(run(ws, "check", "--format", "json", status=2))
+    md = compare(ws, run, old, partial, "markdown")
+    assert "Coverage gaps: 110 base, 1 head, 1 new." in md[:8000]
+    assert "src/z_required.rs" in md[:8000] and all(path in md for path in files)
+    shared = {"code": "compile_failed", "detail": "first" + "☃" * 9000 + "last"}
+    for doc in (old, partial):
+        doc["coverage"]["gaps"].append(shared)
+    md = compare(ws, run, old, partial, "markdown")
+    assert "Base and head" in md[:8000] and "src/z_required.rs" in md[:8000]
+    assert "src/a000.rs" in md[:8000] and shared["detail"] in md.split("## Coverage and verdict")[1]
+
+
+def profile_witnesses(ws, run, policy):
+    # Single-profile reports store the scenario on the execution only.
+    (ws / "src").mkdir(parents=True)
+    (ws / "Cargo.toml").write_text('[package]\nname="demo"\nversion="0.1.0"\nedition="2024"\n')
+    config = ws / "cratelens.toml"
+    policy += '[[rules.acyclic]]\nid="ring"\nscope="module"\n'
+    config.write_text(policy)
+    (ws / "src/lib.rs").write_text('''fn blocked() {}
+pub fn caller() {
+    #[cfg(debug_assertions)]
+    blocked();
+    #[cfg(not(debug_assertions))]
+    blocked();
+}
+pub mod left {
+    pub fn call() {
+        #[cfg(debug_assertions)]
+        crate::right::call();
+        #[cfg(not(debug_assertions))]
+        crate::right::call();
+    }
+}
+pub mod right { pub fn call() { crate::left::call(); } }
+''')
+    dev = json.loads(run(ws, "check", "--format", "json", "--profile", "dev", status=1))
+    (ws / "dev.json").write_text(json.dumps(dev))
+    release = json.loads(run(ws, "check", "--format", "json", "--profile", "release",
+                             "--base", "dev.json", "--report-dir", "bundle", status=1))
+    md = (ws / "bundle/cratelens.md").read_text(encoding="utf-8")
+    assert "Exclusions" not in md and "src/lib.rs:4:" in md and "src/lib.rs:6:" in md
+    sarif, = json.loads((ws / "bundle/cratelens.sarif").read_bytes())["runs"]
+    assert sarif["properties"]["comparison"] == release["comparison"]
+    assert release["comparison"] == compare(ws, run, dev, release)
+    config.write_text(policy + '[scenarios.optimized]\nprofile="release"\n')
+    named = json.loads(run(ws, "check", "--format", "json", status=1))
+    for left, right in [(dev, release), (release, dev), (dev, named), (named, dev)]:
+        result = compare(ws, run, left, right)
+        assert len(result["counts"]) == 6
+        for row in result["counts"]:
+            side = "base" if row["scenario"] in (left["execution"]["scenario"], *left["scenarios"]) else "head"
+            assert row["witness_side"] == side, row
+            debug = row["scenario"] == dev["execution"]["scenario"]
+            if row["rule"] == "store":
+                line = 4 if debug else 6
+            elif row["key"]["source"].endswith("left"):
+                line = 11 if debug else 13
+            else:
+                line = 16
+            witness = row["witness"]
+            assert witness["location"]["line"] == line, row
+            if row["rule"] == "ring":
+                doc = left if side == "base" else right
+                cycle = doc["findings"][witness["finding_index"]]
+                assert witness["edges"][0] in cycle["edges"]
+
+    # The selected revision and the scenario verdict must agree with the
+    # aggregate and with the actual errors tagged for that scenario.
+    missing = copy.deepcopy(named)
+    missing["execution"]["checked_sha"] = "a" * 40
+    assert not compare(ws, run, missing, named)["counts"]
+    for mismatch in ("revision", "unknown", "untagged", "false-pass", "false-failure"):
+        bad = copy.deepcopy(named)
+        scenario = bad["scenarios"]["optimized"]
+        if mismatch == "revision":
+            bad["execution"]["checked_sha"] = "a" * 40
+            scenario["execution"]["checked_sha"] = "b" * 40
+        elif mismatch == "unknown":
+            bad["findings"][0]["scenario"] = "unselected"
+        elif mismatch == "untagged":
+            del bad["findings"][0]["scenario"]
+        elif mismatch == "false-failure":
+            bad["scenarios"]["other"] = copy.deepcopy(scenario)
+        else:
+            scenario.update(verdict="PASS", exit_code=0)
+        (ws / "bad.json").write_text(json.dumps(bad))
+        run(ws, "diff", "dev.json", "bad.json", status=3)
+        run(ws, "diff", "bad.json", "dev.json", status=3)
