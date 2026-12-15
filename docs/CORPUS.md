@@ -17,6 +17,12 @@ Create a `backend` crate defining `Connection` and an `adapter` crate that uses 
 
 Repeat the alias case with `#[doc(hidden)]`. The result follows the configured `include_doc_hidden` policy. Keep the underlying definition and the externally visible declaration as separate fields so a reviewer can locate the leak through either name.
 
+## Compiler compatibility
+
+Exercise the same [compiler fixtures](../tests/compiler_ports.py) on each supported compiler. A nested `use std::{mem::{forget as dispose}}` preserves `std::mem::forget` at both the import and the call. A rule against `std::forget` must see neither. Verify renamed and bare `self`, block imports before the declaration, a shadowed name, public and restricted aliases and a macro-generated re-export.
+
+Compare an override with a default method and concrete calls with generic and dynamic dispatch. Retain the declaration when the implementation is unknown. Check that taking a function value contributes a reference. Include a higher-ranked function pointer, a tuple constructor, foreign declarations and calls, named associated constants and anonymous constants.
+
 ## Module access and cycles
 
 In a pair of crates, allow `app::client` to use `store::open` and forbid `app::input` from using it. A facade re-exports `open`. A call through the facade from `client` passes. Adding the same call to `input` must identify the forbidden source and the definition in `store`. Both variants should compile. A bad import that merely breaks the build exercises `compile_failed` instead.

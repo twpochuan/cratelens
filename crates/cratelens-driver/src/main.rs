@@ -1,6 +1,8 @@
 #![feature(rustc_private)]
 
 extern crate rustc_ast;
+#[cfg(rustc_100)]
+extern crate rustc_attr_ir;
 extern crate rustc_driver;
 extern crate rustc_hir;
 extern crate rustc_hir_analysis;
@@ -9,6 +11,7 @@ extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_span;
 
+mod compiler;
 mod facts;
 mod inputs;
 mod macro_sites;
@@ -44,15 +47,13 @@ struct Calls<'a, 'tcx> {
 impl<'tcx> Visitor<'tcx> for Calls<'_, 'tcx> {
     fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
         let call = match expr.kind {
-            ExprKind::Call(callee, _) => match *self.types.expr_ty(callee).kind() {
-                ty::FnDef(target, args) => Some((target, args, callee.span)),
-                _ => None,
-            },
+            ExprKind::Call(callee, _) => compiler::function(self.types.expr_ty(callee))
+                .map(|(def, args)| (def, args, callee.span)),
             ExprKind::MethodCall(segment, ..) => {
                 self.types.type_dependent_def_id(expr.hir_id).map(|target| {
                     (
                         target,
-                        self.types.node_args(expr.hir_id),
+                        Some(self.types.node_args(expr.hir_id)),
                         segment.ident.span,
                     )
                 })
@@ -62,7 +63,8 @@ impl<'tcx> Visitor<'tcx> for Calls<'_, 'tcx> {
         if let Some((declared, args, span)) = call {
             // A concrete receiver may select an override. A virtual or unresolved
             // generic call keeps its statically referenced trait declaration.
-            let target = if self.tcx.trait_of_assoc(declared).is_some()
+            let target = if let Some(args) = args
+                && self.tcx.trait_of_assoc(declared).is_some()
                 && let Ok(Some(instance)) = ty::Instance::try_resolve(
                     self.tcx,
                     ty::TypingEnv::post_analysis(self.tcx, expr.hir_id.owner.def_id),

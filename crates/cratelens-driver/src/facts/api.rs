@@ -2,7 +2,7 @@ use super::Collector;
 use crate::symbols::{api_kind, definition_path};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
-use rustc_hir::{self as hir, HirId, ItemKind, UseKind};
+use rustc_hir::{self as hir, HirId, ItemKind};
 use rustc_middle::ty::{self, Ty};
 use rustc_span::Span;
 use std::collections::HashSet;
@@ -53,8 +53,8 @@ impl<'tcx> Collector<'_, 'tcx> {
                 ty::Foreign(def) => {
                     symbols.insert(*def);
                 }
-                ty::Alias(alias) => {
-                    symbols.insert(alias.kind.def_id());
+                ty::Alias(.., alias) => {
+                    symbols.insert(crate::compiler::alias_id(alias.kind));
                 }
                 _ => {}
             }
@@ -109,47 +109,56 @@ impl<'tcx> Collector<'_, 'tcx> {
             ItemKind::TyAlias(_, _, ty)
             | ItemKind::Static(_, _, ty, _)
             | ItemKind::Const(_, _, ty, _) => self.api_value(def, item.hir_id(), ty.span, kind),
-            ItemKind::Use(path, use_kind) => {
-                let module =
-                    definition_path(self.tcx, self.tcx.parent_module(item.hir_id()).to_def_id());
-                for res in path.res.present_items() {
-                    let Some(target) = res.opt_def_id() else {
-                        continue;
-                    };
-                    match use_kind {
-                        UseKind::Single(name) => self.api_reexport(
-                            item.hir_id(),
-                            format!("{module}::{}", name.name),
-                            target,
-                            name.span,
-                            kind,
-                        ),
-                        UseKind::Glob if self.tcx.def_kind(target) == DefKind::Mod => {
-                            let destination =
-                                self.tcx.parent_module(item.hir_id()).to_local_def_id();
-                            for child in self.tcx.module_children_local(destination) {
-                                if child.vis.is_public()
-                                    && child
-                                        .reexport_chain
-                                        .iter()
-                                        .any(|r| r.id() == Some(item.owner_id.to_def_id()))
-                                    && let Some(def) = child.res.opt_def_id()
-                                {
-                                    self.api_reexport(
-                                        item.hir_id(),
-                                        format!("{module}::{}", child.ident.name),
-                                        def,
-                                        path.span,
-                                        kind,
-                                    );
-                                }
-                            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn api_import(&mut self, import: &crate::compiler::Import<'tcx>) {
+        let &crate::compiler::Import {
+            id,
+            def,
+            path,
+            alias,
+            ..
+        } = import;
+        let Some(kind) = api_kind(self.tcx, def) else {
+            return;
+        };
+        let module = definition_path(self.tcx, self.tcx.parent_module(id).to_def_id());
+        for res in path.res.present_items() {
+            let Some(target) = res.opt_def_id() else {
+                continue;
+            };
+            match alias {
+                Some(name) => self.api_reexport(
+                    id,
+                    format!("{module}::{}", name.name),
+                    target,
+                    name.span,
+                    kind,
+                ),
+                None if self.tcx.def_kind(target) == DefKind::Mod => {
+                    let destination = self.tcx.parent_module(id).to_local_def_id();
+                    for child in self.tcx.module_children_local(destination) {
+                        if child.vis.is_public()
+                            && child
+                                .reexport_chain
+                                .iter()
+                                .any(|r| r.id() == Some(def.to_def_id()))
+                            && let Some(def) = child.res.opt_def_id()
+                        {
+                            self.api_reexport(
+                                id,
+                                format!("{module}::{}", child.ident.name),
+                                def,
+                                path.span,
+                                kind,
+                            );
                         }
-                        _ => {}
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
 
@@ -234,7 +243,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         }
         match item.kind {
             hir::TraitItemKind::Fn(sig, _) => self.api_fn(def, item.hir_id(), sig, kind),
-            hir::TraitItemKind::Type(_, Some(ty)) | hir::TraitItemKind::Const(ty, _, _) => {
+            hir::TraitItemKind::Type(_, Some(ty)) | hir::TraitItemKind::Const(ty, ..) => {
                 self.api_value(def, item.hir_id(), ty.span, kind)
             }
             _ => {}

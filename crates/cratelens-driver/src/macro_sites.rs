@@ -182,7 +182,7 @@ pub(crate) fn template(
                 }
                 // A direct cfg spans the entire #[...] attribute. A cfg
                 // emitted by cfg_attr spans just its inner meta item.
-                if hir::find_attr!(attrs, CfgAttrTrace)
+                if crate::compiler::cfg_attr(attrs)
                     && map
                         .span_to_snippet(*attr)
                         .is_ok_and(|text| !text.starts_with('#'))

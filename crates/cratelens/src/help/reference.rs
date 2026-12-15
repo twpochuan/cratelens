@@ -53,7 +53,7 @@ Special targets for gateway only
 [[rules.public_api_forbid]]
 id = "portable-api"
 crate = "app"
-forbid_types = ["std::io::**"]
+forbid_types = ["std::io::**", "core::io::**"]
 include_doc_hidden = true
 ```
 
@@ -67,9 +67,9 @@ public items.
 To narrow this example to one type, expose it in a disposable copy. Start
 with a broad selector and run 'cratelens check --format json'. Read target
 on the matching finding. The compiler can resolve the public spelling
-std::io::Error to std::io::error::Error. If even the module selector misses
-the type, try ["**"] on a tiny example. A type imported through std can
-live in core. Use the reported definition path and repeat the failing test.
+std::io::Error to std::io::error::Error or core::io::error::Error. If both
+module selectors miss the type, try ["**"] on a tiny example. Use the
+reported definition path and repeat the failing test.
 Recheck exact paths after compiler upgrades."#,
     ),
     (

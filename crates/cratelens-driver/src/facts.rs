@@ -2,10 +2,10 @@ use crate::symbols::{api_kind, definition_path};
 use crate::workspace_paths::WorkspacePaths;
 use rustc_hir::def::{DefKind, Res};
 use rustc_hir::def_id::{DefId, LocalDefId};
-use rustc_hir::{self as hir, ExprKind, HirId, ItemKind, Node, QPath, UseKind};
+use rustc_hir::{self as hir, ExprKind, HirId, ItemKind, Node, QPath};
 use rustc_middle::ty::{self, TyCtxt, TypeckResults};
 use rustc_span::hygiene::{ExpnId, ExpnKind};
-use rustc_span::{BytePos, Span, Symbol, kw};
+use rustc_span::{BytePos, Span, Symbol};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
@@ -62,7 +62,8 @@ pub(crate) struct Collector<'a, 'tcx> {
     templates: Vec<(usize, HirId, Span)>,
     indexed_modules: HashSet<LocalDefId>,
     prelude_bindings: HashMap<(Symbol, DefId), String>,
-    block_imports: HashMap<HirId, Vec<hir::ItemId>>,
+    import_leaves: HashMap<LocalDefId, crate::compiler::Import<'tcx>>,
+    block_imports: HashMap<HirId, Vec<crate::compiler::Import<'tcx>>>,
     imports: HashMap<(LocalDefId, Symbol, DefId), Vec<LocalDefId>>,
     pub(crate) references: Vec<Reference>,
     pub(crate) unattributed: usize,
@@ -70,65 +71,8 @@ pub(crate) struct Collector<'a, 'tcx> {
 
 impl<'a, 'tcx> Collector<'a, 'tcx> {
     pub(crate) fn new(tcx: TyCtxt<'tcx>, paths: &'a mut WorkspacePaths) -> Self {
-        let mut prelude_bindings = HashMap::new();
-        for item_id in tcx.hir_root_module().item_ids {
-            let item = tcx.hir_item(*item_id);
-            if !hir::find_attr!(tcx.hir_attrs(item.hir_id()), PreludeImport) {
-                continue;
-            }
-            if let ItemKind::Use(path, UseKind::Glob) = item.kind {
-                // rustc keeps the injected glob in HIR but leaves its per-namespace
-                // Res entries empty. Follow its actual extern crate and module bindings.
-                let mut segments = path
-                    .segments
-                    .iter()
-                    .filter(|s| s.ident.name != kw::PathRoot);
-                let prefix = segments
-                    .clone()
-                    .map(|s| s.ident.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join("::");
-                let Some(first) = segments.next() else {
-                    continue;
-                };
-                let Some(root) = tcx.hir_root_module().item_ids.iter().find_map(|i| {
-                    let i = tcx.hir_item(*i);
-                    if let ItemKind::ExternCrate(_, name) = i.kind
-                        && name.name == first.ident.name
-                    {
-                        tcx.extern_mod_stmt_cnum(i.owner_id.def_id)
-                    } else {
-                        None
-                    }
-                }) else {
-                    continue;
-                };
-                let module = segments.try_fold(root.as_def_id(), |module, segment| {
-                    tcx.module_children(module)
-                        .iter()
-                        .find(|c| {
-                            c.ident.name == segment.ident.name
-                                && matches!(c.res, Res::Def(DefKind::Mod, _))
-                        })
-                        .and_then(|c| c.res.opt_def_id())
-                });
-                let Some(module) = module else { continue };
-                let children = match module.as_local() {
-                    Some(local) => tcx.module_children_local(local),
-                    None => tcx.module_children(module),
-                };
-                for child in children {
-                    if let Some(def) = child.res.opt_def_id() {
-                        prelude_bindings.insert(
-                            (child.ident.name, def),
-                            format!("{prefix}::{}", child.ident.name),
-                        );
-                    }
-                }
-            }
-        }
         Self {
-            prelude_bindings,
+            prelude_bindings: crate::compiler::prelude_bindings(tcx),
             tcx,
             paths,
             references: Vec::new(),
@@ -136,6 +80,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             guarded: HashMap::new(),
             templates: Vec::new(),
             indexed_modules: HashSet::new(),
+            import_leaves: HashMap::new(),
             block_imports: HashMap::new(),
             imports: HashMap::new(),
             unattributed: 0,
@@ -170,9 +115,9 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             return None;
         };
         if let Some(checked) = self.types(id).and_then(|types| types.node_type_opt(id))
-            && let ty::Alias(alias) = checked.kind()
+            && let ty::Alias(.., alias) = checked.kind()
         {
-            return Some(alias.kind.def_id());
+            return Some(crate::compiler::alias_id(alias.kind));
         }
         // Body type checking may already have normalized Self::Item to its
         // concrete type. The self binding still identifies the implementing trait.
@@ -200,8 +145,8 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
                 | Node::ConstBlock(_) => return None,
                 Node::Item(_) | Node::ImplItem(_) | Node::TraitItem(_) | Node::ForeignItem(_) => {
                     let lowered = rustc_hir_analysis::lower_ty(self.tcx, ty);
-                    if let ty::Alias(alias) = *lowered.kind() {
-                        return Some(alias.kind.def_id());
+                    if let ty::Alias(.., alias) = *lowered.kind() {
+                        return Some(crate::compiler::alias_id(alias.kind));
                     }
                     return None;
                 }
@@ -220,9 +165,13 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
     }
 
     fn source_owner(&self, id: HirId) -> DefId {
-        if matches!(self.tcx.hir_node(id), Node::Item(item) if matches!(item.kind, ItemKind::Use(..)))
+        let owner = id.owner.def_id;
+        if matches!(self.tcx.hir_node_by_def_id(owner), Node::Item(item) if matches!(item.kind, ItemKind::Use(..)))
         {
-            for (parent, node) in self.tcx.hir_parent_iter(id) {
+            for (parent, node) in self
+                .tcx
+                .hir_parent_iter(self.tcx.local_def_id_to_hir_id(owner))
+            {
                 match node {
                     Node::Block(_) => return parent.owner.to_def_id(),
                     Node::Item(_) | Node::Crate(_) => break,
@@ -410,12 +359,12 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             && let ExprKind::Call(callee, _) = parent.kind
             && callee.hir_id == id
             && let Some(types) = self.types(id)
-            && let ty::FnDef(declared, args) = *types.expr_ty(expr).kind()
+            && let Some((declared, args)) = crate::compiler::function(types.expr_ty(expr))
         {
             kind = "call";
             via.push(definition_path(self.tcx, self.nominal(target)));
             via.push(definition_path(self.tcx, self.nominal(declared)));
-            target = self.dispatch(id, declared, args);
+            target = args.map_or(declared, |args| self.dispatch(id, declared, args));
         }
         self.record(id, target, span, kind, via);
     }

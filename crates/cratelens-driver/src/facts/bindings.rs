@@ -1,9 +1,9 @@
 use super::Collector;
+use crate::compiler::{self, Reexport};
 use crate::symbols::definition_path;
 use rustc_hir::def::{DefKind, Namespace, Res};
 use rustc_hir::def_id::{DefId, LocalDefId};
-use rustc_hir::{self as hir, HirId, ItemKind, Node, UseKind};
-use rustc_middle::metadata::Reexport;
+use rustc_hir::{self as hir, HirId, ItemKind, Node};
 use rustc_span::{Symbol, kw};
 use std::collections::HashSet;
 
@@ -23,31 +23,27 @@ impl<'tcx> Collector<'_, 'tcx> {
                     .stmts
                     .iter()
                     .filter_map(|stmt| match stmt.kind {
-                        hir::StmtKind::Item(id)
-                            if matches!(self.tcx.hir_item(id).kind, ItemKind::Use(..)) =>
-                        {
-                            Some(id)
-                        }
+                        hir::StmtKind::Item(id) => Some(self.tcx.hir_item(id)),
                         _ => None,
                     })
+                    .flat_map(compiler::imports)
                     .collect()
             });
             let mut globs = Vec::new();
-            for &id in imports.iter() {
-                let item = self.tcx.hir_item(id);
-                let ItemKind::Use(path, kind) = item.kind else {
-                    continue;
-                };
-                if let UseKind::Single(alias) = kind
+            for &compiler::Import {
+                path, def, alias, ..
+            } in imports.iter()
+            {
+                if let Some(alias) = alias
                     && alias.name == name
                     && path
                         .res
                         .present_items()
                         .any(|r| r.opt_def_id() == Some(target))
                 {
-                    return vec![item.owner_id.def_id];
+                    return vec![def];
                 }
-                if kind == UseKind::Glob
+                if alias.is_none()
                     && let Some(origin) = path.res.present_items().find_map(|r| r.opt_def_id())
                 {
                     let children = match origin.as_local() {
@@ -59,7 +55,7 @@ impl<'tcx> Collector<'_, 'tcx> {
                             && c.res.opt_def_id() == Some(target)
                             && c.vis.is_accessible_from(module, self.tcx)
                     }) {
-                        globs.push(item.owner_id.def_id);
+                        globs.push(def);
                     }
                 }
             }
@@ -117,15 +113,24 @@ impl<'tcx> Collector<'_, 'tcx> {
     fn provenance(
         &mut self,
         path: &hir::Path<'tcx>,
+        prefix: &[&'tcx hir::PathSegment<'tcx>],
         id: HirId,
         seen: &mut HashSet<LocalDefId>,
         upstream: &mut Vec<(String, String)>,
     ) -> Vec<String> {
-        let segments: Vec<_> = path
-            .segments
-            .iter()
-            .filter(|s| s.ident.name != kw::PathRoot)
-            .collect();
+        let mut segments = prefix.to_vec();
+        segments.extend(path.segments);
+        if segments.len() > 1
+            && segments
+                .last()
+                .is_some_and(|s| s.ident.name == kw::SelfLower)
+        {
+            segments.pop();
+        }
+        let absolute = segments
+            .first()
+            .is_some_and(|s| s.ident.name == kw::PathRoot);
+        segments.retain(|s| s.ident.name != kw::PathRoot);
         let Some((first, rest)) = segments.split_first() else {
             return Vec::new();
         };
@@ -159,10 +164,7 @@ impl<'tcx> Collector<'_, 'tcx> {
             .map(|import| (import, first.ident.name, suffix.clone()))
             .collect();
         if imports.is_empty()
-            && path
-                .segments
-                .first()
-                .is_some_and(|s| s.ident.name != kw::PathRoot)
+            && !absolute
             && let Some(binding) = self.prelude_bindings.get(&(first.ident.name, first_def))
             && !self
                 .tcx
@@ -220,11 +222,15 @@ impl<'tcx> Collector<'_, 'tcx> {
             if !seen.insert(import) {
                 continue;
             }
-            if let Node::Item(item) = self.tcx.hir_node_by_def_id(import)
-                && let ItemKind::Use(imported, kind @ (UseKind::Single(_) | UseKind::Glob)) =
-                    item.kind
+            if let Some(compiler::Import {
+                id,
+                path: imported,
+                prefix,
+                alias,
+                ..
+            }) = compiler::imported(self.tcx, import, &mut self.import_leaves)
             {
-                if kind == UseKind::Glob {
+                if alias.is_none() {
                     for module in imported
                         .res
                         .present_items()
@@ -253,7 +259,7 @@ impl<'tcx> Collector<'_, 'tcx> {
                         }
                     }
                 }
-                let suffix = if kind == UseKind::Glob {
+                let suffix = if alias.is_none() {
                     format!("::{name}{suffix}")
                 } else {
                     suffix.clone()
@@ -266,7 +272,7 @@ impl<'tcx> Collector<'_, 'tcx> {
                     };
                     let mut earlier = Vec::new();
                     via.extend(
-                        self.provenance(&imported, item.hir_id(), seen, &mut earlier)
+                        self.provenance(&imported, &prefix, id, seen, &mut earlier)
                             .into_iter()
                             .map(|prefix| prefix + &suffix),
                     );
@@ -281,7 +287,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         &mut self,
         path: &hir::Path<'tcx>,
         id: HirId,
-        kind: Option<&'static str>,
+        import: Option<(&'static str, &compiler::Import<'tcx>)>,
     ) {
         let (category, target) = match path.res {
             Res::Def(category, target) => (category, target),
@@ -319,7 +325,8 @@ impl<'tcx> Collector<'_, 'tcx> {
             span
         };
         let mut upstream = Vec::new();
-        let via = self.provenance(path, id, &mut HashSet::new(), &mut upstream);
+        let prefix = import.map_or(&[][..], |(_, i)| i.prefix.as_slice());
+        let via = self.provenance(path, prefix, id, &mut HashSet::new(), &mut upstream);
         let inferred_kind = match category {
             DefKind::Trait | DefKind::TraitAlias => "trait",
             DefKind::TyAlias
@@ -329,11 +336,8 @@ impl<'tcx> Collector<'_, 'tcx> {
             | DefKind::AssocTy => "type",
             _ => "value",
         };
-        let binding = if matches!(kind, Some("import" | "reexport")) {
-            Some(self.binding_key(id.owner.to_def_id(), path.res.ns()))
-        } else {
-            None
-        };
+        let binding = import.map(|(_, i)| self.binding_key(i.def.to_def_id(), path.res.ns()));
+        let kind = import.map(|(kind, _)| kind);
         let prior = self.references.len();
         self.record_resolved(id, target, span, kind.unwrap_or(inferred_kind), via);
         if let Some(reference) = self.references.get_mut(prior) {

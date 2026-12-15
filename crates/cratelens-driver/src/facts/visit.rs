@@ -2,7 +2,7 @@ use super::{Collector, source_site};
 use crate::symbols::definition_path;
 use rustc_hir::def::DefKind;
 use rustc_hir::intravisit::{self, Visitor};
-use rustc_hir::{self as hir, ExprKind, HirId, ItemKind, Node, PatKind, QPath, UseKind};
+use rustc_hir::{self as hir, ExprKind, HirId, ItemKind, Node, PatKind, QPath};
 use rustc_middle::hir::nested_filter;
 use rustc_middle::ty;
 use rustc_span::Span;
@@ -21,9 +21,7 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
         // A repeated nested invocation may share a span with another expansion.
         // Visit each expansion once regardless of how many HIR nodes it emitted.
         let mut span = self.tcx.hir_span_with_body(id);
-        if span.from_expansion()
-            && hir::find_attr!(self.tcx.hir_attrs(id), CfgTrace(..) | CfgAttrTrace)
-        {
+        if span.from_expansion() && crate::compiler::conditional(self.tcx.hir_attrs(id)) {
             // Prefer the enclosing node when rustc reports the same start.
             let guard = self.guarded.entry(span.lo()).or_insert(span);
             if guard.hi() < span.hi() {
@@ -43,6 +41,13 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
         if let Some(ident) = item.kind.ident() {
             self.marker(item.hir_id(), ident.span, "definition");
         }
+        if matches!(item.kind, ItemKind::Use(..)) {
+            self.visit_id(item.hir_id());
+            for import in crate::compiler::imports(item) {
+                self.import(import);
+            }
+            return;
+        }
         self.api_item(item);
         match item.kind {
             ItemKind::Mod(name, _) => self.marker(item.hir_id(), name.span, "module"),
@@ -61,9 +66,10 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
                 // The built-in Clone derive emits a hidden unsafe TrivialClone impl for copies.
                 let id = item.owner_id.to_def_id();
                 let derived_trivial_clone = self.tcx.is_builtin_derived(id)
-                    && self
-                        .tcx
-                        .is_lang_item(self.tcx.impl_trait_id(id), hir::LangItem::TrivialClone);
+                    && self.tcx.is_lang_item(
+                        self.tcx.impl_trait_id(id),
+                        crate::compiler::LangItem::TrivialClone,
+                    );
                 if !derived_trivial_clone {
                     self.marker(item.hir_id(), item.span, "unsafe")
                 }
@@ -129,35 +135,6 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
             self.marker(block.hir_id, block.span, "unsafe");
         }
         intravisit::walk_block(self, block);
-    }
-
-    fn visit_use(&mut self, path: &'tcx hir::UsePath<'tcx>, id: HirId) {
-        if let Node::Item(item) = self.tcx.hir_node(id)
-            && matches!(item.kind, ItemKind::Use(_, UseKind::ListStem))
-        {
-            return;
-        }
-        let kind = if self.tcx.visibility(id.owner).is_public() {
-            "reexport"
-        } else {
-            "import"
-        };
-        let mut seen = HashSet::new();
-        for res in path.res.present_items() {
-            if let Some(target) = res.opt_def_id()
-                && seen.insert(self.nominal(target))
-            {
-                self.referred_path(
-                    &hir::Path {
-                        span: path.span,
-                        res,
-                        segments: path.segments,
-                    },
-                    id,
-                    Some(kind),
-                );
-            }
-        }
     }
 
     fn visit_qpath(&mut self, path: &'tcx QPath<'tcx>, id: HirId, _: Span) {
@@ -287,5 +264,33 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
             }
         }
         intravisit::walk_pat(self, pat);
+    }
+}
+
+impl<'tcx> Collector<'_, 'tcx> {
+    fn import(&mut self, import: crate::compiler::Import<'tcx>) {
+        self.api_import(&import);
+        let crate::compiler::Import { id, def, path, .. } = import;
+        let kind = if self.tcx.visibility(def).is_public() {
+            "reexport"
+        } else {
+            "import"
+        };
+        let mut seen = HashSet::new();
+        for res in path.res.present_items() {
+            if let Some(target) = res.opt_def_id()
+                && seen.insert(self.nominal(target))
+            {
+                self.referred_path(
+                    &hir::Path {
+                        span: path.span,
+                        res,
+                        segments: path.segments,
+                    },
+                    id,
+                    Some((kind, &import)),
+                );
+            }
+        }
     }
 }
