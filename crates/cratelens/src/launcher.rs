@@ -86,7 +86,7 @@ impl Toolchain {
             "load matching cratelens-driver",
         )?;
         let expected = format!(
-            "{} {} {} facts-v4",
+            "{} {} {} facts-v5",
             self.commit,
             self.host,
             env!("CARGO_PKG_VERSION")

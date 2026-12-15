@@ -277,7 +277,10 @@ impl<'tcx> Collector<'_, 'tcx> {
             "import"
         };
         let mut seen = HashSet::new();
-        for res in path.res.present_items() {
+        // A type and its constructor share one nominal import. Keep the
+        // type canonical regardless of rustc's namespace iteration order.
+        let resolutions = [path.res.type_ns, path.res.value_ns, path.res.macro_ns];
+        for res in resolutions.into_iter().flatten() {
             if let Some(target) = res.opt_def_id()
                 && seen.insert(self.nominal(target))
             {

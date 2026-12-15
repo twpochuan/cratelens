@@ -40,6 +40,8 @@ pub(crate) struct Reference {
     via: Vec<String>,
     binding: Option<String>,
     upstream: Vec<(String, String)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    binding_links: Vec<(String, String, String)>,
     kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     usage: Option<crate::usage::Declaration>,
@@ -303,6 +305,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             origin,
             binding: None,
             upstream: Vec::new(),
+            binding_links: Vec::new(),
             via,
             kind,
             file,

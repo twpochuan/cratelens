@@ -69,6 +69,7 @@ pub mod hidden { #[doc(hidden)] pub use store::{bridge::{Ticket as Hidden, Exten
 pub mod facade { pub use api::a::Token::{self, Yes}; }
 macro_rules! expose { () => { pub use api::{a::Ticket as Generated}; } }
 pub mod generated { expose!(); }
+pub fn glob() { use store::{glob::{self, *}}; destroy(2); glob::other(7); }
 """
 
 
@@ -114,13 +115,101 @@ def imports(ws, check):
             (2, "import", "check"), (3, "call", "check"), (4, "call", "check"),
             (7, "call", "before"), (8, "import", "before"), (9, "method", "before"),
             (12, "call", "qualified"), (13, "call", "nested"), (13, "import", "nested"),
-            (14, "call", "bare"), (15, "call", "renamed"),
+            (14, "call", "bare"), (15, "call", "renamed"), (22, "call", "glob"),
         ], observed
 
     src.write_text("pub fn ambiguous() { use api::{a::*, b::*}; destroy(0); }")
     gaps = check(ws, POLICY, 2)["coverage"]["gaps"]
     assert gaps and all(g["code"] == "driver_io_error" for g in gaps), json.dumps(gaps)
+    namespaces(ws, check)
     dispatch(ws.with_name(ws.name + "-dispatch"), check)
+
+
+def namespaces(ws, check):
+    # A function and a type can share a name. A glob must preserve the
+    # selected namespace, even when only one of them is shadowed.
+    (ws / "api/src/lib.rs").write_text("""
+pub mod a {
+    pub use std::mem::drop as x;
+    pub use std::string::String as x;
+    pub use core::mem::drop as other;
+    pub use std::mem as memory;
+    pub use std::num::Wrapping as W;
+    pub use core::num::Wrapping as Local;
+    pub use std::option::Option::Some as Just;
+    pub use std::sync::atomic::Ordering::SeqCst as Full;
+    pub use std::option::Option::None as Empty;
+}
+""")
+    (ws / "store/src/lib.rs").write_text("""
+pub mod all { pub use api::a::*; }
+pub mod deep { pub use super::all::*; }
+pub mod named { pub use api::a::{x as both, other, W}; }
+pub mod shadow { pub use api::a::*; pub fn x(_: u8) {} }
+pub mod conditional {
+    #[cfg(not(test))] pub use core::mem::drop as inspect;
+    #[cfg(test)] pub use std::mem::drop as inspect;
+}
+""")
+    (ws / "sample/src/lib.rs").write_text("""
+pub fn direct() { use api::a::*; x(0); }
+pub fn twice() { use store::all::*; x(1); }
+pub fn head() { store::deep::x(2); }
+pub fn explicit() { store::named::both(3); }
+pub fn suffix() { use store::all::*; memory::drop(4); }
+pub fn sibling() { use store::all::*; other(5); }
+pub fn shadow() { use store::shadow::*; x(6); }
+pub fn type_only() { use api::a::*; let _: Option<x> = None; }
+pub fn qualified(_: store::all::x) {}
+pub fn nested(_: store::deep::x) {}
+pub fn surviving(_: store::shadow::x) {}
+pub fn inline() { use std::num::Wrapping as W; let _: W<u8> = W(0); }
+pub fn wrapped() { use store::all::*; let _: W<u8> = W(1); }
+pub fn deep() { let _: store::deep::W<u8> = store::deep::W(2); }
+pub fn reexport() { let _: store::named::W<u8> = store::named::W(3); }
+pub fn variant() { use store::all::*; let _ = Just(4); let _ = Full; let _: Option<u8> = Empty; }
+pub fn other() { use store::all::*; let _: Local<u8> = Local(5); }
+pub fn conditional() { store::conditional::inspect(6); }
+#[cfg(test)] pub fn test_only() { use store::all::*; x(7); }
+
+""")
+    policy = """
+[[rules.forbid]]
+id = "function"
+from = "sample::**"
+to = ["std::mem::drop"]
+[[rules.forbid]]
+id = "type"
+from = "sample::**"
+to = ["std::string::String"]
+[[rules.forbid]]
+id = "wrapper"
+from = "sample::**"
+to = ["std::num::Wrapping"]
+[[rules.forbid]]
+id = "variant"
+from = "sample::**"
+to = ["std::option::Option::Some", "std::sync::atomic::Ordering::SeqCst", "std::option::Option::None"]
+"""
+    result = check(ws, policy, 1)
+    assert not result["coverage"]["gaps"]
+    for rule, kind, wanted in [
+        ("function", "call", ["direct", "twice", "head", "explicit", "suffix", "test_only"]),
+        ("type", "type", ["type_only", "qualified", "nested", "surviving"]),
+    ]:
+        rows = [f for f in result["findings"] if f["rule"] == rule]
+        assert sorted((f["source"], f["kind"]) for f in rows) == sorted(
+            ("sample::" + name, kind) for name in wanted
+        ), rows
+
+    expected = [("sample::inline", "import")]
+    expected += [("sample::" + name, kind) for name in ("inline", "wrapped", "deep", "reexport")
+                 for kind in ("type", "call")]
+    rows = result["findings"]
+    assert sorted((f["source"], f["kind"]) for f in rows if f["rule"] == "wrapper") == sorted(expected), rows
+    assert sorted((f["source"], f["kind"]) for f in rows if f["rule"] == "variant") == [
+        ("sample::variant", "call"), ("sample::variant", "value"), ("sample::variant", "value")
+    ], rows
 
 
 def dispatch(ws, check):

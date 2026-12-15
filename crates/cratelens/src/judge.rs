@@ -49,6 +49,8 @@ pub(crate) struct Reference {
     pub binding: Option<String>,
     #[serde(default)]
     pub upstream: Vec<(String, String)>,
+    #[serde(default)]
+    pub binding_links: Vec<(String, String, String)>,
 }
 
 impl Reference {

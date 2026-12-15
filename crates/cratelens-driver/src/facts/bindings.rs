@@ -46,10 +46,7 @@ impl<'tcx> Collector<'_, 'tcx> {
                 if alias.is_none()
                     && let Some(origin) = path.res.present_items().find_map(|r| r.opt_def_id())
                 {
-                    let children = match origin.as_local() {
-                        Some(local) => self.tcx.module_children_local(local),
-                        None => self.tcx.module_children(origin),
-                    };
+                    let children = compiler::children(self.tcx, origin);
                     if children.iter().any(|c| {
                         c.ident.name == name
                             && c.res.opt_def_id() == Some(target)
@@ -92,22 +89,105 @@ impl<'tcx> Collector<'_, 'tcx> {
         format!("{:?}/{namespace:?}", self.tcx.def_path_hash(id))
     }
 
-    fn upstream_binding(
+    // A glob exports a module path and the selected member's own import
+    // chain. The latter can be shorter in downstream rustc metadata.
+    fn upstream_bindings(
         &self,
         reexport: Reexport,
         name: Symbol,
         namespace: Option<Namespace>,
         tail: &str,
-    ) -> Option<(String, String)> {
-        let id = reexport.id()?;
-        Some(if matches!(reexport, Reexport::Glob(_)) {
-            (
-                self.binding_key(id, Some(Namespace::TypeNS)),
-                format!("::{name}{tail}"),
-            )
+    ) -> Vec<(String, String)> {
+        let Some(id) = reexport.id() else {
+            return vec![];
+        };
+        let key = self.binding_key(id, namespace);
+        if matches!(reexport, Reexport::Glob(_)) {
+            vec![
+                (
+                    self.binding_key(id, Some(Namespace::TypeNS)),
+                    format!("::{name}{tail}"),
+                ),
+                (format!("{key}/{name}"), tail.to_owned()),
+            ]
         } else {
-            (self.binding_key(id, namespace), tail.to_owned())
-        })
+            vec![(key, tail.to_owned())]
+        }
+    }
+
+    fn binding_links(
+        &self,
+        import: &compiler::Import<'tcx>,
+        origin: DefId,
+    ) -> Vec<(String, String, String)> {
+        if !self.tcx.visibility(import.def).is_public() {
+            return vec![];
+        }
+        let id = import.def.to_def_id();
+        if import.alias.is_some() {
+            // An import of a tuple struct or variant contributes one nominal
+            // reference. Only link a constructor that rustc also resolved on
+            // this very import, never an unrelated value of the same name.
+            if let Some(Res::Def(DefKind::Ctor(..), ctor)) = import.path.res.value_ns
+                && import.path.res.type_ns.and_then(|r| r.opt_def_id()) == Some(origin)
+                && self.tcx.parent(ctor) == origin
+            {
+                return vec![(
+                    self.binding_key(id, Some(Namespace::ValueNS)),
+                    self.binding_key(id, Some(Namespace::TypeNS)),
+                    String::new(),
+                )];
+            }
+            return vec![];
+        }
+        if self.tcx.def_kind(origin) != DefKind::Mod {
+            return vec![];
+        }
+        let dest = self.tcx.parent_module(import.id).to_local_def_id();
+        let exported: HashSet<_> = self
+            .tcx
+            .module_children_local(dest)
+            .iter()
+            .filter(|c| c.vis.is_public() && c.reexport_chain.iter().any(|r| r.id() == Some(id)))
+            .map(|c| (c.ident.name, c.res))
+            .collect();
+        let children = compiler::children(self.tcx, origin);
+        let mut links = Vec::new();
+        for child in children {
+            let name = child.ident.name;
+            if !exported.contains(&(name, child.res)) {
+                continue;
+            }
+            let ns = child.res.ns();
+            for &link in &child.reexport_chain {
+                for (to, tail) in self.upstream_bindings(link, name, ns, "") {
+                    links.push((format!("{}/{name}", self.binding_key(id, ns)), to, tail));
+                }
+            }
+        }
+        links.sort();
+        links.dedup();
+        links
+    }
+
+    fn follow(
+        &self,
+        binding: &compiler::ModChild,
+        tail: &str,
+        imports: &mut Vec<(LocalDefId, Symbol, DefId, String)>,
+        upstream: &mut Vec<(String, String)>,
+    ) {
+        let Some(selected) = binding.res.opt_def_id() else {
+            return;
+        };
+        let name = binding.ident.name;
+        for &link in &binding.reexport_chain {
+            if let Some(local) = link.id().and_then(|d| d.as_local()) {
+                imports.push((local, name, selected, tail.to_owned()));
+            } else {
+                upstream.extend(self.upstream_bindings(link, name, binding.res.ns(), tail));
+            }
+        }
     }
 
     fn provenance(
@@ -161,7 +241,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         let mut imports: Vec<_> = self
             .import_chain(id, first.ident.name, first_def)
             .into_iter()
-            .map(|import| (import, first.ident.name, suffix.clone()))
+            .map(|import| (import, first.ident.name, first_def, suffix.clone()))
             .collect();
         if imports.is_empty()
             && !absolute
@@ -180,10 +260,7 @@ impl<'tcx> Collector<'_, 'tcx> {
             let Some(module) = parent.filter(|def| self.tcx.def_kind(*def) == DefKind::Mod) else {
                 break;
             };
-            let bindings = match module.as_local() {
-                Some(local) => self.tcx.module_children_local(local),
-                None => self.tcx.module_children(module),
-            };
+            let bindings = compiler::children(self.tcx, module);
             let expected = child.res.opt_def_id().or_else(|| {
                 (index + 1 == rest.len())
                     .then(|| path.res.opt_def_id())
@@ -202,23 +279,10 @@ impl<'tcx> Collector<'_, 'tcx> {
                     .iter()
                     .map(|s| format!("::{}", s.ident.name))
                     .collect::<String>();
-                for import in &binding.reexport_chain {
-                    if let Some(def) = import.id() {
-                        if let Some(local) = def.as_local() {
-                            imports.push((local, child.ident.name, tail.clone()));
-                        } else if let Some(link) = self.upstream_binding(
-                            *import,
-                            child.ident.name,
-                            binding.res.ns(),
-                            &tail,
-                        ) {
-                            upstream.push(link);
-                        }
-                    }
-                }
+                self.follow(binding, &tail, &mut imports, upstream);
             }
         }
-        while let Some((import, name, suffix)) = imports.pop() {
+        while let Some((import, name, selected, suffix)) = imports.pop() {
             if !seen.insert(import) {
                 continue;
             }
@@ -237,25 +301,14 @@ impl<'tcx> Collector<'_, 'tcx> {
                         .filter_map(|r| r.opt_def_id())
                         .filter(|def| self.tcx.def_kind(*def) == DefKind::Mod)
                     {
-                        let children = match module.as_local() {
-                            Some(local) => self.tcx.module_children_local(local),
-                            None => self.tcx.module_children(module),
-                        };
-                        for binding in children.iter().filter(|b| b.ident.name == name) {
-                            for reexport in &binding.reexport_chain {
-                                if let Some(def) = reexport.id() {
-                                    if let Some(local) = def.as_local() {
-                                        imports.push((local, name, suffix.clone()));
-                                    } else if let Some(link) = self.upstream_binding(
-                                        *reexport,
-                                        name,
-                                        binding.res.ns(),
-                                        &suffix,
-                                    ) {
-                                        upstream.push(link);
-                                    }
-                                }
-                            }
+                        let children = compiler::children(self.tcx, module);
+                        // A glob may introduce both a type and a function with the
+                        // same name. Follow the segment's exact definition before
+                        // folding constructors into the nominal type.
+                        for binding in children.iter().filter(|b| {
+                            b.ident.name == name && b.res.opt_def_id() == Some(selected)
+                        }) {
+                            self.follow(binding, &suffix, &mut imports, upstream);
                         }
                     }
                 }
@@ -265,6 +318,9 @@ impl<'tcx> Collector<'_, 'tcx> {
                     suffix.clone()
                 };
                 for res in imported.res.present_items() {
+                    if alias.is_some() && res.opt_def_id() != Some(selected) {
+                        continue;
+                    }
                     let imported = hir::Path {
                         span: imported.span,
                         res,
@@ -338,6 +394,9 @@ impl<'tcx> Collector<'_, 'tcx> {
         };
         let binding = import.map(|(_, i)| self.binding_key(i.def.to_def_id(), path.res.ns()));
         let kind = import.map(|(kind, _)| kind);
+        let links = import
+            .map(|(_, i)| self.binding_links(i, target))
+            .unwrap_or_default();
         let prior = self.references.len();
         self.record_resolved(id, target, span, kind.unwrap_or(inferred_kind), via);
         if let Some(reference) = self.references.get_mut(prior) {
@@ -345,6 +404,7 @@ impl<'tcx> Collector<'_, 'tcx> {
             upstream.dedup();
             reference.upstream = upstream;
             reference.binding = binding;
+            reference.binding_links = links;
         }
     }
 }
