@@ -1,4 +1,4 @@
-//! Recover written inputs when rustc has filled in trait object defaults.
+//! Recover written inputs when rustc has filled in trait defaults.
 use rustc_hir as hir;
 use rustc_hir::def::{DefKind, Res};
 use rustc_hir::def_id::DefId;
@@ -129,39 +129,100 @@ fn adds_evidence(default: Ty<'_>, args: ty::GenericArgsRef<'_>) -> bool {
         })
 }
 
-pub(super) fn object_arguments<'tcx>(
+// Recover the arity at the declaration of the supertrait, not at the
+// use of an associated item. No syntax is available for a foreign edge.
+fn inherited_count(tcx: TyCtxt<'_>, root: DefId, target: DefId) -> Option<usize> {
+    let mut counts = HashSet::new();
+    for id in ty::elaborate::supertrait_def_ids(tcx, root) {
+        if id == target {
+            continue;
+        }
+        let Some(local) = id.as_local() else {
+            if ty::elaborate::supertrait_def_ids(tcx, id).any(|d| d == target) {
+                return None;
+            }
+            continue;
+        };
+        let hir::ItemKind::Trait {
+            bounds, generics, ..
+        } = tcx.hir_expect_item(local).kind
+        else {
+            return None;
+        };
+        let predicates = generics.predicates.iter().filter_map(|p| match p.kind {
+            hir::WherePredicateKind::BoundPredicate(b) if b.is_param_bound(id) => Some(b.bounds),
+            _ => None,
+        });
+        for tr in bounds
+            .iter()
+            .chain(predicates.flatten())
+            .filter_map(|b| b.trait_ref())
+        {
+            if tr.trait_def_id() == Some(target) {
+                counts.insert(arguments(tr.path.segments.last()?.args()).count());
+            }
+        }
+    }
+    if counts.len() == 1 {
+        counts.into_iter().next()
+    } else {
+        None
+    }
+}
+
+pub(super) struct Input<'tcx> {
+    pub ty: Ty<'tcx>,
+    pub syntax: Option<&'tcx hir::Ty<'tcx>>,
+    pub exact: bool,
+}
+
+impl<'tcx> Input<'tcx> {
+    pub fn new(ty: Ty<'tcx>, syntax: Option<&'tcx hir::Ty<'tcx>>) -> Self {
+        Self {
+            ty,
+            syntax,
+            exact: true,
+        }
+    }
+}
+
+pub(super) fn trait_arguments<'tcx>(
     tcx: TyCtxt<'tcx>,
-    object: ty::ExistentialTraitRef<'tcx>,
+    root: DefId,
+    tr: ty::TraitRef<'tcx>,
     syntax: Option<&'tcx hir::Ty<'tcx>>,
-    status: &mut Result<(), &'static str>,
-    mut schedule: impl FnMut(Ty<'tcx>) -> Result<(), &'static str>,
-) -> Result<(), &'static str> {
+) -> Vec<Input<'tcx>> {
     let mut supplied = None;
-    for (i, (param, mut arg)) in parameters(tcx, object.def_id)
-        .zip(object.args.types())
+    let mut inputs = Vec::new();
+    for (i, (param, mut arg)) in parameters(tcx, tr.def_id)
+        .zip(tr.args.types().skip(1))
         .enumerate()
     {
         if let Some(id) = param {
             let default = tcx.type_of(id).instantiate_identity().skip_norm_wip();
-            let args = object.with_self_ty(tcx, tcx.types.unit).args;
-            if adds_evidence(default, args)
-                && tcx.type_of(id).instantiate(tcx, args).skip_norm_wip() == arg
+            if adds_evidence(default, tr.args)
+                && tcx.type_of(id).instantiate(tcx, tr.args).skip_norm_wip() == arg
             {
-                let count =
-                    supplied.get_or_insert_with(|| written_count(tcx, object.def_id, syntax));
-                if count.is_none() {
-                    *status = Err(
-                        "cannot distinguish implicit trait object arguments. Inspect aliases and inherited bounds. See cratelens help public_api_forbid",
-                    );
-                }
-                // Without the written arity, retain the guaranteed
-                // default symbols but never approve the partial count.
+                let count = supplied.get_or_insert_with(|| {
+                    if root == tr.def_id {
+                        written_count(tcx, tr.def_id, syntax)
+                    } else {
+                        inherited_count(tcx, root, tr.def_id)
+                    }
+                });
                 if count.is_none_or(|n| i >= n) {
                     arg = default;
                 }
             }
         }
-        schedule(arg)?;
+        inputs.push(Input::new(arg, syntax));
     }
-    Ok(())
+    if supplied == Some(None) {
+        // The default itself may be a bare parameter. Mark the inputs
+        // that still carry the confirmed symbols, not just the default.
+        for input in &mut inputs {
+            input.exact = false;
+        }
+    }
+    inputs
 }

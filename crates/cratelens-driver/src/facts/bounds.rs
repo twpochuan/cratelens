@@ -1,7 +1,7 @@
-use super::type_arguments::{arguments, object_arguments, parameters};
+use super::type_arguments::{Input, arguments, parameters, trait_arguments};
 use rustc_hir as hir;
 use rustc_hir::def_id::{DefId, LocalDefId};
-use rustc_middle::ty::{self, Ty, TyCtxt};
+use rustc_middle::ty::{self, TyCtxt, Upcast};
 use rustc_span::Span;
 use std::collections::HashSet;
 
@@ -17,27 +17,28 @@ fn trait_target(tcx: TyCtxt<'_>, id: DefId) -> Option<DefId> {
 
 pub(super) enum Bound<'tcx> {
     Trait(DefId),
-    Type(Ty<'tcx>, Option<&'tcx hir::Ty<'tcx>>),
+    Type(Input<'tcx>),
 }
 
 // A bound can be lowered to several clauses, or rustc can collapse
 // identical clauses from a repeated macro. Count the written inputs.
 fn lowered<'tcx>(tcx: TyCtxt<'tcx>, ty: &'tcx hir::Ty<'tcx>) -> Bound<'tcx> {
-    Bound::Type(rustc_hir_analysis::lower_ty(tcx, ty), Some(ty))
+    Bound::Type(Input::new(rustc_hir_analysis::lower_ty(tcx, ty), Some(ty)))
 }
 
 // Supertraits can supply arguments absent from the named bound. Use
 // rustc's substitution with symbolic inputs to avoid recounting them.
-fn inherited<'tcx>(
+fn inherited_arguments<'tcx>(
     tcx: TyCtxt<'tcx>,
     id: DefId,
     declares: impl Fn(DefId) -> bool,
-) -> impl Iterator<Item = Ty<'tcx>> {
+) -> impl Iterator<Item = Input<'tcx>> {
     let parent = ty::Binder::dummy(ty::TraitRef::identity(tcx, id));
     ty::elaborate::supertraits(tcx, parent)
-        .find(|base| declares(base.def_id()))
-        .into_iter()
-        .flat_map(|base| base.skip_binder().args.types().skip(1))
+        // rustc visits each distinct trait reference once, including two
+        // instantiations of the same parent and a shared diamond ancestor.
+        .filter(move |base| base.def_id() != id && declares(base.def_id()))
+        .flat_map(move |base| trait_arguments(tcx, id, base.skip_binder(), None))
 }
 
 fn collect<'tcx>(
@@ -73,18 +74,23 @@ fn collect<'tcx>(
             let syntax = def
                 .as_local()
                 .and_then(|local| tcx.hir_node_by_def_id(local).ty());
-            out.push((b.span(), Bound::Type(ty, syntax)));
+            out.push((b.span(), Bound::Type(Input::new(ty, syntax))));
+        }
+        // Associated items on the same bound share their parent inputs.
+        if !args.constraints.is_empty() {
+            for input in inherited_arguments(tcx, id, |base| {
+                args.constraints.iter().any(|c| {
+                    tcx.associated_items(base)
+                        .find_by_ident_and_kind(tcx, c.ident, ty::AssocTag::Type, base)
+                        .is_some()
+                })
+            }) {
+                out.push((b.span(), Bound::Type(input)));
+            }
         }
         for c in args.constraints {
             for ty in arguments(c.gen_args) {
                 out.push((c.span, lowered(tcx, ty)));
-            }
-            for ty in inherited(tcx, id, |base| {
-                tcx.associated_items(base)
-                    .find_by_ident_and_kind(tcx, c.ident, ty::AssocTag::Type, base)
-                    .is_some()
-            }) {
-                out.push((c.span, Bound::Type(ty, None)));
             }
             if let Some(ty) = c.ty() {
                 out.push((c.span, lowered(tcx, ty)));
@@ -145,12 +151,12 @@ fn opaque_bounds(tcx: TyCtxt<'_>, id: DefId) -> Vec<(Span, Bound<'_>)> {
                         bounds.push((span, Bound::Trait(id)));
                     }
                     for ty in t.trait_ref.args.types().skip(1) {
-                        bounds.push((span, Bound::Type(ty, None)));
+                        bounds.push((span, Bound::Type(Input::new(ty, None))));
                     }
                 }
                 ty::ClauseKind::Projection(p) => {
                     if let Some(ty) = p.term.as_type() {
-                        bounds.push((span, Bound::Type(ty, None)));
+                        bounds.push((span, Bound::Type(Input::new(ty, None))));
                     }
                 }
                 _ => {}
@@ -160,12 +166,21 @@ fn opaque_bounds(tcx: TyCtxt<'_>, id: DefId) -> Vec<(Span, Bound<'_>)> {
     bounds
 }
 
+// dyn Child can inherit a fixed Parent::Item without writing it.
+// An inherited item alone is not proof: callers can specify its value,
+// and Fn's written result belongs to FnOnce.
+fn implied(tcx: TyCtxt<'_>, principal: DefId, item: DefId) -> bool {
+    let root: ty::Clause<'_> = ty::TraitRef::identity(tcx, principal).upcast(tcx);
+    ty::elaborate::elaborate(tcx, [root])
+        .filter_only_self()
+        .any(|clause| matches!(clause.kind().skip_binder(), ty::ClauseKind::Projection(p) if p.def_id() == item))
+}
+
 // Each callback parameter and result is a separate exposure. A nested
 // type repeated inside one of those parameters still has only one site.
 pub(super) fn signature_types<'tcx>(
     tcx: TyCtxt<'tcx>,
-    ty: Ty<'tcx>,
-    syntax: Option<&'tcx hir::Ty<'tcx>>,
+    input: Input<'tcx>,
     usage_only: bool,
     out: &mut Vec<DefId>,
 ) -> Result<(), &'static str> {
@@ -174,18 +189,21 @@ pub(super) fn signature_types<'tcx>(
     // A short chain of aliases like B = fn(A, A) can double the work
     // at each level. Charge each scheduled input, including primitives.
     let mut remaining = 4096usize;
-    let mut pending = vec![(ty, syntax)];
+    let mut exact = true;
+    let mut pending = vec![input];
     let mut opaque = HashSet::new();
-    while let Some((current, syntax)) = pending.pop() {
+    while let Some(input) = pending.pop() {
+        exact &= input.exact;
+        let syntax = input.syntax;
         let mut symbols = HashSet::new();
-        let mut parts = current.walk();
+        let mut parts = input.ty.walk();
         while let Some(arg) = parts.next() {
             let Some(part) = arg.as_type() else { continue };
             let before = pending.len();
-            let mut schedule = |ty, written| -> Result<(), &'static str> {
+            let mut schedule = |input| -> Result<(), &'static str> {
                 remaining = remaining.checked_sub(1)
                     .ok_or("public type expansion exceeded 4096 inputs and results. Simplify nested callback aliases")?;
-                pending.push((ty, written));
+                pending.push(input);
                 Ok(())
             };
             let target = match *part.kind() {
@@ -199,7 +217,7 @@ pub(super) fn signature_types<'tcx>(
                     sig.skip_binder()
                         .inputs_and_output
                         .iter()
-                        .try_for_each(|ty| schedule(ty, syntax))?;
+                        .try_for_each(|ty| schedule(Input::new(ty, syntax)))?;
                     continue;
                 }
                 ty::Dynamic(predicates, _) => {
@@ -212,25 +230,35 @@ pub(super) fn signature_types<'tcx>(
                     if tcx.fn_trait_kind_from_def_id(tr.def_id).is_some()
                         && let ty::Tuple(inputs) = tr.args.type_at(0).kind()
                     {
-                        inputs.iter().try_for_each(|ty| schedule(ty, syntax))?;
+                        inputs
+                            .iter()
+                            .try_for_each(|ty| schedule(Input::new(ty, syntax)))?;
                     } else if usage_only {
                         // The reachability graph needs the resolved type set,
                         // independent of how many inputs were written.
-                        tr.args.types().try_for_each(|ty| schedule(ty, syntax))?;
+                        tr.args
+                            .types()
+                            .try_for_each(|ty| schedule(Input::new(ty, syntax)))?;
                     } else {
-                        object_arguments(tcx, tr, syntax, &mut status, |ty| schedule(ty, syntax))?;
+                        let base = tr.with_self_ty(tcx, tcx.types.unit);
+                        trait_arguments(tcx, tr.def_id, base, syntax)
+                            .into_iter()
+                            .try_for_each(&mut schedule)?;
+                    }
+                    let parents: HashSet<_> = predicates
+                        .projection_bounds()
+                        .map(|p| tcx.parent(p.skip_binder().def_id))
+                        .filter(|&id| id != tr.def_id)
+                        .collect();
+                    if !parents.is_empty() {
+                        inherited_arguments(tcx, tr.def_id, |base| parents.contains(&base))
+                            .try_for_each(&mut schedule)?;
                     }
                     for p in predicates.projection_bounds() {
                         let p = p.skip_binder();
-                        let parent = tcx.parent(p.def_id);
-                        if tr.def_id != parent {
-                            // The input comes from the supertrait declaration.
-                            // A sibling in the caller cannot supply its syntax.
-                            inherited(tcx, tr.def_id, |base| base == parent)
-                                .try_for_each(|ty| schedule(ty, None))?;
-                        }
                         if let Some(ty) = p.term.as_type() {
-                            schedule(ty, syntax)?;
+                            let written = syntax.filter(|_| !implied(tcx, tr.def_id, p.def_id));
+                            schedule(Input::new(ty, written))?;
                         }
                     }
                     if pending.len() > before {
@@ -263,7 +291,7 @@ pub(super) fn signature_types<'tcx>(
                     }
                     for (_, bound) in opaque_bounds(tcx, definition) {
                         match bound {
-                            Bound::Type(ty, written) => schedule(ty, written)?,
+                            Bound::Type(input) => schedule(input)?,
                             Bound::Trait(id) if first => result.push(id),
                             Bound::Trait(_) => {}
                         }
@@ -282,5 +310,11 @@ pub(super) fn signature_types<'tcx>(
         result.extend(symbols);
     }
     *out = result;
-    status
+    status?;
+    if !exact && !usage_only {
+        return Err(
+            "cannot distinguish implicit trait object arguments or inherited defaults. Inspect aliases and inherited bounds. See cratelens help public_api_forbid",
+        );
+    }
+    Ok(())
 }

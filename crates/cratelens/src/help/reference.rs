@@ -69,6 +69,8 @@ results count separately, including opaque returns, trait objects
 and function pointers. A tuple is one input, but each callback in
 it has its own inputs and result. In dyn Pair<T, U=T>, writing both
 arguments counts T twice when U is also T. Omitting U counts T once.
+Two associated types on one bound share their parent trait inputs.
+Each result counts separately.
 Ambiguous argument counts can sometimes be resolved by expanding
 aliases locally or separating parameters. Inherited bounds can still
 lack syntax for exact counts. Simplify aliases that expand past

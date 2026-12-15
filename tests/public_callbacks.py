@@ -9,6 +9,7 @@ from review_waivers import reviewed
 
 def verify(ws, cli, check):
     object_defaults(ws / "objects", cli, check)
+    inherited_defaults(ws / "projections", cli, check)
     private_bounds(ws / "private", check)
     code = library(ws, "demo")
     caller = library(ws, "client", '[dependencies]\ndemo={path="../demo"}\n')
@@ -154,6 +155,16 @@ pub trait Other: Parent<Box<dyn Pair<Input>>> {}
 impl Parent<Box<dyn Pair<Input>>> for Input { type Item = u8; }
 impl Child for Input {}
 impl Other for Input {}
+pub trait Return { type Item; }
+pub trait Fixed: Return<Item=Box<dyn Pair<Input,Input>>> {}
+pub trait Omitted: Return<Item=Box<dyn Pair<Input>>> {}
+pub trait Free: Return {}
+impl Return for Input { type Item=Box<dyn Pair<Input>>; }
+impl Fixed for Input {}
+impl Omitted for Input {}
+impl Free for Input {}
+pub fn projected(_: &dyn Free<Item=Box<dyn Pair<Input>>>) {}
+pub fn returned(_: &dyn Fn()->Box<dyn Pair<Input,Input>>) {}
 type Local = dyn Pair<Input>;
 type Twice<T> = (T,T);
 type Map<T> = fn(T)->T;
@@ -176,10 +187,12 @@ pub fn separate() -> impl Fn(&dyn Pair<Input>)->Box<dyn Pair<Input,Input>> { |_|
     counts = sorted((r["key"]["source"].split("::")[-1], r["observed"], r["allowed"], r["open"])
                     for r in before["waiver_counts"])
     assert counts == [
-        ("Child", 2, 2, 0), ("Other", 1, 1, 0), ("alone@[external/peer/lib/peer]", 2, 2, 0),
+        ("Child", 2, 2, 0), ("Fixed", 2, 2, 0), ("Item", 1, 1, 0),
+        ("Omitted", 1, 1, 0), ("Other", 1, 1, 0), ("alone@[external/peer/lib/peer]", 2, 2, 0),
         ("combined", 2, 2, 0),
         ("explicit", 1, 1, 0), ("forwarded", 1, 1, 0), ("map", 2, 2, 0), ("own", 1, 1, 0),
-        ("separate", 3, 3, 0), ("together@[external/peer/lib/peer]", 2, 2, 0), ("twice", 2, 2, 0),
+        ("projected", 1, 1, 0), ("returned", 2, 2, 0), ("separate", 3, 3, 0),
+        ("together@[external/peer/lib/peer]", 2, 2, 0), ("twice", 2, 2, 0),
     ], counts
     baseline = root / "base.json"
     baseline.write_text(json.dumps(before))
@@ -187,6 +200,7 @@ pub fn separate() -> impl Fn(&dyn Pair<Input>)->Box<dyn Pair<Input,Input>> { |_|
 pub fn client() {
     Holder::together((&Input,&Input)); Holder::alone(&Holder(Box::new(Input)));
     combined((&Input,&Input)); twice((&Input,&Input)); map(|x| x); forwarded(Box::new(Box::new(Input)));
+    projected(&Input); returned(&|| Box::new(Input));
     explicit((0,&Input)); let _ = separate()(&Input);
 }
 """)
@@ -195,16 +209,19 @@ pub fn client() {
     # Borrowing the sibling's arity could hide a leak or inflate a grant.
     child = original.replace("&Local,&Local", "&Local,&dyn Child<Item=u8>", 1)
     other = original.replace("&Local,&Local", "&dyn Pair<Input,Input>,&dyn Other<Item=u8>", 1)
+    fixed = original.replace("&Local,&Local", "&Local,&dyn Fixed", 1)
+    omitted = original.replace("&Local,&Local", "&dyn Pair<Input,Input>,&dyn Omitted", 1)
     mixed = original.replace("together(_: (&Local,&Local)", "together(_: (&Self,&Local)")
     client = caller.read_text()
-    for source in [original, foreign, child, other, mixed]:
+    variants = [foreign, child, other, fixed, omitted, mixed]
+    for source in [original, *variants]:
         if source == mixed:
             caller.write_text(client.replace("together((&Input,", "together((&Holder(Box::new(Input)),"))
         code.write_text(source)
         subprocess.run(["cargo", "check", "--quiet", "--offline"], cwd=caller.parents[1], check=True)
     partial = foreign.replace("&Local,&peer", "&Known,&peer")
     nested = original + "pub fn extra(_: &peer::Wrap<fn(Input)>) {}"
-    for source in [foreign, child, other, mixed, original.replace("Defaulted<u8>", "Defaulted"), partial, nested]:
+    for source in [*variants, original.replace("Defaulted<u8>", "Defaulted"), partial, nested]:
         code.write_text(source)
         incomplete = check(root, 2, "--strict-waivers", "--base", baseline)
         assert incomplete["verdict"] == "INCOMPLETE"
@@ -219,6 +236,75 @@ pub fn client() {
             assert json.loads(diff) == incomplete["comparison"]
         failed = subprocess.run([cli, "init"], cwd=root, capture_output=True)
         assert failed.returncode == 2 and b"[[waivers]]" not in failed.stdout
+
+
+def inherited_defaults(ws, cli, check):
+    code = library(ws, "demo")
+    caller = library(ws, "client", '[dependencies]\ndemo={path="../demo"}\n')
+    root = code.parents[1]
+    policy = root / "cratelens.toml"
+    policy.write_text('version=1\n[[rules.public_api_forbid]]\nid="api"\ncrate="demo"\n'
+                      'forbid_types=["demo::Input"]\ninclude_doc_hidden=true\n')
+    original = """pub struct Input;
+pub trait Parent<A,B=A> {type Left; type Right;}
+pub trait One: Parent<Input> {}
+pub trait Next: One {}
+pub trait Two where Self: Parent<Input, Input> {}
+pub trait Fixed: Parent<Input,Left=u8,Right=u8> {}
+pub trait Left: Fixed {}
+pub trait Right: Fixed {}
+pub trait Diamond: Left + Right {}
+pub trait Forward: Fixed + Parent<u8,Left=u8,Right=u8> {}
+pub trait Reverse: Parent<u8,Left=u8,Right=u8> + Fixed {}
+impl Parent<u8> for Input {type Left=u8; type Right=u8;}
+impl Parent<Input> for Input {type Left=u8; type Right=u8;}
+impl One for Input {}
+impl Next for Input {}
+impl Two for Input {}
+impl Fixed for Input {}
+impl Left for Input {}
+impl Right for Input {}
+impl Diamond for Input {}
+impl Forward for Input {}
+impl Reverse for Input {}
+pub fn forward(_: &dyn Forward) {}
+pub fn reverse(_: &dyn Reverse) {}
+pub fn shared(_: &dyn Diamond) {}
+pub fn single<T:One<Left=u8>>(_: T) {}
+pub fn bound<T:Next<Left=u8,Right=u8>>(_: T) {}
+pub fn object(_: &dyn Next<Left=u8,Right=u8>) {}
+pub fn fixed(_: &dyn Fixed) {}
+pub fn distinct<T>() where T:One<Left=u8>, T:One<Right=u8> {}
+"""
+    code.write_text(original)
+    caller.write_text("""use demo::*;
+pub fn call() {
+    forward(&Input); reverse(&Input); shared(&Input);
+    single(Input); bound(Input); object(&Input); fixed(&Input); distinct::<Input>();
+}
+""")
+    cargo = ["cargo", "check", "--quiet", "--offline", "--target-dir", ws / "target"]
+    subprocess.run(cargo, cwd=caller.parents[1], check=True)
+    policy.write_text(reviewed(subprocess.check_output([cli, "init"], cwd=root).decode()))
+    before = check(root, 0, "--strict-waivers")
+    expected = [("Fixed", 1), ("One", 1), ("Two", 2), ("bound", 1), ("distinct", 2),
+                ("fixed", 1), ("forward", 1), ("object", 1), ("reverse", 1), ("shared", 1), ("single", 1)]
+    assert sorted((r["key"]["source"].split("::")[-1], r["allowed"])
+                  for r in before["waiver_counts"]) == expected, before["waiver_counts"]
+    assert all(r["observed"] == r["allowed"] for r in before["waiver_counts"])
+    baseline = root / "before.json"
+    baseline.write_text(json.dumps(before))
+    code.write_text(original.replace("single<T:One", "single<T:Two").replace("Next<", "Two<")
+                    .replace("fixed(_: &dyn Fixed)", "fixed(_: &dyn Fixed, _: Input)")
+                    .replace("shared(_: &dyn Diamond)", "shared(_: &dyn Diamond, _: &dyn Diamond)"))
+    caller.write_text(caller.read_text().replace("fixed(&Input)", "fixed(&Input, Input)")
+                      .replace("shared(&Input)", "shared(&Input, &Input)"))
+    subprocess.run(cargo, cwd=caller.parents[1], check=True)
+    after = check(root, 1, "--strict-waivers", "--base", baseline)
+    assert sorted((r["key"]["source"].split("::")[-1], r["observed"], r["allowed"], r["open"])
+                  for r in after["waiver_counts"] if r["open"]) == [
+        (name, 2, 1, 1) for name in ["bound", "fixed", "object", "shared", "single"]]
+    assert len(after["comparison"]["counts"]) == 5
 
 
 def private_bounds(ws, check):
