@@ -306,7 +306,7 @@ All other changes, empty or unavailable diffs, manual dispatches and release qua
 
 For the dual build, run `cargo check -p cratelens --locked` with bootstrap unset. Build `cratelens-driver` with its matched toolchain and a narrowly scoped bootstrap environment. Run the workspace formatting, lint and test jobs with the correct environment per package.
 
-Self-checks run the repository policy with strict waivers in both dev and release. Both executables have exact module ownership and acyclic dependencies. Their policy restricts pure modules, unsafe code, FFI, child processes, path normalization, manifest patches, launcher build scripts and source file sizes. Treat SARIF schema validation and exact fixture outcomes as independent checks.
+Self-checks run the repository policy with strict waivers in both dev and release. Analyze each revision and control once per profile. Retain the JSON, Markdown and SARIF bundle from each repository check and deliberate violation. Check the native compiler, target, profile, checkout revision and outcome before posting a successful summary. Keep failure diagnostics for inspection. Both executables have exact module ownership and acyclic dependencies. Their policy restricts pure modules, unsafe code, FFI, child processes, path normalization, manifest patches, launcher build scripts and source file sizes. Treat SARIF schema validation and exact fixture outcomes as independent checks.
 
 ### Product version promotion
 

@@ -157,6 +157,7 @@ jobs:
       - name: Run self-checks and collect reports
         if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
         env:
+          EXPECTED_HOST: ${{ matrix.host }}
           CRATELENS_REPORT_DIR: ${{ runner.temp }}/cratelens-reports
         run: python tests/stage1_self.py
       - name: Retain native reports
