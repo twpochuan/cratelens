@@ -35,6 +35,15 @@ pub fn check() { batch!(INPUT); }
         for args, n in [("1", 1), ("1,2", 2)]:
             yield f"trace_{label}_{n}", code.replace("INPUT", args), n, "call", False
 
+    for label, body in [
+        ("arm", 'match () { #[cfg(test)] () => println!("{}", $n), #[cfg(not(test))] () => {} }'),
+        ("field", 'struct S { x: u8 } let _ = S { #[cfg(test)] x: dbg!($n), #[cfg(not(test))] x: 2 };'),
+        ("item", '#[cfg(test)] fn inner() { println!("{}", $n); }'),
+    ]:
+        code = trace.replace('#[cfg(test)] println!("trace");', body)
+        for args, n in [("1", 1), ("1,2", 2)]:
+            yield f"trace_{label}_{n}", code.replace("INPUT", args), n, "call", False
+
     for label, statement in [("assert", "assert!($m > 0);"), ("different", "let _ = $m;")]:
         body = trace.replace("println!(\"trace\");", statement)
         body = body.replace("$n:expr),+", "$n:expr, $m:expr);+")
@@ -268,6 +277,35 @@ pub fn check() { let _ = vec![batch!(1, 2)]; }
             args = f"test => {input_call}, not(test) => {input_call}" if two else f"any() => {input_call}"
             yield f"input_{macro}_{int(two)}", body.replace("test => 1, not(test) => 2", args), 1 + two, "call", False
 
+    # No value argument survives in a generic call. An inner type can
+    # also change in one call when a conditional local is compiled.
+    typed = """
+macro_rules! batch { ($($skip:meta => $n:ty),+) => {{
+    $(match true {
+        #[cfg_attr($skip, cfg(feature = "extra"))] true => infra::write::<$n>(),
+        _ => ()
+    };)+
+}}; }
+pub fn check() { batch!(test => u8, not(test) => u16); }
+"""
+    yield "type_arm", typed, 2, "call", "generic"
+    relay = "macro_rules! send { ($t:ty) => { infra::write::<$t>() }; }"
+    forwarded = typed.replace("infra::write::<$n>()", "send!($n)").replace("u16", "u8")
+    yield "type_relay", relay + forwarded, (2, 2, 0), "call", "generic"
+    yield "type_select", macro_controls.SELECT + """
+macro_rules! batch { ($($key:ident => $n:ty),+) => {{
+    $(select!($key, infra::write::<$n>());)+
+}}; }
+pub fn check() { batch!(prod => u8, test => u8); }
+""", 2, "call", "generic"
+    for n, args in [(1, "u8=>u16"), (2, "u8=>u16,u32=>u64")]:
+        yield f"inner_type_{n}", """
+macro_rules! batch { ($($a:ty => $b:ty),+) => {{
+    $(infra::write({ #[cfg(test)] let x: $a = 1; #[cfg(not(test))] let x: $b = 2; x as u8 });)+
+}}; }
+pub fn check() { batch!(INPUT); }
+""".replace("INPUT", args), n, "call", False
+
     receiver = repeated.replace("CALL", "$n.write(1)").replace("=> 1", "=> infra::X").replace("=> 2", "=> infra::X")
     yield "receiver", receiver, 2, "method", False
     yield "method", repeated.replace("CALL", "infra::X.write($n + 1)"), 2, "method", False
@@ -292,7 +330,9 @@ macro_rules! helper { () => { 0 }; }
     targets = []
     for name, body, count, kind, binary in cases():
         declaration = "pub fn write(_: u8, _: u8) {}" if binary else "pub fn write(_: u8) {}"
-        if isinstance(binary, str):
+        if binary == "generic":
+            declaration = "pub fn write<T>() {}"
+        elif isinstance(binary, str):
             declaration = f"pub fn write(_: u8, _: {binary}) {{}}"
         target = "write"
         if kind == "method":
@@ -363,4 +403,41 @@ only_from=[]
     macro_controls.ambiguous(ws, cli, run)
     macro_controls.conditional_routes(ws, cli, run)
     macro_controls.attributed(ws, cli, run)
+    optional_fields(ws, cli, run)
     macro_controls.standard_macros(ws, cli, run)
+
+
+def optional_fields(ws, cli, run):
+    source = ws / "src/lib.rs"
+    config = ws / "cratelens.toml"
+    config.write_text("""version=1
+[[rules.construct]]
+type="macro_waiver::Record"
+only_from=[]
+""", encoding="utf-8")
+    code = """
+pub struct Record { data: u8, #[cfg(test)] trace: u8, #[cfg(test)] extra: u8 }
+macro_rules! relay { ($x:expr, $y:expr) => {
+    Record { data: $x + 1, #[cfg(test)] trace: $y, #[cfg(test)] extra: dbg!($y) }
+}; }
+macro_rules! batch {
+    (legacy $fixed:expr) => { let _ = $fixed; };
+    ($($skip:meta => $x:expr,$y:expr),+) => {{
+    $(#[cfg_attr($skip, cfg(feature="extra"))] relay!($x,$y);)+
+}}; }
+pub fn check() { batch!(INPUT); }
+"""
+    source.write_text(code.replace("INPUT", "any()=>1,2"), encoding="utf-8")
+    config.write_text(run([cli, "init"], ws), encoding="utf-8")
+    check = [cli, "check", "--strict-waivers", "--format", "json"]
+    run(check, ws)
+    separate = code.replace("INPUT", "test=>1,2,not(test)=>3,4")
+    source.write_text(separate, encoding="utf-8")
+    row, = json.loads(run(check, ws, 1))["waiver_counts"]
+    assert (row["observed"], row["allowed"], row["open"]) == (2, 1, 1)
+    # A shared prefix cannot identify which copy kept the test-only fields.
+    prefix = separate.replace("($($skip", "($p:expr; $($skip").replace("relay!($x", "relay!($p")
+    source.write_text(prefix.replace("batch!(", "batch!(1; "), encoding="utf-8")
+    result = json.loads(run(check, ws, 2))
+    assert "conditional macro" in result["coverage"]["gaps"][0]["detail"]
+    assert not run([cli, "init"], ws, 2)

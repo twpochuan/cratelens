@@ -265,7 +265,17 @@ pub fn check() { batch!(any() => empty,0; INPUT); }
     # selector. Reject a draft if its only remaining inputs disagree.
     transparent = outer.replace(SELECT, "macro_rules! select { ($k:ident, $e:expr) => {{ $e }}; }")
     switched = transparent.replace("any() => $v, any() => $w", "test => $v, not(test) => $w")
+    gate = '#[cfg_attr($skip, cfg(feature = "extra"))]'
+    arm = expr.replace(gate + ' send!($v, $w);',
+                       'match true { ' + gate + ' true => send!($v, $w), _ => () };')
+    field = expr.replace(gate + ' send!($v, $w);',
+                         '{ struct S { x: (), ' + gate + ' y: () } let _ = S { x: (), ' +
+                         gate + ' y: send!($v, $w) }; }')
+    computed = "pub fn send(_: u8) {}" + arm.replace("send!($v, $w)", "send($v + dbg!($v))")
     for fixture, initial, changed, count in [
+        (computed, "any() => 1,4", "test => 1,4; not(test) => 2,5", 1),
+        (arm, "any() => 1,4", "test => 1,4; not(test) => 2,5", 1),
+        (field, "any() => 1,4", "test => 1,4; not(test) => 2,5", 1),
         (outer, "prod => 1,4", "prod => 1,4; test => 2,5", 1),
         (selected, "prod => 1,4", "prod => 1,4; test => 2,5", 1),
         (selected.replace("#[$skip]", "#[cfg_attr(all(), $skip)]"),
@@ -349,10 +359,10 @@ pub fn check() { batch!(1,2,u8; 3,4,u16); }
 [[rules.forbid]]
 id="direct"
 from="macro_waiver::a::**"
-to=["macro_waiver::b::**"]
+to=["macro_waiver::b::**", "macro_waiver::a::relay"]
 [[rules.gateway]]
 id="gate"
-targets=["macro_waiver::b::**"]
+targets=["macro_waiver::b::**", "macro_waiver::a::relay"]
 only_from=[]
 [[rules.acyclic]]
 id="modules"
@@ -375,10 +385,18 @@ pub mod b {
 }
 pub mod a {
     pub fn back() {}
+    macro_rules! relay { ($v:expr) => { crate::b::Record { data: $v + 1 } }; }
     macro_rules! batch { ($($skip:meta => $n:ty, $m:expr);+) => {{
         $(
             #[cfg_attr($skip, cfg(feature = "extra"))] let _ = crate::b::push::<$n>();
             #[cfg_attr($skip, cfg(feature = "extra"))] let _ = crate::b::Record { data: $m + 1 };
+            match true {
+                #[cfg_attr($skip, cfg(feature = "extra"))] true => {
+                    let _ = crate::b::Record { data: $m + 1 };
+                    let _ = relay!($m);
+                }
+                _ => ()
+            };
         )+
     }}; }
     pub fn check() { batch!(INPUT); }
@@ -396,12 +414,22 @@ pub mod a {
         assert not result["coverage"]["gaps"]
         rows = result["waiver_counts"]
         assert {c["rule"] for c in rows} == {"direct", "gate", "modules", "owners", "build", "modules.macro_waiver"}, rows
+        assert {c["key"]["kind"] for c in rows if c["rule"] == "direct"} == {"type", "call", "field", "macro"}
+        assert {c["key"]["origin"] for c in rows if c["rule"] == "build"} == {
+            "macro_waiver::a::batch", "macro_waiver::a::relay"
+        }
         for row in rows:
             cycle = row["rule"] in {"modules", "owners"}
             back = row["rule"] == "modules.macro_waiver" or (
                 cycle and row["key"]["source"] == "macro_waiver::b"
             )
-            allowed = 3 if cycle and not back else 1
+            # One push and three pairs of type and field references.
+            if cycle and not back:
+                allowed = 7
+            elif row["key"]["origin"].endswith("::batch") and row["key"]["kind"] in {"construct", "type", "field"}:
+                allowed = 2
+            else:
+                allowed = 1
             expected = 1 if back else n * allowed
             assert (row["observed"], row["allowed"], row["open"]) == (expected, allowed, expected - allowed), row
         if n == 3:

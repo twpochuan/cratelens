@@ -5,7 +5,7 @@ use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::{self as hir, ExprKind, HirId, ItemKind, Node, QPath, UseKind};
 use rustc_middle::ty::{self, TyCtxt, TypeckResults};
 use rustc_span::hygiene::{ExpnId, ExpnKind};
-use rustc_span::{Span, Symbol, kw};
+use rustc_span::{BytePos, Span, Symbol, kw};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
@@ -58,6 +58,7 @@ pub(crate) struct Collector<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     paths: &'a mut WorkspacePaths,
     macros_seen: HashSet<ExpnId>,
+    guarded: HashMap<BytePos, Span>,
     templates: Vec<(usize, HirId, Span)>,
     indexed_modules: HashSet<LocalDefId>,
     prelude_bindings: HashMap<(Symbol, DefId), String>,
@@ -82,6 +83,11 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
                     .segments
                     .iter()
                     .filter(|s| s.ident.name != kw::PathRoot);
+                let prefix = segments
+                    .clone()
+                    .map(|s| s.ident.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("::");
                 let Some(first) = segments.next() else {
                     continue;
                 };
@@ -107,13 +113,6 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
                         .and_then(|c| c.res.opt_def_id())
                 });
                 let Some(module) = module else { continue };
-                let prefix = path
-                    .segments
-                    .iter()
-                    .filter(|s| s.ident.name != kw::PathRoot)
-                    .map(|s| s.ident.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join("::");
                 let children = match module.as_local() {
                     Some(local) => tcx.module_children_local(local),
                     None => tcx.module_children(module),
@@ -134,6 +133,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             paths,
             references: Vec::new(),
             macros_seen: HashSet::new(),
+            guarded: HashMap::new(),
             templates: Vec::new(),
             indexed_modules: HashSet::new(),
             block_imports: HashMap::new(),
@@ -143,11 +143,8 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
     }
 
     pub(crate) fn root_module(&mut self) {
-        self.marker(
-            hir::CRATE_HIR_ID,
-            self.tcx.hir_root_module().spans.inner_span,
-            "module",
-        );
+        let span = self.tcx.hir_root_module().spans.inner_span;
+        self.marker(hir::CRATE_HIR_ID, span, "module");
     }
 
     fn types(&self, id: HirId) -> Option<&'tcx TypeckResults<'tcx>> {
@@ -241,6 +238,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         sites: &mut crate::macro_sites::Expansions,
         member: impl Fn(DefId) -> bool,
     ) -> Vec<Span> {
+        sites.guards(std::mem::take(&mut self.guarded));
         let missing = crate::macro_sites::reconcile(
             self.tcx,
             sites,

@@ -16,7 +16,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 pub(super) struct Templates {
     definitions: HashMap<DefId, Template>,
     pub(super) groups: HashMap<Span, Groups>,
-    annotated: HashMap<BytePos, Span>,
+    pub(super) annotated: HashMap<BytePos, Span>,
 }
 
 impl Templates {
@@ -24,7 +24,6 @@ impl Templates {
         if !span.from_expansion() {
             return;
         }
-        self.annotated.insert(span.lo(), span);
         if let Some(tokens) = tokens {
             let mut inputs = BTreeSet::new();
             collect(
@@ -63,7 +62,7 @@ impl Templates {
 
 #[derive(Default)]
 pub(super) struct Template {
-    repetitions: Vec<Span>,
+    repetitions: Vec<(Span, bool)>,
     inputs: Vec<Span>,
     conditions: Vec<(Span, bool)>,
 }
@@ -90,23 +89,47 @@ impl Template {
     }
 
     fn index(&mut self, definition: &MacroDef) {
-        if definition.macro_rules {
-            self.collect(&definition.body.tokens);
+        if !definition.macro_rules {
+            return;
+        }
+        // Only a top-level semicolon separates macro arms. An unrelated
+        // arm with a fixed prefix should not obscure this arm's inputs.
+        let body = definition.body.tokens.iter().collect::<Vec<_>>();
+        for arm in body.split(|t| matches!(t, TokenTree::Token(t, _) if t.kind == TokenKind::Semi))
+        {
+            let start = self.repetitions.len();
+            let shared = self.collect(arm.iter().copied(), false);
+            if !shared
+                && !definition.body.dspan.entire().from_expansion()
+                && let [
+                    TokenTree::Delimited(..),
+                    TokenTree::Token(arrow, _),
+                    TokenTree::Delimited(..),
+                ] = arm
+                && arrow.kind == TokenKind::FatArrow
+            {
+                for (_, independent) in &mut self.repetitions[start..] {
+                    *independent = true;
+                }
+            }
         }
     }
 
     // The compiler can drop a cfg on an expanded invocation. Index only
     // the start of the annotated token tree, leaving statement boundaries
     // (including blocks without semicolons) to rustc.
-    fn collect(&mut self, tokens: &TokenStream) {
+    fn collect<'a>(&mut self, tokens: impl Iterator<Item = &'a TokenTree>, repeated: bool) -> bool {
+        let mut shared = false;
         let mut previous = None;
         let mut guard = None;
-        for token in tokens.iter() {
+        for token in tokens {
             if previous == Some(TokenKind::Pound)
                 && let TokenTree::Delimited(_, _, Delimiter::Bracket, inner) = token
             {
+                let variable = has_input(inner);
+                shared |= !repeated && variable;
                 if gates(inner) {
-                    *guard.get_or_insert(false) |= has_input(inner);
+                    *guard.get_or_insert(false) |= variable;
                 }
                 previous = None;
                 continue;
@@ -118,13 +141,17 @@ impl Template {
             }
             match token {
                 TokenTree::Delimited(span, _, delimiter, inner) => {
-                    if previous == Some(TokenKind::Dollar) && *delimiter == Delimiter::Parenthesis {
-                        self.repetitions.push(span.entire());
+                    let group =
+                        previous == Some(TokenKind::Dollar) && *delimiter == Delimiter::Parenthesis;
+                    if group {
+                        shared |= repeated;
+                        self.repetitions.push((span.entire(), false));
                     }
-                    self.collect(inner);
+                    shared |= self.collect(inner.iter(), repeated || group);
                     previous = None;
                 }
                 TokenTree::Token(t, _) => {
+                    shared |= !repeated && previous == Some(TokenKind::Dollar);
                     if t.kind == TokenKind::Dollar {
                         self.inputs.push(t.span);
                     }
@@ -132,13 +159,14 @@ impl Template {
                 }
             }
         }
+        shared
     }
 
-    pub(super) fn repetition(&self, span: Span) -> Option<Span> {
+    pub(super) fn repetition(&self, span: Span) -> Option<(Span, bool)> {
         self.repetitions
             .iter()
             .rev()
-            .find(|group| group.contains(span))
+            .find(|(group, _)| group.contains(span))
             .copied()
     }
 

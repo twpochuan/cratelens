@@ -23,6 +23,10 @@ impl Expansions {
         rustc_ast::visit::Visitor::visit_crate(&mut self.templates, krate);
     }
 
+    pub(crate) fn guards(&mut self, spans: HashMap<BytePos, Span>) {
+        self.templates.annotated = spans;
+    }
+
     pub(super) fn invocation(&mut self, span: Span) {
         if span.ctxt().is_root() {
             self.roots.insert(span.lo(), span);
@@ -45,10 +49,19 @@ impl Expansions {
     }
 
     // Only an enclosing repetition can supply the identity of this instance.
-    fn repetition(&mut self, tcx: TyCtxt<'_>, span: Span) -> Option<Span> {
+    fn repetition(&mut self, tcx: TyCtxt<'_>, span: Span) -> Option<(Span, bool)> {
         call_chain(span)
             .take_while(|s| s.from_expansion())
-            .find_map(|site| self.templates.at(tcx, site)?.repetition(site))
+            .find_map(|site| {
+                let template = self.templates.at(tcx, site)?;
+                let (group, independent) = template.repetition(site)?;
+                let info = site.ctxt().outer_expn_data();
+                let local = info.macro_def_id.is_some_and(|id| id.is_local());
+                Some((
+                    group,
+                    independent && local && info.call_site.ctxt().is_root(),
+                ))
+            })
     }
 }
 
@@ -69,7 +82,6 @@ struct Substitutions<'a, 'tcx> {
     roots: &'a BTreeMap<BytePos, Span>,
     projects: bool,
     guarded: Vec<Span>,
-    types: BTreeSet<BytePos>,
     direct: BTreeSet<BytePos>,
     uncertain: BTreeSet<BytePos>,
 }
@@ -80,21 +92,26 @@ impl<'tcx> Visitor<'tcx> for Substitutions<'_, 'tcx> {
         self.tcx
     }
 
-    // A type argument can distinguish two attributed generic calls
-    // without appearing in any value expression.
+    // A generic argument can be the only input to a repeated call.
+    // It follows the same projection rules as a value argument.
     fn visit_ty(&mut self, ty: &'tcx hir::Ty<'tcx, hir::AmbigArg>) {
-        if ty.span.ctxt().is_root() && self.invocation.contains(ty.span) {
-            self.types.insert(ty.span.lo() - self.invocation.lo());
-        } else {
+        if !self.input(ty.hir_id, ty.span) {
             intravisit::walk_ty(self, ty);
         }
     }
 
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
-        let site = expr.span.source_callsite();
-        if !self.invocation.contains(site) || self.invocation.source_equal(site) {
+        if !self.input(expr.hir_id, expr.span) {
             intravisit::walk_expr(self, expr);
-            return;
+        }
+    }
+}
+
+impl Substitutions<'_, '_> {
+    fn input(&mut self, id: HirId, span: Span) -> bool {
+        let site = span.source_callsite();
+        if !self.invocation.contains(site) || self.invocation.source_equal(site) {
+            return false;
         }
         // A nested input macro can select a different expression in each
         // unit or forward a token without preserving any expansion context.
@@ -109,8 +126,8 @@ impl<'tcx> Visitor<'tcx> for Substitutions<'_, 'tcx> {
             })
             .unwrap_or(site);
         let offset = input.lo() - self.invocation.lo();
-        let conditional = std::iter::once(expr.hir_id)
-            .chain(self.tcx.hir_parent_id_iter(expr.hir_id))
+        let conditional = std::iter::once(id)
+            .chain(self.tcx.hir_parent_id_iter(id))
             .take_while(|&node| node != self.call.hir_id)
             .any(|node| {
                 hir::find_attr!(self.tcx.hir_attrs(node), CfgTrace(..) | CfgAttrTrace)
@@ -124,6 +141,7 @@ impl<'tcx> Visitor<'tcx> for Substitutions<'_, 'tcx> {
         } else {
             self.direct.insert(offset);
         }
+        true
     }
 }
 
@@ -141,7 +159,6 @@ impl Expansions {
             roots: &self.roots,
             projects: false,
             guarded: Vec::new(),
-            types: BTreeSet::new(),
             direct: BTreeSet::new(),
             uncertain: BTreeSet::new(),
         };
@@ -162,16 +179,19 @@ impl Expansions {
     }
 
     // The first HIR node emitted by a macro need not use its inputs.
-    // Group its direct calls in this unit only, independently of order.
+    // Group calls and constructions in this unit independently of order.
     pub(crate) fn output(&mut self, tcx: TyCtxt<'_>, id: HirId, kind: &str) {
         let call = match kind {
             "call" => tcx.parent_hir_id(id),
-            "method" => id,
+            "method" | "construct" => id,
             _ => return,
         };
         let hir::Node::Expr(expr) = tcx.hir_node(call) else {
             return;
         };
+        if kind == "construct" && !matches!(expr.kind, hir::ExprKind::Struct(..)) {
+            return;
+        }
         // Transparent macros can forward a whole call at its original span.
         let mut indirect = self
             .nested
@@ -249,13 +269,15 @@ impl Expansions {
         output: Option<ExpnId>,
         hash: &mut DefaultHasher,
     ) -> Option<(BTreeSet<BytePos>, Option<ExpnId>)> {
-        let repetition = self.repetition(tcx, site)?;
+        let (repetition, independent) = self.repetition(tcx, site)?;
         let invocation = site.source_callsite();
         let call = match tcx.hir_node(id) {
             hir::Node::Expr(expr)
                 if matches!(
                     expr.kind,
-                    hir::ExprKind::MethodCall(..) | hir::ExprKind::Call(..)
+                    hir::ExprKind::MethodCall(..)
+                        | hir::ExprKind::Call(..)
+                        | hir::ExprKind::Struct(..)
                 ) =>
             {
                 Some(expr)
@@ -297,7 +319,6 @@ impl Expansions {
                 } else {
                     let mut inputs = self.substitutions(tcx, invocation, expr);
                     inputs.direct.extend(inputs.uncertain);
-                    inputs.direct.extend(inputs.types);
                     let offsets = inputs.direct;
                     self.templates.groups[&key].unique(&offsets)
                 };
@@ -354,10 +375,16 @@ impl Expansions {
             self.outputs.get(&expn).hash(hash);
             enclosing = Some(expn);
         }
-        let inputs = self.substitutions(tcx, invocation, call?);
+        let mut inputs = self.substitutions(tcx, invocation, call?);
         fingerprint(&inputs.direct).hash(hash);
         // An optional argument can only distinguish separate repetitions
         // when some enclosing expansion can select different copies.
+        // At a single repetition depth without a shared prefix, a direct
+        // input already distinguishes iterations. A test-only field can
+        // disappear without changing the surrounding construction.
+        if independent && !inputs.direct.is_empty() {
+            inputs.uncertain.clear();
+        }
         selected.then_some((inputs.uncertain, enclosing))
     }
 }

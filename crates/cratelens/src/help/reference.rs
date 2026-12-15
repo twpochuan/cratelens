@@ -325,7 +325,8 @@ be waived. Review init output for newly added or increased counts.
 When conditional macro evidence conflicts, counts may be lower bounds.
 A check returns INCOMPLETE and init withholds the draft. A forwarding
 macro or a substituted lint can look like a selector. Use a fixed
-attribute or split the calls into separate source sites, then recheck.
+attribute, put the guarded invocation inside a block such as
+#[cfg(test)] { log!(value); } or split the call sites, then recheck.
 
 Conditional repetitions can still look identical across builds if cfg
 removes distinguishing inputs or only nested outputs retain them. Even
