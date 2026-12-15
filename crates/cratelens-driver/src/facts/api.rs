@@ -59,7 +59,13 @@ impl<'tcx> Collector<'_, 'tcx> {
         kind: &'static str,
     ) {
         let mut targets = Vec::new();
-        if let Err(reason) = signature_types(self.tcx, ty, syntax, &mut targets) {
+        if let Err(reason) = signature_types(
+            self.tcx,
+            ty,
+            syntax,
+            kind == "usage_signature",
+            &mut targets,
+        ) {
             self.api_gap
                 .get_or_insert_with(|| format!("{source}: {reason}"));
         }

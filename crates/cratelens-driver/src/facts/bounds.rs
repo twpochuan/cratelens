@@ -166,6 +166,7 @@ pub(super) fn signature_types<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: Ty<'tcx>,
     syntax: Option<&'tcx hir::Ty<'tcx>>,
+    usage_only: bool,
     out: &mut Vec<DefId>,
 ) -> Result<(), &'static str> {
     let mut result = Vec::new();
@@ -212,6 +213,10 @@ pub(super) fn signature_types<'tcx>(
                         && let ty::Tuple(inputs) = tr.args.type_at(0).kind()
                     {
                         inputs.iter().try_for_each(|ty| schedule(ty, syntax))?;
+                    } else if usage_only {
+                        // The reachability graph needs the resolved type set,
+                        // independent of how many inputs were written.
+                        tr.args.types().try_for_each(|ty| schedule(ty, syntax))?;
                     } else {
                         object_arguments(tcx, tr, syntax, &mut status, |ty| schedule(ty, syntax))?;
                     }
@@ -219,8 +224,10 @@ pub(super) fn signature_types<'tcx>(
                         let p = p.skip_binder();
                         let parent = tcx.parent(p.def_id);
                         if tr.def_id != parent {
+                            // The input comes from the supertrait declaration.
+                            // A sibling in the caller cannot supply its syntax.
                             inherited(tcx, tr.def_id, |base| base == parent)
-                                .try_for_each(|ty| schedule(ty, syntax))?;
+                                .try_for_each(|ty| schedule(ty, None))?;
                         }
                         if let Some(ty) = p.term.as_type() {
                             schedule(ty, syntax)?;
@@ -246,18 +253,25 @@ pub(super) fn signature_types<'tcx>(
                     // Opaque bounds carry written inputs even if rustc
                     // has merged their predicates. Never walk the body.
                     parts.skip_current_subtree();
-                    if !opaque.insert(definition) {
-                        continue;
-                    }
+                    let first = opaque.insert(definition);
                     if !definition.is_local() {
+                        if !first {
+                            continue;
+                        }
                         status =
                             Err("opaque bounds lack local syntax for exact public type counts");
                     }
                     for (_, bound) in opaque_bounds(tcx, definition) {
                         match bound {
                             Bound::Type(ty, written) => schedule(ty, written)?,
-                            Bound::Trait(id) => result.push(id),
+                            Bound::Trait(id) if first => result.push(id),
+                            Bound::Trait(_) => {}
                         }
+                    }
+                    // The bound is written once. A repeated alias can
+                    // expose its input and result positions more than once.
+                    if pending.len() > before {
+                        parts.visited.clear();
                     }
                     continue;
                 }

@@ -69,8 +69,9 @@ results count separately, including opaque returns, trait objects
 and function pointers. A tuple is one input, but each callback in
 it has its own inputs and result. In dyn Pair<T, U=T>, writing both
 arguments counts T twice when U is also T. Omitting U counts T once.
-If rustc has erased the distinction, expand aliases locally and put
-the objects in separate parameters. Simplify aliases that expand past
+Ambiguous argument counts can sometimes be resolved by expanding
+aliases locally or separating parameters. Inherited bounds can still
+lack syntax for exact counts. Simplify aliases that expand past
 4096 nested inputs and results per type. Either gap makes the scan
 INCOMPLETE, even for other rules. Rerun before drafting waivers.
 Bounds written only on an enclosing impl are not yet checked.

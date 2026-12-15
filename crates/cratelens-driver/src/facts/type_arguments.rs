@@ -64,7 +64,9 @@ impl Arity<'_> {
 
 impl<'tcx> Visitor<'tcx> for Arity<'tcx> {
     fn visit_path(&mut self, path: &hir::Path<'tcx>, _: hir::HirId) {
-        if let Res::Def(
+        if let Res::SelfTyAlias { alias_to, .. } = path.res {
+            self.source(alias_to);
+        } else if let Res::Def(
             kind @ (DefKind::TyAlias
             | DefKind::Enum
             | DefKind::Union
@@ -149,7 +151,7 @@ pub(super) fn object_arguments<'tcx>(
                     supplied.get_or_insert_with(|| written_count(tcx, object.def_id, syntax));
                 if count.is_none() {
                     *status = Err(
-                        "cannot distinguish implicit trait object arguments. Spell out the trait objects in separate parameters",
+                        "cannot distinguish implicit trait object arguments. Inspect aliases and inherited bounds. See cratelens help public_api_forbid",
                     );
                 }
                 // Without the written arity, retain the guaranteed

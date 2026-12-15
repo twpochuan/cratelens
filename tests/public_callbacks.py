@@ -9,6 +9,7 @@ from review_waivers import reviewed
 
 def verify(ws, cli, check):
     object_defaults(ws / "objects", cli, check)
+    private_bounds(ws / "private", check)
     code = library(ws, "demo")
     caller = library(ws, "client", '[dependencies]\ndemo={path="../demo"}\n')
     root = code.parents[1]
@@ -20,6 +21,8 @@ def verify(ws, cli, check):
     original = """pub struct Input;
 type Extra = u8;
 type Callback = fn(Input,Extra);
+type Shape<T> = (T,u8);
+pub fn shaped() -> Shape<impl Fn(Input)> { ((|_|{}) as fn(Input),0) }
 pub fn call() -> impl Fn(Input) { |_| {} }
 pub fn tuple() -> impl Fn((Input,Input)) { |_| {} }
 pub fn second() -> impl Fn(Input,u8) { |_,_| {} }
@@ -62,7 +65,7 @@ pub fn higher() -> impl for<'a> Fn(&'a Input,&'a Extra)->&'a Extra { |_,v| v }
     policy.write_text(reviewed(draft))
     before = check(root, 0, "--strict-waivers")
     steady = ["tuple", "second", "Pick", "Child", "inherited", "ordinary"]
-    double = ["call", "method", "method", "pair", "gat", "borrowed", "pointer", "nested",
+    double = ["call", "shaped", "method", "method", "pair", "gat", "borrowed", "pointer", "nested",
               "pointers", "options", "objects", "object", "boxed", "alias", "delayed", "inner"]
     triple = ["future", "higher"]
     assert len(before["waiver_counts"]) == len(steady + double + triple)
@@ -70,6 +73,8 @@ pub fn higher() -> impl for<'a> Fn(&'a Input,&'a Extra)->&'a Extra { |_,v| v }
     baseline, current = root / "before.json", root / "after.json"
     baseline.write_text(json.dumps(before))
     code.write_text(original.replace("Extra = u8", "Extra = Input")
+                    .replace("Shape<T> = (T,u8)", "Shape<T> = (T,T)")
+                    .replace("as fn(Input),0", "as fn(Input),(|_|{}) as fn(Input)")
                     .replace("dyn Same<T>", "dyn Same<T,T>")
                     .replace("dyn Same<Input>", "dyn Same<Input,Input>")
                     .replace("dyn Wrapped<Input>", "dyn Wrapped<Input, Option<Input>>")
@@ -77,6 +82,7 @@ pub fn higher() -> impl for<'a> Fn(&'a Input,&'a Extra)->&'a Extra { |_,v| v }
     caller.write_text("""use demo::*;
 fn needs(_: impl Pair<Input,Input>, _: impl Family<Pick<Input>=Input>) {}
 pub async fn client() {
+    let (f,g) = shaped(); f(Input); g(Input);
     pointers((|_|1, |_|2)); options((Some(|_|1), Some(|_|2)));
     objects((Box::new(|_|{}), Box::new(|_|{}))); ordinary((Input,Input));
     object(&()); boxed(Box::new(())); alias(&()); let _ = delayed().await; inner()(&());
@@ -142,11 +148,22 @@ pub struct Known;
 pub fn primitive(_: &peer::Wrap<u8>) {}
 pub fn own(_: &dyn peer::Own<Input>) {}
 impl Pair<Input> for Input {}
+pub trait Parent<T> { type Item; }
+pub trait Child: Parent<Box<dyn Pair<Input,Input>>> {}
+pub trait Other: Parent<Box<dyn Pair<Input>>> {}
+impl Parent<Box<dyn Pair<Input>>> for Input { type Item = u8; }
+impl Child for Input {}
+impl Other for Input {}
 type Local = dyn Pair<Input>;
 type Twice<T> = (T,T);
 type Map<T> = fn(T)->T;
 type Defaulted<T=Box<dyn Pair<Input,Input>>> = (T, &'static Local);
 pub fn combined(_: (&Local,&Local)) {}
+pub struct Holder<T>(pub T);
+impl Holder<Box<dyn Pair<Input,Input>>> {
+    pub fn together(_: (&Local,&Local)) {}
+    pub fn alone(_: &Self) {}
+}
 pub fn twice(_: Twice<&'static dyn Pair<Input>>) {}
 pub fn map(_: Map<&'static dyn Pair<Input>>) {}
 pub fn forwarded(_: peer::Holder<Box<dyn Pair<Input>>>) {}
@@ -158,23 +175,36 @@ pub fn separate() -> impl Fn(&dyn Pair<Input>)->Box<dyn Pair<Input,Input>> { |_|
     before = check(root, 0, "--strict-waivers")
     counts = sorted((r["key"]["source"].split("::")[-1], r["observed"], r["allowed"], r["open"])
                     for r in before["waiver_counts"])
-    assert counts == [("combined", 2, 2, 0), ("explicit", 1, 1, 0), ("forwarded", 1, 1, 0),
-                      ("map", 2, 2, 0), ("own", 1, 1, 0), ("separate", 3, 3, 0), ("twice", 2, 2, 0)], counts
+    assert counts == [
+        ("Child", 2, 2, 0), ("Other", 1, 1, 0), ("alone@[external/peer/lib/peer]", 2, 2, 0),
+        ("combined", 2, 2, 0),
+        ("explicit", 1, 1, 0), ("forwarded", 1, 1, 0), ("map", 2, 2, 0), ("own", 1, 1, 0),
+        ("separate", 3, 3, 0), ("together@[external/peer/lib/peer]", 2, 2, 0), ("twice", 2, 2, 0),
+    ], counts
     baseline = root / "base.json"
     baseline.write_text(json.dumps(before))
     caller.write_text("""use demo::*;
 pub fn client() {
+    Holder::together((&Input,&Input)); Holder::alone(&Holder(Box::new(Input)));
     combined((&Input,&Input)); twice((&Input,&Input)); map(|x| x); forwarded(Box::new(Box::new(Input)));
     explicit((0,&Input)); let _ = separate()(&Input);
 }
 """)
-    foreign = original.replace("&Local,&Local", "&Local,&peer::Explicit<Input>")
-    for source in [original, foreign]:
+    foreign = original.replace("&Local,&Local", "&Local,&peer::Explicit<Input>", 1)
+    # The outer tuple is not the source of the inherited arguments.
+    # Borrowing the sibling's arity could hide a leak or inflate a grant.
+    child = original.replace("&Local,&Local", "&Local,&dyn Child<Item=u8>", 1)
+    other = original.replace("&Local,&Local", "&dyn Pair<Input,Input>,&dyn Other<Item=u8>", 1)
+    mixed = original.replace("together(_: (&Local,&Local)", "together(_: (&Self,&Local)")
+    client = caller.read_text()
+    for source in [original, foreign, child, other, mixed]:
+        if source == mixed:
+            caller.write_text(client.replace("together((&Input,", "together((&Holder(Box::new(Input)),"))
         code.write_text(source)
         subprocess.run(["cargo", "check", "--quiet", "--offline"], cwd=caller.parents[1], check=True)
     partial = foreign.replace("&Local,&peer", "&Known,&peer")
     nested = original + "pub fn extra(_: &peer::Wrap<fn(Input)>) {}"
-    for source in [foreign, original.replace("Defaulted<u8>", "Defaulted"), partial, nested]:
+    for source in [foreign, child, other, mixed, original.replace("Defaulted<u8>", "Defaulted"), partial, nested]:
         code.write_text(source)
         incomplete = check(root, 2, "--strict-waivers", "--base", baseline)
         assert incomplete["verdict"] == "INCOMPLETE"
@@ -189,3 +219,31 @@ pub fn client() {
             assert json.loads(diff) == incomplete["comparison"]
         failed = subprocess.run([cli, "init"], cwd=root, capture_output=True)
         assert failed.returncode == 2 and b"[[waivers]]" not in failed.stdout
+
+
+def private_bounds(ws, check):
+    code = library(ws, "demo")
+    root = code.parents[1]
+    policy = root / "cratelens.toml"
+    api = """version=1
+[[rules.public_api_forbid]]
+id="api"
+crate="demo"
+forbid_types=["demo::Input"]
+include_doc_hidden=true
+"""
+    original = """pub struct Input;
+pub trait Pair<T,U=T> {}
+pub trait Parent<T> {}
+trait Internal: Parent<(&'static dyn Pair<Input>, &'static dyn Pair<Input, Input>)> {}
+fn unused() {}
+"""
+    code.write_text(original)
+    policy.write_text(api)
+    assert not check(root, 0)["coverage"]["gaps"]
+    policy.write_text(api + '[[rules.unreferenced]]\nfrom="demo::unused"\nseverity="error"\n')
+    finding, = check(root, 1)["findings"]
+    assert finding["kind"] == "unreferenced" and finding["paths"]["source"] == "demo::unused"
+    code.write_text(original.replace("trait Internal", "pub trait Internal"))
+    missing = check(root, 2)
+    assert any("implicit trait object" in gap["detail"] for gap in missing["coverage"]["gaps"])
