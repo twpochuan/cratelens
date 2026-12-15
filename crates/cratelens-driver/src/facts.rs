@@ -48,6 +48,8 @@ pub(crate) struct Reference {
     occurrence: (u64, usize),
     #[serde(skip_serializing_if = "Option::is_none")]
     substitution: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    forwarded: Option<(u64, u64)>,
 }
 
 pub(crate) struct Collector<'a, 'tcx> {
@@ -252,7 +254,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         }
         for (index, id, site) in self.templates.drain(..) {
             let r = &mut self.references[index];
-            (r.occurrence.0, r.substitution) = crate::macro_sites::template(
+            (r.occurrence.0, r.substitution, r.forwarded) = crate::macro_sites::template(
                 self.tcx,
                 id,
                 site,
@@ -340,6 +342,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         self.references.push(Reference {
             occurrence: (0, 0),
             substitution: None,
+            forwarded: None,
             source: definition_path(self.tcx, self.source_owner(id)),
             source_module: definition_path(self.tcx, self.tcx.parent_module(id).to_def_id()),
             target,

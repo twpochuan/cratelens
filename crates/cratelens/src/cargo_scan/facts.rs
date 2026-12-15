@@ -246,14 +246,25 @@ pub(super) fn reconcile(
         }
         scan.units.push(label);
     }
+    // Indirect positions are comparable only along matching expansion paths.
+    let mut routes = BTreeMap::<u64, BTreeSet<Option<u64>>>::new();
+    for r in &scan.refs {
+        if r.substitution.is_some() {
+            routes
+                .entry(r.occurrence.0)
+                .or_default()
+                .insert(r.forwarded.map(|(path, _)| path));
+        }
+    }
     // When a template cannot be paired, keep the largest proven local
-    // count. Never add its unmatched and matched observations together.
+    // count. Never add unmatched and matched observations together.
     let mut prior = BTreeMap::new();
     for range in observations {
         let unit = range.start;
         let refs = &mut scan.refs[range];
         for r in refs.iter_mut() {
             let instance = r.substitution.take();
+            let forwarded = r.forwarded.take();
             let template = r.occurrence.0;
             if let Some(label) = ambiguous.get(&template) {
                 // A single observation needs no cross-unit pairing.
@@ -266,7 +277,14 @@ pub(super) fn reconcile(
                     ));
                 }
             } else if let Some(instance) = instance {
-                r.occurrence.0 = instance;
+                // Switching between relay branches inside one macro must
+                // not count that enclosing invocation twice.
+                r.occurrence.0 = match forwarded {
+                    Some((_, full)) if routes.get(&template).is_some_and(|set| set.len() == 1) => {
+                        full
+                    }
+                    _ => instance,
+                };
             }
         }
         refs.sort_unstable();

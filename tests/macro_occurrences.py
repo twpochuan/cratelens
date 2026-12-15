@@ -71,13 +71,13 @@ pub fn check() { let _ = vec![batch!(5; INPUT)]; }
     # The predicate on the nested invocation can disappear before HIR.
     send = "macro_rules! send { ($v:expr) => { infra::write($v + 1) }; }"
     wrapper = send + repeated.replace("{ CALL; }", "send!($n);")
-    yield "nested", wrapper, 2, "call", False
-    yield "guarded", wrapper.replace('cfg_attr($skip, cfg(feature = "extra"))', "cfg($skip)"), 2, "call", False
+    yield "nested", wrapper, (2, 2, 0), "call", False
+    yield "guarded", wrapper.replace('cfg_attr($skip, cfg(feature = "extra"))', "cfg($skip)"), (2, 2, 0), "call", False
     # The attribute around all repetitions cannot identify a single one.
     outer = wrapper.replace("$(#[cfg_attr", "#[cfg_attr(all(), allow(unused))] { $(#[cfg_attr")
     outer = outer.replace("send!($n);)+", "send!($n);)+ }")
-    yield "outer", outer, 2, "call", False
-    yield "outer_off", outer.replace("all()", "any()"), 2, "call", False
+    yield "outer", outer, (2, 2, 0), "call", False
+    yield "outer_off", outer.replace("all()", "any()"), (2, 2, 0), "call", False
     yield "nested_groups", send + """
 macro_rules! batch {
     ($( $($skip:meta => $n:expr),+ );+) => {{
@@ -87,7 +87,7 @@ macro_rules! batch {
     }};
 }
 pub fn check() { batch!(test => 1, not(test) => 2; any() => 3); }
-""", 3, "call", False
+""", (3, 3, 0), "call", False
 
     for name, attr in [("outer_block", ""), ("inner_attr", "#[cfg_attr(all(), allow(unused))]")]:
         block = "{ let x = $a; " + attr + " infra::write($prefix + x); }"
@@ -96,22 +96,41 @@ pub fn check() { batch!(test => 1, not(test) => 2; any() => 3); }
 
     # The macro is one occurrence even when its body emits several
     # statements, or selects a different argument in each compilation.
-    for name, outputs, count in [
-        ("constant_first", "infra::write(0); infra::write($v + 2);", 4),
-        ("constant_last", "infra::write($v + 2); infra::write(0);", 4),
-        ("forward", "relay!($v);", 2),
-        ("shared_pair", "infra::write($v); infra::write($v + 1);", 2),
-        ("shared_switch", "#[cfg(not(test))] infra::write($v); #[cfg(test)] infra::write($w);", 2),
-        ("shared_id", "#[cfg(not(test))] id!(infra::write($v)); #[cfg(test)] id!(infra::write($w));", 2),
-        ("shared_attr", "#[cfg_attr(test, cfg(all()))] infra::write($v);", 1),
-        ("shared_block", "#[cfg_attr(test, cfg(all()))] { infra::write($v); }", 1),
+    # Expected counts are (send invocations, direct writes, relayed writes).
+    for name, outputs, counts in [
+        ("constant_first", "infra::write(0); infra::write($v + 2);", (2, 4, 0)),
+        ("constant_last", "infra::write($v + 2); infra::write(0);", (2, 4, 0)),
+        ("forward", "relay!($v);", (2, 0, 2)),
+        ("unrelated", "#[allow(unused)] let x = 0; relay!($v);", (2, 0, 2)),
+        ("common_prefix", "infra::write($p); relay!($v);", (2, 2, 2)),
+        ("shared_pair", "infra::write($v); infra::write($v + 1);", (1, 2, 0)),
+        ("shared_bridge", "infra::write(0); bridge!($v, $w);", (1, 1, 2)),
+        ("shared_relay", "infra::write(0); #[cfg(not(test))] relay!($v); #[cfg(test)] relay!($w);", (1, 1, 2)),
+        ("shared_direct", "infra::write($v); #[cfg(not(test))] relay!($v); #[cfg(test)] relay!($w);", (1, 1, 2)),
+        ("shared_switch", "#[cfg(not(test))] infra::write($v); #[cfg(test)] infra::write($w);", (1, 2, 0)),
+        ("shared_id", "#[cfg(not(test))] id!(infra::write($v)); #[cfg(test)] id!(infra::write($w));", (1, 2, 0)),
+        ("shared_attr", "#[cfg_attr(test, cfg(all()))] infra::write($v);", (1, 1, 0)),
+        ("shared_block", "#[cfg_attr(test, cfg(all()))] { infra::write($v); }", (1, 1, 0)),
     ]:
         code = """
 macro_rules! relay { ($n:expr) => { infra::write($n + 1) }; }
-macro_rules! send { ($v:expr, $w:expr) => { OUTPUTS }; }
-""" + project.replace("BODY", "send!($a, $b)")
-        args = "any() => 1,4" if name.startswith("shared_") else "test => 1,4; not(test) => 2,5"
-        yield name, code.replace("OUTPUTS", outputs).replace("INPUT", args), count, "call", False
+macro_rules! bridge { ($v:expr, $w:expr) => {
+    #[cfg(not(test))] relay!($v); #[cfg(test)] relay!($w);
+}; }
+macro_rules! send {
+    (unused) => { #[cfg(test)] infra::write(0); };
+    ($p:expr, $v:expr, $w:expr) => { OUTPUTS };
+}
+""" + project.replace("BODY", "send!($prefix, $a, $b)")
+        args = "any() => 1,4" if counts[0] == 1 else "test => 1,4; not(test) => 2,5"
+        yield name, code.replace("OUTPUTS", outputs).replace("INPUT", args), counts, "call", False
+
+    switch = """
+#[cfg(test)] macro_rules! relay { ($a:expr, $b:expr) => { infra::write($a + 1) }; }
+#[cfg(not(test))] macro_rules! relay { ($a:expr, $b:expr) => { infra::write($b + 1) }; }
+macro_rules! send { ($v:expr, $w:expr) => { relay!($v, $w); }; }
+""" + project.replace("BODY", "send!($a, $b)").replace("INPUT", "any() => 1,4")
+    yield "switched_definition", switch, (1, 0, 2), "call", False
 
     for i, value in enumerate(["()", "[]", "(1)", "{1}", "((1))", "(1, 3).0", "[1][0]"]):
         code = project.replace("BODY", "{ infra::write($prefix, $a); }")
@@ -193,15 +212,24 @@ macro_rules! helper { () => { 0 }; }
             target = "X::write"
         source += f"pub mod {name} {{ pub mod infra {{ {declaration} }}\n{body}\n}}\n"
         module = f"macro_waiver::{name}"
-        targets.append(f"{module}::infra::{target}")
-        forwarding = "macro_rules! send " in body
-        if forwarding:
+        destination = f"{module}::infra::{target}"
+        targets.append(destination)
+        if kind == "method":
+            # The selector uses the public path, the key uses the definition.
+            destination = module + "::infra::{impl#0}::write"
+        if isinstance(count, tuple):
             targets.append(f"{module}::send")
         for rule in ["direct", "gate"]:
-            expected[rule, module + "::check", kind] = count
-            if forwarding:
-                calls = 1 if name.startswith("shared_") else 2 if name.startswith("constant_") else count
-                expected[rule, module + "::check", "macro"] = calls
+            caller = module + "::check"
+            if isinstance(count, tuple):
+                calls, direct, relayed = count
+                expected[rule, caller, module + "::send", "macro", module + "::batch"] = calls
+                if direct:
+                    expected[rule, caller, destination, kind, module + "::send"] = direct
+                if relayed:
+                    expected[rule, caller, destination, kind, module + "::relay"] = relayed
+            else:
+                expected[rule, caller, destination, kind, module + "::batch"] = count
 
     (ws / "src/lib.rs").write_text(source, encoding="utf-8")
     config = ws / "cratelens.toml"
@@ -217,19 +245,17 @@ only_from=[]
 ''', encoding="utf-8")
 
     def key(item):
-        return item["rule"], item["key"]["source"], item["key"]["kind"]
+        k = item["key"]
+        return item["rule"], k["source"], k["target"], k["kind"], k["origin"]
 
     def counts(status, limit, *options):
         report = json.loads(run([cli, "check", "--strict-waivers", "--format", "json", *options], ws, status))
         assert not report["coverage"]["gaps"], report
         actual = report["waiver_counts"]
-        assert {key(item) for item in actual} == set(expected) and len(actual) == len(expected), actual
+        assert {key(item) for item in actual} == set(expected), {key(item) for item in actual} ^ set(expected)
+        assert len(actual) == len(expected), len(actual)
         for item in actual:
             n = expected[key(item)]
-            if item["key"]["source"] == "macro_waiver::computed::check":
-                assert item["key"] == {"source": "macro_waiver::computed::check",
-                                       "target": "macro_waiver::computed::infra::write",
-                                       "kind": "call", "origin": "macro_waiver::computed::batch"}, item
             assert (item["observed"], item["allowed"], item["open"]) == (n, min(n, limit), max(0, n - limit)), item
         assert len(report["findings"]) == sum(max(0, n - limit) for n in expected.values()), report
 
@@ -319,6 +345,14 @@ to=["macro_waiver::infra::write"]
 id="gate"
 targets=["macro_waiver::infra::write"]
 only_from=[]
+[[rules.acyclic]]
+id="loops"
+scope="module"
+[[rules.acyclic]]
+id="owners"
+scope="owner"
+[modules.macro_waiver]
+allow_internal={""=[],calls=["infra"],infra=[]}
 ''', encoding="utf-8")
     code = """
 pub mod infra { pub fn write(_: u8) { crate::calls::back(); } }
@@ -353,6 +387,10 @@ pub mod calls {
             assert {c["rule"]: c["observed"] for c in counts if c["rule"] in ("direct", "gate")} == {
                 "direct": 3, "gate": 3
             }, counts
+            for rule in ["loops", "owners"]:
+                assert {c["key"]["source"]: c["observed"] for c in counts if c["rule"] == rule} == {
+                    "macro_waiver::calls": 3, "macro_waiver::infra": 1
+                }, counts
             assert not run([cli, "init"], ws, 2)
         # The other unit does not contain this template. All three calls
         # are visible together and do not need cross-unit pairing.
@@ -363,3 +401,36 @@ pub mod calls {
         assert {c["rule"]: c["observed"] for c in report["waiver_counts"] if c["rule"] in ("direct", "gate")} == {
             "direct": 3, "gate": 3
         }, report
+
+
+def external_cycles(top, cli, run):
+    # Moving an external path dependency or changing its line endings
+    # must not change which cycle witnesses a count-one waiver covers.
+    decisions = []
+    for name, newline in [("first", b"\n"), ("second", b"\r\n")]:
+        parent = top / name
+        app, dep = parent / "app", parent / "dep"
+        for root in [app, dep]:
+            (root / "src").mkdir(parents=True)
+            manifest = f'[package]\nname="{root.name}"\nversion="0.1.0"\nedition="2024"\n'
+            if root == app:
+                manifest += '[dependencies]\ndep={path="../dep"}\n'
+            (root / "Cargo.toml").write_text(manifest, encoding="utf-8")
+        code = b"""#[macro_export]
+macro_rules! batch { () => {{
+    crate::b::write(1);
+    #[cfg(test)] crate::b::write(2);
+}} }
+"""
+        (dep / "src/lib.rs").write_bytes(code.replace(b"\n", newline))
+        (app / "src/lib.rs").write_text("""pub mod a { pub fn run() { dep::batch!(); } pub fn back() {} }
+pub mod b { pub fn write(_: u8) { crate::a::back(); } }
+""", encoding="utf-8")
+        policy = app / "cratelens.toml"
+        policy.write_text('version=1\n[[rules.acyclic]]\nid="loops"\nscope="module"\n', encoding="utf-8")
+        draft = run([cli, "init"], app)
+        assert sorted(w["count"] for w in tomllib.loads(draft)["waivers"]) == [1, 2]
+        policy.write_text(draft.replace("count = 2", "count = 1"), encoding="utf-8")
+        result = json.loads(run([cli, "check", "--strict-waivers", "--format", "json"], app, 1))
+        decisions.append((result["findings"], result["waiver_counts"]))
+    assert decisions[0] == decisions[1], decisions

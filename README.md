@@ -306,7 +306,7 @@ When a check can't cover a required build, it reports `INCOMPLETE` and keeps any
 - **Build time.** Each analysis recompiles selected workspace units. CrateLens reuses dependency builds and caps its cache at 1 GiB between runs. Cargo may execute build scripts and procedural macros.
 - **Toolchain.** The project must compile with the release's pinned compiler. Use `RUSTUP_TOOLCHAIN` or the Action's `toolchain` input to analyze an older project with Rust 1.97.1.
 - **Coverage.** Checks cover the selected builds and rules. Use scenarios for different profiles or features and native runners for OS-specific code. Static analysis cannot follow every runtime call through trait objects or function pointers.
-- **Conditional macro repetitions.** A repetition such as `#[cfg_attr($skip, cfg(feature = "extra"))] write(1);` can lose every distinguishing source position across builds. Both the report and the `init` draft can undercount calls, even with strict waivers. Compare the count with the static calls you expect from the source. If unsure, use separate call sites or leave the finding unwaived.
+- **Conditional macro repetitions.** A repetition such as `#[cfg_attr($skip, cfg(feature = "extra"))] write(1);` can lose every distinguishing source position across builds. The same can happen if only nested macro outputs retain those positions. Both the report and the `init` draft can undercount calls, even with strict waivers. Compare the count with the static calls you expect from the source. If unsure, use separate call sites or leave the finding unwaived.
 
 ## Reference
 

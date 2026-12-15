@@ -321,10 +321,10 @@ When conditional macro evidence conflicts, counts may be lower bounds.
 A check returns INCOMPLETE and init withholds the draft. Split the calls
 into separate source sites to make each one identifiable.
 
-Conditional macro repetitions can look identical across builds when cfg
-removes every distinguishing substitution. Even the unwaived count and
-init draft can be too low. Compare with the static calls you expect from
-the source. If unsure, split the call sites or avoid a waiver."#,
+Conditional repetitions can still look identical across builds if cfg
+removes distinguishing inputs or only nested outputs retain them. Even
+the unwaived count and init draft can be too low. Compare with the static
+calls you expect. If unsure, split the call sites or avoid a waiver."#,
     ),
     (
         "reports",

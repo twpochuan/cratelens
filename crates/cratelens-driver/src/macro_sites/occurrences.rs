@@ -53,6 +53,7 @@ pub(super) fn fingerprint(inputs: &BTreeSet<BytePos>) -> u64 {
 pub(crate) struct Expansions {
     pub(crate) ambiguous: BTreeSet<u64>,
     outputs: HashMap<ExpnId, BTreeSet<BytePos>>,
+    indirect: HashMap<ExpnId, BTreeMap<u64, BTreeSet<BytePos>>>,
     roots: BTreeMap<BytePos, Span>,
     nested: HashMap<SyntaxContext, Vec<Span>>,
     groups: HashMap<Span, Groups>,
@@ -256,44 +257,62 @@ impl Expansions {
         let hir::Node::Expr(expr) = tcx.hir_node(call) else {
             return;
         };
-        // A transparent nested macro can select an entire call while
-        // retaining its original context. It only identifies that call.
-        if self
+        // Transparent macros can forward a whole call at its original span.
+        let mut indirect = self
             .nested
             .get(&expr.span.ctxt())
-            .is_some_and(|sites| sites.iter().any(|site| site.contains(expr.span)))
-        {
-            return;
-        }
+            .is_some_and(|sites| sites.iter().any(|site| site.contains(expr.span)));
+        let mut path = DefaultHasher::new();
         let mut inputs = None;
         for span in call_chain(expr.span).take_while(|s| s.from_expansion()) {
             let expn = span.ctxt().outer_expn();
             if !expn.expn_data().call_site.from_expansion() {
                 break;
             }
-            // Conditions inside a forwarding macro can change the active
-            // output without changing the invocation. Ignore both sides,
-            // including cfg_attr when it contributes no active predicate.
-            if std::iter::once(call)
+            let loc = tcx.sess.source_map().lookup_byte_offset(span.lo());
+            (loc.sf.src_hash, loc.pos).hash(&mut path);
+            indirect |= std::iter::once(call)
                 .chain(tcx.hir_parent_id_iter(call))
                 .any(|node| {
                     hir::find_attr!(tcx.hir_attrs(node), CfgTrace(..) | CfgAttrTrace)
                         && emitted_by(tcx.hir_span_with_body(node), expn)
-                })
-            {
-                break;
-            }
+                });
             let direct = inputs.get_or_insert_with(|| {
                 self.substitutions(tcx, expr.span.source_callsite(), expr)
                     .direct
             });
-            if !direct.is_empty() {
-                self.outputs
+            if direct.is_empty() {
+                break;
+            }
+            let positions = if indirect {
+                self.indirect
                     .entry(expn)
                     .or_default()
-                    .extend(direct.iter().copied());
-            }
+                    .entry(path.finish())
+                    .or_default()
+            } else {
+                self.outputs.entry(expn).or_default()
+            };
+            positions.extend(direct.iter().copied());
+            indirect = true;
         }
+    }
+
+    // An indirect input identifies an invocation only if each unit saw
+    // the same forwarding paths. Keep the direct identity independently.
+    pub(super) fn forwarded(&self, expn: ExpnId, mut hash: DefaultHasher) -> Option<(u64, u64)> {
+        let groups = self.indirect.get(&expn)?;
+        let mut paths = DefaultHasher::new();
+        for path in groups.keys() {
+            path.hash(&mut paths);
+        }
+        groups
+            .values()
+            .flatten()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .hash(&mut hash);
+        Some((paths.finish(), hash.finish()))
     }
 
     pub(super) fn identify(
@@ -303,7 +322,7 @@ impl Expansions {
         site: Span,
         output: Option<ExpnId>,
         hash: &mut DefaultHasher,
-    ) -> Option<BTreeSet<BytePos>> {
+    ) -> Option<(BTreeSet<BytePos>, Option<ExpnId>)> {
         let repetition = self.repetition(tcx, site)?;
         let invocation = site.source_callsite();
         let call = match tcx.hir_node(id) {
@@ -391,6 +410,7 @@ impl Expansions {
         // may then corroborate a count but cannot identify another copy.
         // A constant output can share an expansion with a sibling that
         // retained an argument. Do not cross a local repetition boundary.
+        let mut enclosing = None;
         if let Repetition::Local(range) = repetition
             && let Some(parent) = call_chain(site)
                 .take_while(|s| s.from_expansion())
@@ -398,11 +418,13 @@ impl Expansions {
                     !range.contains(*s) && range.contains(s.ctxt().outer_expn_data().call_site)
                 })
         {
-            self.outputs.get(&parent.ctxt().outer_expn()).hash(hash);
+            let expn = parent.ctxt().outer_expn();
+            self.outputs.get(&expn).hash(hash);
+            enclosing = Some(expn);
         }
         let inputs = self.substitutions(tcx, invocation, call?);
         fingerprint(&inputs.direct).hash(hash);
-        Some(inputs.uncertain)
+        Some((inputs.uncertain, enclosing))
     }
 }
 

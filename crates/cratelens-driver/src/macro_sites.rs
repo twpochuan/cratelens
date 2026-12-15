@@ -104,6 +104,9 @@ fn enclosing_body(tcx: TyCtxt<'_>, span: Span) -> Option<HirId> {
 
 // Distinct cfg branches can share an outer call site. Identify the template
 // spans on the way out, using file offsets rather than session-global IDs.
+// The template, direct identity and optional (route, forwarded identity).
+type Identity = (u64, Option<u64>, Option<(u64, u64)>);
+
 pub(crate) fn template(
     tcx: TyCtxt<'_>,
     id: HirId,
@@ -112,7 +115,7 @@ pub(crate) fn template(
     sites: &mut Expansions,
     paths: &mut WorkspacePaths,
     conditional_sites: &mut BTreeMap<u64, BTreeSet<u64>>,
-) -> (u64, Option<u64>) {
+) -> Identity {
     let template_span = span;
     let output = if is_macro {
         call_chain(tcx.hir_span_with_body(id))
@@ -126,7 +129,7 @@ pub(crate) fn template(
     while !span.ctxt().is_root() {
         if !span.is_dummy() {
             let loc = map.lookup_byte_offset(span.lo());
-            hash_file(paths, &loc.sf.name, &mut hash);
+            hash_file(tcx, paths, span, &loc.sf, &mut hash);
             (loc.pos, span.hi() - span.lo()).hash(&mut hash);
         }
         span = span.ctxt().outer_expn_data().call_site;
@@ -167,7 +170,7 @@ pub(crate) fn template(
         }
     }
     let loc = map.lookup_byte_offset(span.lo());
-    hash_file(paths, &loc.sf.name, &mut hash);
+    hash_file(tcx, paths, span, &loc.sf, &mut hash);
     loc.pos.hash(&mut hash);
     let template = hash.finish();
     let projection = sites.identify(tcx, id, template_span, output, &mut hash);
@@ -185,18 +188,41 @@ pub(crate) fn template(
     if let Some(optional) = optional {
         observe("cfg", optional.finish());
     }
-    if let Some(inputs) = projection {
+    let mut emitter = output;
+    if let Some((inputs, enclosing)) = projection {
+        emitter = enclosing;
         observe("inputs", fingerprint(&inputs));
     }
-    (template, (instance != template).then_some(instance))
+    let substitution = (instance != template).then_some(instance);
+    let forwarded = emitter
+        .filter(|_| substitution.is_some())
+        .and_then(|id| sites.forwarded(id, hash));
+    (template, substitution, forwarded)
 }
 
 // A template is a tie-breaker between sites at the same visible position.
 // Checking out the same sources elsewhere must not change waiver allocation.
-fn hash_file(paths: &mut WorkspacePaths, name: &rustc_span::FileName, hash: &mut DefaultHasher) {
-    if let Some(relative) = paths.workspace_file(name) {
-        relative.replace(std::path::MAIN_SEPARATOR, "/").hash(hash);
+fn hash_file(
+    tcx: TyCtxt<'_>,
+    paths: &mut WorkspacePaths,
+    span: Span,
+    file: &rustc_span::SourceFile,
+    hash: &mut DefaultHasher,
+) {
+    // An imported relative path belongs to the producer's working directory.
+    if file.cnum == rustc_hir::def_id::LOCAL_CRATE
+        && let Some(relative) = paths.workspace_file(&file.name)
+    {
+        (
+            "workspace",
+            relative.replace(std::path::MAIN_SEPARATOR, "/"),
+        )
+            .hash(hash);
+    } else if span.from_expansion()
+        && let Some(def) = span.ctxt().outer_expn_data().macro_def_id
+    {
+        ("macro", crate::symbols::definition_path(tcx, def)).hash(hash);
     } else {
-        name.hash(hash);
+        ("other", file.src_hash).hash(hash);
     }
 }
