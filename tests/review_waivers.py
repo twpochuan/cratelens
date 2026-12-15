@@ -11,21 +11,23 @@ def reviewed(draft):
     result = []
     proposals = False
     count = None
-    for line in draft.splitlines():
-        if line.startswith("# Proposed waivers are inactive."):
-            proposals = True
-        elif proposals:
+    for line in draft.removesuffix("\n").split("\n"):
+        if proposals:
             assert not line or line.startswith("#"), line
             result.append(line[1:].removeprefix(" "))
-        elif line.startswith("# Review before increasing"):
-            count = re.search(r"from (\d+) to (\d+)\.", line).groups()
-        elif count and line == "count = " + count[0]:
-            # The same text can occur inside an unfinished multiline rule ID.
+            continue
+        if line.startswith("#") or (count and line == "count = " + count[0]):
+            # A multiline rule ID can contain both marker and count lines.
             try:
                 tomllib.loads("\n".join([*result, line]))
             except tomllib.TOMLDecodeError:
                 result.append(line)
                 continue
+        if line.startswith("# Proposed waivers are inactive."):
+            proposals = True
+        elif line.startswith("# Review before increasing"):
+            count = re.search(r"from (\d+) to (\d+)\.", line).groups()
+        elif count and line == "count = " + count[0]:
             result.append("count = " + count[1])
             count = None
         else:
@@ -47,10 +49,11 @@ def verify(ws, cli, run):
 
     def proposed(summary="new=1, increases=0"):
         before = cfg.read_bytes()
-        p = subprocess.run([cli, "init"], cwd=ws, capture_output=True, encoding="utf-8", check=True)
-        assert summary in p.stderr and "Review" in p.stdout and cfg.read_bytes() == before, p
-        cfg.write_text(p.stdout, encoding="utf-8")
-        return p.stdout
+        p = subprocess.run([cli, "init"], cwd=ws, capture_output=True, check=True)
+        assert summary.encode() in p.stderr and b"Review" in p.stdout and cfg.read_bytes() == before, p
+        # Capture the same UTF-8 bytes a native redirect saves, including TOML value newlines.
+        cfg.write_bytes(p.stdout)
+        return p.stdout.decode("utf-8")
 
     for source in [policy, policy.replace("version=1", "version=1\nwaivers=[]")]:
         cfg.write_text(source)
@@ -80,18 +83,45 @@ def verify(ws, cli, run):
     retired = run([cli, "init"], ws)
     assert tomllib.loads(retired) == tomllib.loads(reviewed(mixed))
     assert all(f["kind"] == "unused_allow" for f in json.loads(run(command, ws, 1))["findings"])
+    # Even older drafts can have proposal markers inside multiline values.
+    quoted = 'id = """\n# Review before increasing this waiver from 1 to 2.\n# Proposed waivers are inactive.\nend"""\n'
+    assert reviewed(quoted) == quoted
     # Removing all grants must never reset the review requirement.
-    cfg.write_text(policy.replace('id="logic"', r'id="logic\n[[waivers]]\ncount = 1\ncount = 5"'))
+    tricky = ("logic\r\n[[waivers]]\ncount = 1\ncount = 5\n# Proposed waivers are inactive.\n"
+              "# Review before increasing this waiver from 1 to 8. Edit its count if approved.\nend")
+    cfg.write_bytes(policy.replace('"logic"', '"""' + tricky + '"""').encode("utf-8"))
     escaped = proposed()
     assert not tomllib.loads(escaped).get("waivers")
-    assert json.loads(run(command, ws, 1))["verdict"] == "VIOLATION"
-    cfg.write_text(reviewed(escaped), encoding="utf-8")
-    assert json.loads(run(command, ws))["verdict"] == "PASS"
+    unapproved = json.loads(run(command, ws, 1))
+    assert unapproved["rule_ids"] == [tricky] and unapproved["verdict"] == "VIOLATION"
+    cfg.write_bytes(reviewed(escaped).encode("utf-8"))
+    approved = json.loads(run(command, ws))
+    assert approved["rule_ids"] == [tricky] and approved["verdict"] == "PASS"
+    redirected = run([cli, "init"], ws)
+    cfg.write_bytes(redirected.replace("\n", "\r\n").encode("utf-8"))
+    copied = json.loads(run(command, ws))
+    assert copied["policy_snapshot"] == approved["policy_snapshot"]
+    assert copied["waiver_counts"] == approved["waiver_counts"]
+    assert run([cli, "init"], ws) == redirected
+    # Converting just the rule portion must not attach an unrelated CRLF grant.
+    cfg.write_text(policy.replace('"logic"', r'"a\nb"'))
+    draft = reviewed(proposed())
+    wrong = draft.replace(r'rule = "a\nb"', r'rule = "a\r\nb"')
+    assert wrong != draft
+    cfg.write_bytes(wrong.encode())
+    mismatch = json.loads(run(command, ws, 1))
+    first, second = run([cli, "init"], ws).split("[[waivers]]", 1)
+    cfg.write_bytes((first.replace("\n", "\r\n") + "[[waivers]]" + second).encode())
+    after = json.loads(run(command, ws, 1))
+    assert after["waiver_counts"] == mismatch["waiver_counts"] and any(w["open"] for w in after["waiver_counts"])
+    cfg.write_bytes(redirected.encode())
 
     code.write_text(program.replace("blocked();", "blocked(); blocked();"))
     increase = proposed("new=0, increases=1")
     raised, = tomllib.loads(reviewed(increase))["waivers"]
-    assert raised["count"] == 2 and raised["rule"] == "logic\n[[waivers]]\ncount = 1\ncount = 5"
+    assert raised["count"] == 2 and raised["rule"] == tricky, raised
+    assert tomllib.loads(increase)["waivers"][0]["rule"] == tricky
+    assert proposed("new=0, increases=1") == increase
 
     cfg.write_text(accepted + '\n[scenarios.first]\n[scenarios.second]\n')
     shared = proposed("new=0, increases=1")

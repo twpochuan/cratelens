@@ -142,7 +142,8 @@ Example with an unused draft filename
   # After review and saving the approved policy
   cratelens check --config cratelens.toml
 
-In Windows PowerShell 5.1, replace the first command to preserve UTF-8
+The draft escapes newlines in string values to preserve rule IDs. On
+Windows, use this command in PowerShell to preserve the UTF-8 bytes
   cmd /d /c \"cratelens init > cratelens.draft.toml\"
 
 Options

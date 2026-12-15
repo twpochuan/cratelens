@@ -100,8 +100,7 @@ pub(crate) fn draft(
         .transpose()
         .map_err(|e| format!("invalid existing waivers: {e}"))?
         .unwrap_or_default();
-    let mut text =
-        toml::to_string_pretty(&table).map_err(|e| format!("serialize draft policy: {e}"))?;
+    let mut text = draft_toml(&table)?;
     let mut suggestions = BTreeMap::new();
     for w in &new_waivers {
         // A concrete allowance can be shared by several scenario names.
@@ -135,7 +134,7 @@ pub(crate) fn draft(
         );
         for proposed in suggestions.into_values() {
             text.push('\n');
-            // TOML can serialize a single value across several lines.
+            // Keep the entire proposal inactive, including its nested key.
             for line in entry(proposed)?.lines() {
                 text.push_str(if line.is_empty() { "#" } else { "# " });
                 text.push_str(line);
@@ -153,6 +152,66 @@ pub(crate) fn draft(
 }
 
 fn entry(waiver: &Waiver) -> Result<String, String> {
-    toml::to_string_pretty(&BTreeMap::from([("waivers", [waiver])]))
-        .map_err(|e| format!("serialize draft waiver: {e}"))
+    draft_toml(&BTreeMap::from([("waivers", [waiver])]))
+}
+
+// An editor can change line endings in just the part of a draft the user
+// copies. A newline inside a multiline ID could then activate another grant.
+// Only rewrite the serializer's value spans, never the input policy.
+fn draft_toml(value: &impl serde::Serialize) -> Result<String, String> {
+    use toml::de::{DeTable, DeValue};
+    let text = toml::to_string_pretty(value).map_err(|e| e.to_string())?;
+    if !text.contains("\"\"\"") && !text.contains("'''") {
+        return Ok(text);
+    }
+    let document = DeTable::parse(&text).map_err(|e| e.to_string())?;
+    let mut pending: Vec<_> = document.get_ref().values().collect();
+    let mut edits = Vec::new();
+    while let Some(item) = pending.pop() {
+        match item.get_ref() {
+            DeValue::Table(table) => pending.extend(table.values()),
+            DeValue::Array(array) => pending.extend(array.iter()),
+            DeValue::String(s) if s.contains('\n') => {
+                // JSON string escapes are valid in TOML basic strings. TOML
+                // additionally requires DEL to be escaped.
+                let quoted = serde_json::to_string(s.as_ref()).map_err(|e| e.to_string())?;
+                edits.push((item.span(), quoted.replace('\u{7f}', "\\u007f")));
+            }
+            _ => {}
+        }
+    }
+    edits.sort_unstable_by_key(|(span, _)| span.start);
+    let mut result = String::with_capacity(text.len());
+    let mut offset = 0;
+    for (span, replacement) in edits {
+        result.push_str(&text[offset..span.start]);
+        result.push_str(&replacement);
+        offset = span.end;
+    }
+    result.push_str(&text[offset..]);
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editing_line_endings_keeps_scalar_values_distinct() {
+        let id = "first\nsecond";
+        let values = [
+            id.to_owned(),
+            format!("Keep {} intact", toml::Value::String(id.into())),
+            "first\r\nsecond".to_owned(),
+            "first\\nsecond".to_owned(),
+            "\u{1}\n\u{7f}\t\"\\\u{2028}".to_owned(),
+            "'''\n\"\"\"".to_owned(),
+        ];
+        let table = BTreeMap::from([("values", values)]);
+        let text = draft_toml(&table).unwrap().replace('\n', "\r\n");
+        assert_eq!(
+            toml::from_str::<BTreeMap<String, Vec<String>>>(&text).unwrap()["values"],
+            table["values"]
+        );
+    }
 }

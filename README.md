@@ -242,7 +242,7 @@ Without a `cratelens.toml`, a complete check reports `OBSERVED`. You can inspect
 
 **Review waivers before checking the draft.** Published versions through v0.1.3 can add active waivers or increase existing counts. Even `--strict-waivers` can then pass with the violation still present. Check `cratelens init --help` for the behavior of your binary.
 
-Capture the draft in a **new** file. Redirecting into `cratelens.toml` can erase your policy before the command starts. In Windows PowerShell 5.1 use `cmd /d /c "cratelens init > cratelens.draft.toml"` to preserve UTF-8.
+Capture the draft in a **new** file. Redirecting into `cratelens.toml` can erase your policy before the command starts. In PowerShell on Windows use `cmd /d /c "cratelens init > cratelens.draft.toml"` to preserve the UTF-8 bytes. Check multiline rule IDs carefully when copying from older versions.
 
 ```sh
 cratelens init > cratelens.draft.toml
