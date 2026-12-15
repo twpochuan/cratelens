@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
@@ -279,6 +280,150 @@ pub mod external {
     check(ws, rule.replace("app::external::**", "app::external::qualified"), 0)
 
 
+def cycle_sites(ws):
+    (ws / "src").mkdir(parents=True)
+    (ws / "Cargo.toml").write_text('[package]\nname="loops"\nversion="0.1.0"\nedition="2024"\n'
+                                    '[features]\nextra=[]\n')
+    source = ws / "src/lib.rs"
+    policy = ws / "cratelens.toml"
+    shared = """pub mod b {
+    pub fn write(_: u8) { crate::a::back(); }
+}
+pub mod a {
+    pub fn back() {}
+    macro_rules! batch { ($($skip:meta => $n:expr),+) => {{
+        $(#[cfg_attr($skip, cfg(feature = "extra"))] crate::b::write($n + 1);)+
+    }}; }
+    pub fn check() { batch!(any() => 1); }
+}
+"""
+    source.write_text(shared)
+
+    def draft():
+        return subprocess.check_output([CLI, "init"], cwd=ws, text=True)
+
+    def check_sites(status, *extra):
+        run = subprocess.run([CLI, "check", "--strict-waivers", "--format", "json", *extra],
+                             cwd=ws, capture_output=True, text=True)
+        assert run.returncode == status, (run.stdout, run.stderr)
+        return json.loads(run.stdout)
+
+    # A first-use draft counts the shared edge once despite two observations.
+    first = tomllib.loads(draft())["waivers"]
+    assert len(first) == 2 and all(w["count"] == 1 for w in first), first
+    policy.write_text('''version=1
+[[rules.acyclic]]
+id="modules"
+scope="module"
+[[rules.acyclic]]
+id="owners"
+scope="owner"
+[modules.loops]
+allow_internal={""=[],a=["b"],b=[]}
+''')
+    policy.write_text(draft())
+    base = ws / "base"
+    head = ws / "head"
+    assert not check_sites(0, "--report-dir", base)["findings"]
+    for arguments, total in [("test => 1, not(test) => 2", 2), ("any() => 1, test => 2", 2),
+                             ("any() => 1, test => 2, not(test) => 3", 3)]:
+        source.write_text(shared.replace("any() => 1", arguments))
+        report = check_sites(1, "--base", base / "cratelens.json", "--report-dir", head)
+        counts = [c for c in report["waiver_counts"] if c["key"]["kind"] == "cycle"]
+        assert len(counts) == 4 and {c["rule"] for c in counts} == {"owners", "modules"}, counts
+        for c in counts:
+            expected = total if c["key"]["source"] == "loops::a" else 1
+            assert (c["observed"], c["allowed"], c["open"]) == (expected, 1, expected - 1), c
+        assert {f["rule"] for f in report["findings"]} == {"owners", "modules"}, report
+        for field in ["edges", "hops"]:
+            local = []
+            for finding in report["findings"]:
+                rows = finding[field]
+                assert all("last_rank" not in row for row in rows)
+                observed = {row["source"]: row["count"] for row in rows}
+                assert observed["loops::b"] == 1
+                local.append(observed["loops::a"])
+            assert max(local) == (2 if "any()" in arguments else 1)
+            if total == 3:
+                assert set(local) == {2}
+        if total == 3:
+            other = ws / "relocated"
+            shutil.copytree(ws / "src", other / "src")
+            for name in ["Cargo.toml", "cratelens.toml"]:
+                shutil.copy2(ws / name, other)
+            moved = subprocess.run([CLI, "check", "--strict-waivers", "--format", "json"],
+                                   cwd=other, capture_output=True, text=True)
+            assert moved.returncode == 1 and json.loads(moved.stdout)["findings"] == report["findings"], moved
+        proposal = tomllib.loads(draft())["waivers"]
+        assert sorted(w["count"] for w in proposal if w["key"]["kind"] == "cycle") == [1, 1, total, total]
+        offline = subprocess.check_output([CLI, "diff", base / "cratelens.json", head / "cratelens.json",
+                                           "--format", "json"], cwd=ws)
+        sarif, = json.loads((head / "cratelens.sarif").read_bytes())["runs"]
+        assert sarif["properties"]["comparison"] == json.loads(offline) == report["comparison"]
+
+    # Each direction is present, but the two are never in the same unit.
+    source.write_text(shared.replace("any() => 1", "test => 1").replace("crate::a::back();", "#[cfg(test)] crate::a::back();"))
+    policy.unlink()
+    assert not tomllib.loads(draft()).get("waivers")
+
+    # Only the test unit is cyclic. An earlier, noncyclic A -> B must not
+    # consume the first rank of the actual cyclic site.
+    source.write_text(shared.replace("any() => 1", "test => 1, not(test) => 2")
+                      .replace("crate::a::back();", "#[cfg(test)] crate::a::back();"))
+    assert [w["count"] for w in tomllib.loads(draft())["waivers"]] == [1, 1]
+
+    # An unwaived shared site must keep both of its actual witnesses visible.
+    source.write_text("""pub mod a {
+    pub fn check() { crate::b::write(); }
+    pub fn back() {}
+}
+pub mod b {
+    pub fn write() {
+        #[cfg(not(test))] crate::a::back();
+        #[cfg(test)] crate::c::forward();
+    }
+}
+pub mod c { pub fn forward() { crate::a::back(); } }
+""")
+    policy.write_text('version=1\n[[rules.acyclic]]\nid="loops"\nscope="module"\n'
+                      '[scenarios.dev]\nprofile="dev"\n[scenarios.release]\nprofile="release"\n')
+    header, *entries = draft().split("[[waivers]]")
+    assert len(entries) == 8
+    policy.write_text(header + "".join("[[waivers]]" + e for e in entries
+                                     if 'source = "loops::a"' not in e or 'scenario = "release"' in e))
+    report = check_sites(1)
+    open_site, = [c for c in report["waiver_counts"] if c["open"]]
+    assert open_site["scenario"] == "dev" and open_site["observed"] == open_site["open"] == 1
+    assert sorted((f["scenario"], len(f["hops"])) for f in report["findings"]) == [("dev", 2), ("dev", 3)]
+
+    # An exported macro is non-local in its consumer, even inside one workspace.
+    (ws / "producer/src").mkdir(parents=True)
+    (ws / "producer/Cargo.toml").write_text('[package]\nname="producer"\nversion="0.1.0"\nedition="2024"\n')
+    manifest = ws / "Cargo.toml"
+    manifest.write_text(manifest.read_text() + '[dependencies]\nproducer={path="producer"}\n'
+                        '[workspace]\nmembers=["producer"]\n')
+    (ws / "producer/src/lib.rs").write_text("""#[macro_export]
+macro_rules! batch { ($($skip:meta => $n:expr),+) => {{
+    $(#[cfg_attr($skip, cfg(feature = "extra"))] crate::b::write($n + 1);)+
+}}; }
+""")
+    policy.write_text('version=1\n[[rules.acyclic]]\nid="loops"\nscope="module"\n'
+                      '[[rules.forbid]]\nid="direct"\nfrom="loops::a::check"\nto=["loops::b::write"]\n'
+                      '[[rules.gateway]]\nid="gate"\ntargets=["loops::b::write"]\nonly_from=[]\n')
+    consumer = """pub mod b { pub fn write(_: u8) { crate::a::back(); } }
+pub mod a { pub fn back() {} pub fn check() { producer::batch!(any() => 1); } }
+"""
+    source.write_text(consumer)
+    policy.write_text(draft())
+    assert not check_sites(0)["findings"]
+    source.write_text(consumer.replace("any() => 1", "test => 1, not(test) => 2"))
+    report = check_sites(1)
+    changed = [c for c in report["waiver_counts"] if c["open"]]
+    assert {c["rule"] for c in changed} == {"loops", "direct", "gate"}, changed
+    assert all((c["observed"], c["allowed"], c["open"]) == (2, 1, 1) for c in changed)
+    assert sorted(w["count"] for w in tomllib.loads(draft())["waivers"]) == [1, 2, 2, 2]
+
+
 def main():
     if "RUSTUP_TOOLCHAIN" not in os.environ:
         os.environ["RUSTUP_TOOLCHAIN"] = subprocess.check_output(
@@ -289,6 +434,7 @@ def main():
         shutil.copytree(ROOT / "tests/corpus/boundaries", ws)
         qualification(ws)
         cross_crate_facades(ws)
+        cycle_sites(Path(tmp) / "cycles")
     print(
         "Native ownership, compatible cycles, gateway, construction and API controls passed."
     )

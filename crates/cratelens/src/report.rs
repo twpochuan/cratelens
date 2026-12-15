@@ -29,6 +29,10 @@ pub(crate) struct Hop {
     pub target: String,
     pub count: usize,
     pub location: Location,
+    // Highest one-based site rank in the union of cyclic observations of
+    // this edge. The displayed count remains local to the witness.
+    #[serde(skip)]
+    pub last_rank: usize,
 }
 
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]

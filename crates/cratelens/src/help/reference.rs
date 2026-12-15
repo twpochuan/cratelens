@@ -307,8 +307,9 @@ scenario and key must be unique together. Line numbers are display only.
 A replacement with the same identity can consume the allowance. Two static
 calls with that key yield observed=2 allowed=1 open=1. Another key or build
 needs its own review. A single expression such as Command::new("echo") can
-produce separate type and call keys. Cycles count underlying edges beyond
-the shown hops.
+produce separate type and call keys. Cycle hops and edges count sites in
+each reported cycle group. The waiver count includes each distinct site
+on that edge once across all cyclic groups in the scenario.
 
 Run 'cratelens check --strict-waivers'. With complete applicable evidence,
 unused_allow now fails. After a fix reduce count or delete the entry at

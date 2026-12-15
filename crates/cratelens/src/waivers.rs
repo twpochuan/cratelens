@@ -74,7 +74,7 @@ fn occurrences(f: &Finding) -> Vec<(EvidenceKey, usize)> {
     } else {
         f.edges
             .iter()
-            .map(|e| (key(f, &e.source, &e.target), e.count))
+            .map(|e| (key(f, &e.source, &e.target), e.last_rank))
             .collect()
     }
 }
@@ -90,7 +90,14 @@ fn observed(findings: &[Finding]) -> Counts {
     let mut counts = Counts::new();
     for f in findings.iter().filter(|f| waivable(f)) {
         for (k, n) in occurrences(f) {
-            *counts.entry((f.rule.clone(), k)).or_default() += n;
+            let total = counts.entry((f.rule.clone(), k)).or_default();
+            // Cycle witnesses can overlap. Their ranks share a single
+            // contiguous range, so its maximum counts the union exactly.
+            if f.edges.is_empty() {
+                *total += n;
+            } else {
+                *total = (*total).max(n);
+            }
         }
     }
     counts
@@ -201,7 +208,11 @@ pub(crate) fn apply(
         for (k, n) in occurrences(f) {
             let balance = remaining.entry((f.rule.clone(), k)).or_default();
             open |= n > *balance;
-            *balance = balance.saturating_sub(n);
+            // Every cycle containing an uncovered site needs its witness.
+            // Compare its highest rank with the original allowance.
+            if f.edges.is_empty() {
+                *balance = balance.saturating_sub(n);
+            }
         }
         open
     });
@@ -297,6 +308,7 @@ mod tests {
             target: t.into(),
             location: line(2),
             count: n,
+            last_rank: n,
         };
         let mut f = hit("shown cycle", 2);
         f.kind = "cycle".into();
@@ -322,8 +334,57 @@ mod tests {
             .is_empty()
         );
         f.edges[0].count = 2;
+        f.edges[0].last_rank = 2;
         let r = apply(&w, "dev", |_| true, false, &ExcludedTargets::new(), vec![f]);
         assert_eq!(r.findings.len(), 1);
         assert_eq!(r.counts.iter().map(|k| k.open).sum::<usize>(), 1);
+    }
+
+    #[test]
+    fn overlapping_cycle_witnesses_share_a_single_site_budget() {
+        // The first witness has x,y and the second has y,z in source order.
+        let witness = |n| Finding {
+            kind: "cycle".into(),
+            edges: vec![Hop {
+                source: "a".into(),
+                target: "b".into(),
+                location: line(n - 1),
+                count: 2,
+                last_rank: n,
+            }],
+            ..hit("cycle", n - 1)
+        };
+        for input in [vec![witness(2), witness(3)], vec![witness(3), witness(2)]] {
+            let mut proposal = draft(&input, "dev");
+            assert_eq!(proposal.len(), 1);
+            assert_eq!(proposal[0].count, 3);
+            for (budget, expected) in [(0, 2), (1, 2), (2, 1), (3, 0), (4, 0)] {
+                proposal[0].count = budget;
+                let result = apply(
+                    if budget == 0 { &[] } else { &proposal },
+                    "dev",
+                    |_| true,
+                    true,
+                    &ExcludedTargets::new(),
+                    input.clone(),
+                );
+                let count = &result.counts[0];
+                assert_eq!(
+                    (count.observed, count.allowed, count.open),
+                    (3, budget, 3usize.saturating_sub(budget))
+                );
+                assert_eq!(
+                    result.findings.iter().filter(|f| f.kind == "cycle").count(),
+                    expected
+                );
+                if budget == 2 {
+                    assert_eq!(result.findings[0].location, Some(line(2)));
+                }
+                if budget == 4 {
+                    assert_eq!(result.findings[0].kind, "unused_allow");
+                    assert_eq!(result.findings[0].severity, Severity::Error);
+                }
+            }
+        }
     }
 }

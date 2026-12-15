@@ -258,6 +258,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
                 site,
                 r.kind == "macro",
                 sites,
+                self.paths,
                 &mut self.conditional_sites,
             );
         }

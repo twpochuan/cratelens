@@ -1,5 +1,6 @@
 mod occurrences;
 
+use crate::workspace_paths::WorkspacePaths;
 pub(crate) use occurrences::Expansions;
 use occurrences::{call_chain, emitted_by, fingerprint};
 use rustc_hir::{self as hir, HirId, def_id::DefId};
@@ -109,6 +110,7 @@ pub(crate) fn template(
     mut span: Span,
     is_macro: bool,
     sites: &mut Expansions,
+    paths: &mut WorkspacePaths,
     conditional_sites: &mut BTreeMap<u64, BTreeSet<u64>>,
 ) -> (u64, Option<u64>) {
     let template_span = span;
@@ -124,7 +126,8 @@ pub(crate) fn template(
     while !span.ctxt().is_root() {
         if !span.is_dummy() {
             let loc = map.lookup_byte_offset(span.lo());
-            (&loc.sf.name, loc.pos, span.hi() - span.lo()).hash(&mut hash);
+            hash_file(paths, &loc.sf.name, &mut hash);
+            (loc.pos, span.hi() - span.lo()).hash(&mut hash);
         }
         span = span.ctxt().outer_expn_data().call_site;
     }
@@ -164,7 +167,8 @@ pub(crate) fn template(
         }
     }
     let loc = map.lookup_byte_offset(span.lo());
-    (&loc.sf.name, loc.pos).hash(&mut hash);
+    hash_file(paths, &loc.sf.name, &mut hash);
+    loc.pos.hash(&mut hash);
     let template = hash.finish();
     let projection = sites.identify(tcx, id, template_span, output, &mut hash);
     let instance = hash.finish();
@@ -185,4 +189,14 @@ pub(crate) fn template(
         observe("inputs", fingerprint(&inputs));
     }
     (template, (instance != template).then_some(instance))
+}
+
+// A template is a tie-breaker between sites at the same visible position.
+// Checking out the same sources elsewhere must not change waiver allocation.
+fn hash_file(paths: &mut WorkspacePaths, name: &rustc_span::FileName, hash: &mut DefaultHasher) {
+    if let Some(relative) = paths.workspace_file(name) {
+        relative.replace(std::path::MAIN_SEPARATOR, "/").hash(hash);
+    } else {
+        name.hash(hash);
+    }
 }
