@@ -1,30 +1,88 @@
 """Exercise optional Action inputs at the installer and native command boundary."""
-import importlib.util
+import json
 import os
 from pathlib import Path
+import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-SPEC = importlib.util.spec_from_file_location("install", Path(__file__).resolve().parents[1] / "tools/install.py")
-install = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(install)
+import delivery
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import install
 
 
 class ActionInputs(unittest.TestCase):
-    def invoke(self, command, **inputs):
+    def invoke(self, command, *, value="PASS", damage=None, change=None, status=0, expected=None, **inputs):
         with tempfile.TemporaryDirectory() as folder:
             env = {"CL_COMMAND": command, "CL_WORKDIR": folder, "CL_FORMAT": "json",
                    "CL_TAG": "v0.1.0", "RUNNER_TEMP": folder, **inputs}
             manifest = {"toolchain": "test-pin", "rustc_commit": "test-commit", "target": "test-host"}
-            ok = subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"")
+            output, summary = Path(folder) / "output", Path(folder) / "summary"
+            env.update(GITHUB_STEP_SUMMARY=str(summary), GITHUB_OUTPUT=str(output))
+            reports = Path(folder) / "reports"
+            stdout = b"offline" if command == "diff" else b""
+            if command == "check":
+                contents = delivery.bundle(value, base=env.get("CL_BASE_SHA"))
+                doc = contents[0]
+                if env.get("CL_SCENARIO"):
+                    for name in re.split(r"[,\n]", env["CL_SCENARIO"]):
+                        if name.strip():
+                            doc["scenarios"][name.strip()] = {k: doc[k] for k in
+                                ("execution", "exit_code", "verdict", "configuration_errors", "coverage")}
+                    doc["execution"] = {"checked_sha": None}
+                if change:
+                    change(doc)
+                delivery.save(reports, contents)
+                stdout = json.dumps(contents[0]).encode()
+                if damage:
+                    damage(reports)
+            ok = subprocess.CompletedProcess([], status, stdout=stdout, stderr=b"")
             with patch.dict(os.environ, env, clear=True), \
                  patch.object(install, "install", return_value=(Path(folder), manifest)), \
+                 patch("sys.stdout") as log, patch("sys.stderr"), \
                  patch("subprocess.run", return_value=ok) as run, \
                  patch("subprocess.check_output", return_value="commit-hash: other"):
-                self.assertEqual(install.main(), 0)
+                code = status if expected is None else expected
+                self.assertEqual(install.main(), code)
+                recorded = output.read_text(encoding="utf-8")
+                self.assertIn(f"exit-code={code}", recorded)
+                if command == "check" and expected is None:
+                    self.assertIn(f"report-dir={reports}", recorded)
+                    self.assertIn(f"## CrateLens {value}", summary.read_text(encoding="utf-8"))
+                    log.buffer.write.assert_called_once_with(stdout)
+                else:
+                    self.assertNotIn("report-dir=", recorded)
+                    if command == "check":
+                        self.assertNotIn("PASS", summary.read_text(encoding="utf-8"))
+                        log.buffer.write.assert_not_called()
                 return run.call_args.args[0][1:], run.call_args.kwargs["env"]
+
+    def test_wrong_named_status_or_scope_cannot_authorize_a_pass(self):
+        for field, value in (("exit_code", False), ("verdict", "OBSERVED"), ("exit_code", 2)):
+            def alter(doc):
+                doc["scenarios"]["dev"][field] = value
+            self.invoke("check", CL_SCENARIO="dev", change=alter, expected=2)
+        self.invoke("check", CL_SCENARIO="dev,release", change=lambda d: d["scenarios"].pop("release"), expected=2)
+        self.invoke("check", CL_BASE="missing", expected=2)
+        self.invoke("check", CL_BASE="base", CL_BASE_SHA="expected",
+                    change=lambda d: d["comparison"].update(base_sha="other"), expected=2)
+
+    def test_delivery_requires_complete_and_consistent_current_reports(self):
+        for verdict, code in (("PASS", 0), ("OBSERVED", 0), ("VIOLATION", 1),
+                              ("INCOMPLETE", 2), ("CONFIG_ERROR", 3)):
+            self.invoke("check", value=verdict, status=code)
+        for ext in ("json", "sarif", "md"):
+            self.invoke("check", damage=lambda p: (p / f"cratelens.{ext}").unlink(), expected=2)
+        self.invoke("check", status=2, expected=2)
+        self.invoke("check", status=3, expected=3)
+        self.invoke("check", value="OBSERVED", CL_CONFIG="cratelens.toml", expected=2)
+        self.invoke("check", damage=lambda p: (p / "cratelens.md").write_text("stale"), expected=2)
+        self.invoke("check", damage=lambda p: (p / "cratelens.json").write_bytes(b"{}"), expected=2)
+        self.invoke("check", damage=lambda p: delivery.save(p, delivery.bundle("PASS", "other")), expected=2)
 
     def test_invalid_strict_value_fails_before_any_download(self):
         for value in ("TRUE", "yes", "1", ""):

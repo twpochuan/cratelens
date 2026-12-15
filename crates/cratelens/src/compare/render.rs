@@ -236,6 +236,17 @@ pub(crate) fn summary(v: &Value, markdown: bool, notice: Option<&str>) -> String
     if let Some(notice) = notice {
         writeln!(out, "{notice}\n").unwrap();
     }
+    if matches!(
+        v["base_verdict"].as_str(),
+        Some("CONFIG_ERROR" | "INCOMPLETE")
+    ) {
+        out.push_str(
+            "The baseline check failed. The current verdict cannot establish an improvement.\n\n",
+        );
+    }
+    if v["initial_adoption"] == true {
+        out.push_str("Initial policy adoption. No gated baseline is available.\n\n");
+    }
     if v["base_analyzer_version"].is_string()
         && v["analyzer_version"].is_string()
         && v["base_analyzer_version"] != v["analyzer_version"]
@@ -289,9 +300,6 @@ pub(crate) fn summary(v: &Value, markdown: bool, notice: Option<&str>) -> String
         writeln!(out, "Evidence keys with more open findings: {more}.\n").unwrap();
     }
     let details = diagnostics(&mut out, v, markdown);
-    if v["initial_adoption"] == true {
-        out.push_str("Initial policy adoption.\n\n");
-    }
     if v["policy_history_complete"] == false {
         out.push_str("Full policy history is unavailable for this comparison.\n\n");
     }

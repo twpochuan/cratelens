@@ -48,3 +48,13 @@ class DocumentationTests(unittest.TestCase):
         for wrong in (spec.replace("--report-dir", "--report-directory"), spec.replace("[--base FILE]", "")):
             with self.assertRaisesRegex(ValueError, "flags differ"):
                 docs["check_flags"](wrong, help_text)
+
+    def test_waiver_example_rejects_an_increase(self):
+        page = Path(__file__).resolve().parents[1] / "docs/CHECKING.md"
+        sample = "```python\npass\n```\n" + page.read_text(encoding="utf-8")
+        guide = self.root / "docs/CHECKING.md"
+        guide.write_text(sample, encoding="utf-8")
+        docs["check_allowances"](self.root)
+        guide.write_text(sample.replace('after["count"] >', 'after["count"] <'), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "accepted an increased allowance"):
+            docs["check_allowances"](self.root)

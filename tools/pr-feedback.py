@@ -9,6 +9,8 @@ import sys
 from urllib.parse import unquote
 from zipfile import ZipFile
 
+import report_bundle
+
 
 def api(path, data=None, method=None, binary=False):
     command = ["gh", "api", path]
@@ -67,11 +69,11 @@ def publish(repo, run, event_pr, request=api):
     raw = request(f"{prefix}/actions/artifacts/{int(artifacts[0]['id'])}/zip", binary=True)
     head, markdown, sarif = report_files(raw)
     diff = head.get("comparison") or {}
-    invocation = sarif["runs"][0]["invocations"][0]
-    if (head["execution"]["checked_sha"] != pr["head"]["sha"] or diff.get("base_sha") != pr["base"]["sha"]
-            or diff.get("head_sha") != pr["head"]["sha"] or invocation["exitCode"] != head["exit_code"]
-            or sarif["runs"][0]["properties"]["verdict"] != head["verdict"]):
-        raise ValueError("Review reports disagree with the pull request identities or verdict")
+    report_bundle.verify(head, markdown, sarif, head["exit_code"], require_policy=True)
+    if head["execution"]["checked_sha"] != pr["head"]["sha"] or diff.get("base_sha") != pr["base"]["sha"]:
+        raise ValueError("Review reports disagree with the pull request identities")
+    if head["exit_code"] == 0 and run.get("conclusion") != "success":
+        return "No passing feedback for an unsuccessful source workflow. See the original run."
     url = f"https://github.com/{repo}/actions/runs/{run_id}"
     # Treat artifact text as plain text when a privileged identity posts it.
     # Never turn a recovery command into a different command by cutting off flags.

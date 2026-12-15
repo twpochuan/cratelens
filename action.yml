@@ -44,7 +44,7 @@ outputs:
     description: Directory containing the installed executables.
     value: ${{ steps.run.outputs.bin }}
   report-dir:
-    description: Directory containing JSON, Markdown and SARIF from check.
+    description: Directory with a verified JSON, Markdown and SARIF bundle from check, including completed failures.
     value: ${{ steps.run.outputs.report-dir }}
   exit-code:
     description: CrateLens exit code.

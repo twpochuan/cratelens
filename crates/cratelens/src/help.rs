@@ -100,7 +100,9 @@ Exit codes and next steps
 For automation, read verdict and gating in JSON. A policy with no rules
 can still pass. Check rule_ids for the rules you expect. Inspect findings,
 coverage.gaps and configuration_errors. Check the process exit code and
-stdout before using saved reports. A write can fail after analysis.
+stdout before using saved reports. If a report write fails, discard the
+whole directory, correct the path or permissions and rerun in a fresh
+directory. The failure replaces any inline comparison on stdout.
 
 See 'cratelens help scenarios' for named builds, 'cratelens help waivers'
 for counted exceptions and 'cratelens help reports' for JSON fields.
@@ -163,10 +165,13 @@ const DIFF: &str = "Compare two saved check reports offline. No workspace or com
 Usage: cratelens diff BASE.json HEAD.json [--format markdown|json]
 
 Use the earlier JSON report first. Review policy, waiver and coverage
-changes. Neither --base nor --strict-waivers rejects a newly granted
-allowance. To forbid increases, require complete policy history and
-compare each waivers row's before and after count (missing means zero).
-Review an initial adoption separately. Protect the baseline and the policy.
+changes. An unchanged scope can still omit required builds. Check each
+report for its selection, warnings and existing allowances. Neither --base
+nor --strict-waivers fails solely because an allowance was added. Strict
+mode still rejects unused amounts when coverage is complete.
+To forbid increases, require complete policy history and compare each
+waivers row's before and after count (missing means zero). Review scenario
+changes and initial adoption separately. Protect the baseline and policy.
 A lower count marked coverage_changed cannot confirm a fix.
 Even evidence_changed can mean a call moved behind an inactive cfg.
 Inspect that edit and rerun the relevant builds with the same policy.

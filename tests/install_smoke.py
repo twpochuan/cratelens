@@ -1,6 +1,5 @@
 """Exercise the consumer-facing distribution using only a fixture, action and native archives."""
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -19,10 +18,8 @@ def fixture(path):
 
 def verify_damage(damaged, name):
     # Prove that the installer rejected the digest before creating a destination.
-    script = Path("kit/tools/install.py")
-    spec = importlib.util.spec_from_file_location("candidate_installer", script)
-    installer = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(installer)
+    sys.path.insert(0, str(Path("kit/tools").resolve()))
+    import install as installer
     with tempfile.TemporaryDirectory() as empty:
         try:
             installer.install(name.split("-")[1], damaged.as_uri(), empty)

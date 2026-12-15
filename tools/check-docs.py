@@ -87,6 +87,28 @@ def check_help(root):
     check_flags((root / "docs/REQUIREMENTS.md").read_text(encoding="utf-8"), help_text)
 
 
+def allowance_guard(root):
+    page = (root / "docs/CHECKING.md").read_text(encoding="utf-8")
+    sample, = (s for s in page.split("```python\n")[1:] if s.startswith("def require_no_increase("))
+    example = {}
+    exec(sample.split("\n```")[0], example)
+    return example["require_no_increase"]
+
+
+def check_allowances(root):
+    guard = allowance_guard(root)
+    change = {"id": "sample", "before": {"count": 1}, "after": {"count": 1}}
+    pair = {"base_verdict": "VIOLATION", "verdict": "PASS", "policy_history_complete": True,
+            "initial_adoption": False, "waivers": [change]}
+    guard(pair)
+    change["after"]["count"] = 2
+    try:
+        guard(pair)
+    except ValueError:
+        return
+    raise ValueError("docs/CHECKING.md: example accepted an increased allowance")
+
+
 def check_example(root):
     """Run the dependency-free example with the runner's installed stable compiler."""
     page = (root / "README.md").read_text(encoding="utf-8")
@@ -107,5 +129,6 @@ if __name__ == "__main__":
         if "--example" in sys.argv:
             check_help(Path.cwd())
             check_example(Path.cwd())
+            check_allowances(Path.cwd())
     except ValueError as error:
         raise SystemExit(str(error))

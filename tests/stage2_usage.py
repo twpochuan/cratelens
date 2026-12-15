@@ -127,7 +127,7 @@ to = ["internal::cross_crate"]
     # Only current, coherent runs with evidence of usage checks may
     # distinguish a usage-only gap from lost direct evidence.
     for mutation in ["old", "legacy", "absent", "other", "empty", "no-roots", "no-cfg",
-                     "compiler", "configuration", "scenario"]:
+                     "compiler", "configuration", "scenario", "no-inputs"]:
         copy_of_run = copy.deepcopy(subset)
         run = copy_of_run["scenarios"]["default"]
         assert run["coverage"]["usage_only_gap"]
@@ -145,6 +145,8 @@ to = ["internal::cross_crate"]
             del run["execution"]["usage_roots"]
         elif mutation == "no-cfg":
             run["execution"]["unit_cfg"] = {}
+        elif mutation == "no-inputs":
+            run["execution"]["inputs"] = []
         elif mutation == "scenario":
             run["execution"]["scenario"] = " "
         else:

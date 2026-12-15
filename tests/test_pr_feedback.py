@@ -4,10 +4,12 @@ import io
 import json
 import os
 from pathlib import Path
+import sys
 import unittest
-from unittest.mock import patch
+import delivery
 from zipfile import ZipFile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 spec = importlib.util.spec_from_file_location("feedback", Path(__file__).resolve().parents[1] / "tools/pr-feedback.py")
 feedback = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(feedback)
@@ -18,14 +20,17 @@ class Feedback(unittest.TestCase):
     head = "2" * 40
     base = "1" * 40
 
-    def responses(self, deny=False, stale=False, markdown="## Policy\n<script>@owner"):
+    def responses(self, deny=False, stale=False, markdown="<script>@owner", verdict="VIOLATION", change=None):
         writes = []
-        report = {"comparison": {"base_sha": self.base, "head_sha": self.head},
-                  "verdict": "VIOLATION", "exit_code": 1, "execution": {"checked_sha": self.head}}
-        sarif = {"runs": [{"properties": {"verdict": "VIOLATION"}, "invocations": [{"exitCode": 1}],
-                 "results": [{"ruleId": "bad-call", "level": "error", "message": {"text": "use gateway"},
-                              "locations": [{"physicalLocation": {"artifactLocation": {"uri": "src/lib.rs"},
-                                                                   "region": {"startLine": 2}}}]}]}]}
+        report, title, sarif = delivery.bundle(verdict, self.head, self.base)
+        if verdict == "VIOLATION":
+            sarif["runs"][0]["results"] = [
+                {"ruleId": "bad-call", "level": "error", "message": {"text": "use gateway"},
+                 "locations": [{"physicalLocation": {"artifactLocation": {"uri": "src/lib.rs"},
+                                                       "region": {"startLine": 2}}}]}]
+        if change:
+            change(report, sarif["runs"][0])
+        markdown = title + markdown
         buf = io.BytesIO()
         with ZipFile(buf, "w") as archive:
             for name, data in [("cratelens.json", json.dumps(report)), ("cratelens.md", markdown),
@@ -51,8 +56,8 @@ class Feedback(unittest.TestCase):
             self.fail(path)
         return provider, writes
 
-    def publish(self, provider):
-        return feedback.publish(self.repo, {"head_sha": self.head, "id": 33},
+    def publish(self, provider, conclusion="failure"):
+        return feedback.publish(self.repo, {"head_sha": self.head, "id": 33, "conclusion": conclusion},
                                 {"number": 2, "base": {"sha": self.base}}, provider)
 
     def test_same_repo_comment_annotations_follow_original_failed_decision(self):
@@ -66,7 +71,7 @@ class Feedback(unittest.TestCase):
     def test_preview_keeps_only_complete_lines(self):
         command = "  rustup run stable cargo check --workspace --all-targets --features _extra_"
         for size in (7999, 8000, 8001):
-            markdown = "x" * (size - len(command) - 1) + "\n" + command
+            markdown = "x" * (size - len(command) - len("## CrateLens VIOLATION\n") - 1) + "\n" + command
             provider, writes = self.responses(markdown=markdown)
             self.publish(provider)
             body = writes[0][1]["body"]
@@ -76,6 +81,40 @@ class Feedback(unittest.TestCase):
                 self.assertNotIn("cargo check", body)
                 self.assertIn("Preview truncated", body)
                 self.assertIn("Full reports and annotations", body)
+
+    def test_pass_requires_successful_workflow_and_consistent_gated_evidence(self):
+        provider, writes = self.responses(verdict="PASS")
+        self.publish(provider)
+        self.assertFalse(writes)
+        self.publish(provider, "success")
+        self.assertEqual(writes[-1][1]["conclusion"], "success")
+        provider, writes = self.responses(verdict="PASS", markdown="## CrateLens INCOMPLETE\n")
+        with self.assertRaises(ValueError):
+            self.publish(provider, "success")
+        self.assertFalse(writes)
+        for change in (
+            lambda doc, run: doc.update(gating=False),
+            lambda doc, run: doc.update(schema_version=99),
+            lambda doc, run: doc.update(policy_snapshot=None),
+            lambda doc, run: run["invocations"][0].update(toolExecutionNotifications=[{"level": "error"}]),
+            lambda doc, run: run["properties"].update(scenarios={"stale": {}}),
+            lambda doc, run: doc.update(exit_code=False),
+            lambda doc, run: run["invocations"][0].update(exitCode=False),
+            lambda doc, run: doc["execution"].update(units=[], unit_cfg={}),
+            lambda doc, run: doc["execution"].update(inputs=[]),
+            lambda doc, run: doc.update(policy_snapshot={"scenarios": {"dev": {}}}),
+            lambda doc, run: run["results"].append({"level": "error"}),
+            lambda doc, run: run["invocations"].append(run["invocations"][0]),
+            lambda doc, run: doc["comparison"].update(verdict="VIOLATION"),
+            lambda doc, run: run["properties"].update(checkedSha="other"),
+            lambda doc, run: run["properties"].update(comparison=None),
+            lambda doc, run: run["invocations"][0].update(exitCode=2),
+            lambda doc, run: doc["coverage"]["gaps"].append({"code": "driver_io_error"}),
+        ):
+            provider, writes = self.responses(verdict="PASS", change=change)
+            with self.assertRaises(ValueError):
+                self.publish(provider, "success")
+            self.assertFalse(writes)
 
     def test_stale_head_creates_no_feedback(self):
         provider, writes = self.responses(stale=True)
