@@ -142,7 +142,6 @@ pub(super) fn reconcile(
     let mut active_features = BTreeMap::<&str, BTreeSet<&str>>::new();
     let mut observations = Vec::new();
     let mut ambiguous = BTreeMap::<u64, String>::new();
-    let mut guards = BTreeMap::<u64, (BTreeSet<u64>, usize, String)>::new();
     for artifact in &build.artifacts {
         let Some(package) = packages.get(&artifact.package_id) else {
             continue;
@@ -217,14 +216,6 @@ pub(super) fn reconcile(
                     ));
                 }
                 if normalized && unit.refs.iter().all(valid_reference) {
-                    for (site, observed) in unit.conditional_sites {
-                        let (all, largest, name) = guards.entry(site).or_default();
-                        all.extend(&observed);
-                        *largest = (*largest).max(observed.len());
-                        if name.is_empty() || label < *name {
-                            name.clone_from(&label);
-                        }
-                    }
                     for template in unit.ambiguous_templates {
                         let name = ambiguous.entry(template).or_default();
                         if name.is_empty() || label < *name {
@@ -233,7 +224,7 @@ pub(super) fn reconcile(
                     }
                     let start = scan.refs.len();
                     scan.refs.extend(unit.refs);
-                    observations.push(start..scan.refs.len());
+                    observations.push((start..scan.refs.len(), label.clone()));
                 } else {
                     scan.gaps.push(format!(
                         "driver_io_error: {label}: invalid location or identity in workspace facts"
@@ -246,63 +237,7 @@ pub(super) fn reconcile(
         }
         scan.units.push(label);
     }
-    // Indirect positions are comparable only along matching expansion paths.
-    let mut routes = BTreeMap::<u64, BTreeSet<Option<u64>>>::new();
-    for r in &scan.refs {
-        if r.substitution.is_some() {
-            routes
-                .entry(r.occurrence.0)
-                .or_default()
-                .insert(r.forwarded.map(|(path, _)| path));
-        }
-    }
-    // When a template cannot be paired, keep the largest proven local
-    // count. Never add unmatched and matched observations together.
-    let mut prior = BTreeMap::new();
-    for range in observations {
-        let unit = range.start;
-        let refs = &mut scan.refs[range];
-        for r in refs.iter_mut() {
-            let instance = r.substitution.take();
-            let forwarded = r.forwarded.take();
-            let template = r.occurrence.0;
-            if let Some(label) = ambiguous.get(&template) {
-                // A single observation needs no cross-unit pairing.
-                if prior
-                    .insert(template, unit)
-                    .is_some_and(|other| other != unit)
-                {
-                    scan.gaps.push(format!(
-                        "driver_io_error: {label}: ambiguous conditional macro substitutions across units, showing confirmed minimum counts"
-                    ));
-                }
-            } else if let Some(instance) = instance {
-                // Switching between relay branches inside one macro must
-                // not count that enclosing invocation twice.
-                r.occurrence.0 = match forwarded {
-                    Some((_, full)) if routes.get(&template).is_some_and(|set| set.len() == 1) => {
-                        full
-                    }
-                    _ => instance,
-                };
-            }
-        }
-        refs.sort_unstable();
-        for group in refs.chunk_by_mut(|a, b| a == b) {
-            for (rank, r) in group.iter_mut().enumerate() {
-                r.occurrence.1 = rank;
-            }
-        }
-    }
-    // If no unit saw all conditional substitutions, rustc's surviving
-    // predicates cannot distinguish one shared call from disjoint repetitions.
-    for (all, largest, label) in guards.into_values() {
-        if all.len() > largest {
-            scan.gaps.push(format!(
-                "driver_io_error: {label}: incompatible conditional macro evidence across units, split the call sites and recheck"
-            ));
-        }
-    }
+    super::occurrences::reconcile(&mut scan.refs, &mut scan.gaps, observations, ambiguous);
     if pool.values().any(|units| !units.is_empty()) {
         scan.gaps.push(
             "driver_io_error: workspace facts do not match the current Cargo artifacts".into(),

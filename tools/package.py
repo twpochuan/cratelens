@@ -46,7 +46,7 @@ def package(destination):
         lib = Path(output("rustc", "--print", "sysroot")) / host_lib
         env = {**os.environ, loader: os.pathsep.join([str(lib), os.environ.get(loader, "")])}
         driver_id = output(contents / ("cratelens-driver" + suffix), "--identity", env=env)
-        if driver_id.split() != [identity["commit-hash"], host, version, "facts-v2"]:
+        if driver_id.split() != [identity["commit-hash"], host, version, "facts-v3"]:
             raise ValueError("driver compiler, product version or facts protocol mismatch")
         cli = contents / ("cratelens" + suffix)
         if output(cli, "--version") != f"cratelens {version}":

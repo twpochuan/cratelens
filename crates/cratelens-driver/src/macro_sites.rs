@@ -1,4 +1,5 @@
 mod occurrences;
+mod templates;
 
 use crate::workspace_paths::WorkspacePaths;
 pub(crate) use occurrences::Expansions;
@@ -7,7 +8,7 @@ use rustc_hir::{self as hir, HirId, def_id::DefId};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::hygiene::{ExpnData, MacroKind};
 use rustc_span::{DUMMY_SP, ExpnId, ExpnKind, LocalExpnId, Span, Symbol};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 // The pinned compiler assigns dense, append-only local expansion IDs but has no
@@ -104,8 +105,12 @@ fn enclosing_body(tcx: TyCtxt<'_>, span: Span) -> Option<HirId> {
 
 // Distinct cfg branches can share an outer call site. Identify the template
 // spans on the way out, using file offsets rather than session-global IDs.
-// The template, direct identity and optional (route, forwarded identity).
-type Identity = (u64, Option<u64>, Option<(u64, u64)>);
+pub(crate) struct Identity {
+    pub template: u64,
+    pub direct: Option<u64>,
+    pub forwarded: Vec<(u64, u64)>,
+    pub conditional: Vec<(u8, u64)>,
+}
 
 pub(crate) fn template(
     tcx: TyCtxt<'_>,
@@ -114,7 +119,6 @@ pub(crate) fn template(
     is_macro: bool,
     sites: &mut Expansions,
     paths: &mut WorkspacePaths,
-    conditional_sites: &mut BTreeMap<u64, BTreeSet<u64>>,
 ) -> Identity {
     let template_span = span;
     let output = if is_macro {
@@ -175,29 +179,31 @@ pub(crate) fn template(
     let template = hash.finish();
     let projection = sites.identify(tcx, id, template_span, output, &mut hash);
     let instance = hash.finish();
-    // Keep a whole projection together, including the empty alternative
-    // when a call survives but its conditional arguments do not.
-    let mut observe = |kind: &str, value| {
-        let mut key = hash.clone();
-        kind.hash(&mut key);
-        conditional_sites
-            .entry(key.finish())
-            .or_default()
-            .insert(value);
-    };
+    let mut conditional = Vec::new();
     if let Some(optional) = optional {
-        observe("cfg", optional.finish());
+        conditional.push((0, optional.finish()));
     }
     let mut emitter = output;
     if let Some((inputs, enclosing)) = projection {
         emitter = enclosing;
-        observe("inputs", fingerprint(&inputs));
+        conditional.push((1, fingerprint(&inputs)));
     }
-    let substitution = (instance != template).then_some(instance);
+    let direct = (instance != template).then_some(instance);
+    if let Some(expn) = emitter
+        && let Some(inputs) = sites.conditional.get(&expn)
+    {
+        conditional.push((2, fingerprint(inputs)));
+    }
     let forwarded = emitter
-        .filter(|_| substitution.is_some())
-        .and_then(|id| sites.forwarded(id, hash));
-    (template, substitution, forwarded)
+        .filter(|_| direct.is_some())
+        .map(|id| sites.forwarded(id))
+        .unwrap_or_default();
+    Identity {
+        template,
+        direct,
+        forwarded,
+        conditional,
+    }
 }
 
 // A template is a tie-breaker between sites at the same visible position.

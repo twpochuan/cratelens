@@ -27,7 +27,6 @@ struct Unit {
     host: &'static str,
     refs: Vec<Reference>,
     ambiguous_templates: BTreeSet<u64>,
-    conditional_sites: BTreeMap<u64, BTreeSet<u64>>,
     unattributed_references: usize,
     unmatched_macro: Option<(String, usize, usize)>,
 }
@@ -113,7 +112,6 @@ impl Callbacks for Capture {
             compiler_id: env!("CRATELENS_RUSTC_COMMIT"),
             host: env!("CRATELENS_RUSTC_HOST"),
             refs: collector.references,
-            conditional_sites: collector.conditional_sites,
             ambiguous_templates: std::mem::take(&mut self.sites.ambiguous),
             unattributed_references: collector.unattributed + missing_macros.len(),
             unmatched_macro: missing_macros

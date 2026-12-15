@@ -7,7 +7,7 @@ use rustc_middle::ty::{self, TyCtxt, TypeckResults};
 use rustc_span::hygiene::{ExpnId, ExpnKind};
 use rustc_span::{Span, Symbol, kw};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 mod api;
 mod bindings;
@@ -48,8 +48,10 @@ pub(crate) struct Reference {
     occurrence: (u64, usize),
     #[serde(skip_serializing_if = "Option::is_none")]
     substitution: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    forwarded: Option<(u64, u64)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    forwarded: Vec<(u64, u64)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    conditional: Vec<(u8, u64)>,
 }
 
 pub(crate) struct Collector<'a, 'tcx> {
@@ -63,7 +65,6 @@ pub(crate) struct Collector<'a, 'tcx> {
     imports: HashMap<(LocalDefId, Symbol, DefId), Vec<LocalDefId>>,
     pub(crate) references: Vec<Reference>,
     pub(crate) unattributed: usize,
-    pub(crate) conditional_sites: BTreeMap<u64, BTreeSet<u64>>,
 }
 
 impl<'a, 'tcx> Collector<'a, 'tcx> {
@@ -138,7 +139,6 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             block_imports: HashMap::new(),
             imports: HashMap::new(),
             unattributed: 0,
-            conditional_sites: BTreeMap::new(),
         }
     }
 
@@ -254,15 +254,18 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         }
         for (index, id, site) in self.templates.drain(..) {
             let r = &mut self.references[index];
-            (r.occurrence.0, r.substitution, r.forwarded) = crate::macro_sites::template(
+            let key = crate::macro_sites::template(
                 self.tcx,
                 id,
                 site,
                 r.kind == "macro",
                 sites,
                 self.paths,
-                &mut self.conditional_sites,
             );
+            r.occurrence.0 = key.template;
+            r.substitution = key.direct;
+            r.forwarded = key.forwarded;
+            r.conditional = key.conditional;
         }
         missing
     }
@@ -342,7 +345,8 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         self.references.push(Reference {
             occurrence: (0, 0),
             substitution: None,
-            forwarded: None,
+            forwarded: Vec::new(),
+            conditional: Vec::new(),
             source: definition_path(self.tcx, self.source_owner(id)),
             source_module: definition_path(self.tcx, self.tcx.parent_module(id).to_def_id()),
             target,

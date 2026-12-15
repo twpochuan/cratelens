@@ -31,7 +31,10 @@ pub(crate) struct Reference {
     pub column: usize,
     pub occurrence: (u64, usize),
     pub substitution: Option<u64>,
-    pub forwarded: Option<(u64, u64)>,
+    #[serde(default)]
+    pub forwarded: Vec<(u64, u64)>,
+    #[serde(default)]
+    pub conditional: Vec<(u8, u64)>,
     #[serde(default)]
     pub target_module: String,
     #[serde(default)]

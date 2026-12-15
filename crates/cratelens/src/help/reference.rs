@@ -309,7 +309,12 @@ calls with that key yield observed=2 allowed=1 open=1. Another key or build
 needs its own review. A single expression such as Command::new("echo") can
 produce separate type and call keys. Cycle hops and edges count sites in
 each reported cycle group. The waiver count includes each distinct site
-on that edge once across all cyclic groups in the scenario.
+on that edge once across all cyclic groups in the scenario. The primary
+location points to an open edge, which can be outside the shortest cycle.
+
+Recheck keys containing compiler-generated names such as {impl#0} or
+{use#1} after reordering declarations or changing conditional builds.
+A number can move to a different definition.
 
 Run 'cratelens check --strict-waivers'. With complete applicable evidence,
 unused_allow now fails. After a fix reduce count or delete the entry at

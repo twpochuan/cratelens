@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import tomllib
 
+import macro_controls
 import macro_occurrences
 
 
@@ -303,7 +304,7 @@ def local_macro_waiver(top):
                 assert not run([CLI, "init"], ws, 2)
                 substituted_calls(ws, policy, verify)
     macro_occurrences.verify(ws, CLI, run)
-    macro_occurrences.external_cycles(top / "line endings", CLI, run)
+    macro_controls.external_cycles(top / "line endings", CLI, run)
 
 
 def imported_macro(top):

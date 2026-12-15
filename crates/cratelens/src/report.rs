@@ -29,10 +29,10 @@ pub(crate) struct Hop {
     pub target: String,
     pub count: usize,
     pub location: Location,
-    // Highest one-based site rank in the union of cyclic observations of
-    // this edge. The displayed count remains local to the witness.
+    // Only internal edges need site ranks. Each entry ends at the
+    // one-based rank of its last occurrence in the union for this edge.
     #[serde(skip)]
-    pub last_rank: usize,
+    pub sites: Vec<(usize, Location)>,
 }
 
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]

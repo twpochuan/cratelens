@@ -1,8 +1,8 @@
-use rustc_ast::token::{Delimiter, TokenKind};
-use rustc_ast::tokenstream::{AttrTokenStream, AttrTokenTree, TokenStream, TokenTree};
+use super::templates;
+use rustc_ast::tokenstream::{AttrTokenStream, AttrTokenTree};
 use rustc_ast::{ast, visit};
 use rustc_hir::intravisit::{self, Visitor};
-use rustc_hir::{self as hir, HirId, def_id::DefId};
+use rustc_hir::{self as hir, HirId};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::{BytePos, ExpnId, Span, SyntaxContext};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -53,12 +53,13 @@ pub(super) fn fingerprint(inputs: &BTreeSet<BytePos>) -> u64 {
 pub(crate) struct Expansions {
     pub(crate) ambiguous: BTreeSet<u64>,
     outputs: HashMap<ExpnId, BTreeSet<BytePos>>,
+    pub(super) conditional: HashMap<ExpnId, BTreeSet<BytePos>>,
     indirect: HashMap<ExpnId, BTreeMap<u64, BTreeSet<BytePos>>>,
     roots: BTreeMap<BytePos, Span>,
     nested: HashMap<SyntaxContext, Vec<Span>>,
     groups: HashMap<Span, Groups>,
     matched: HashMap<HirId, Option<u64>>,
-    repetitions: HashMap<DefId, Vec<Span>>,
+    templates: templates::Templates,
 }
 
 // An attributed expression can keep both inputs of pick!($a, $b) even
@@ -109,13 +110,6 @@ fn collect(tokens: &AttrTokenStream, invocation: Span, inputs: &mut BTreeSet<Byt
     }
 }
 
-// Only an enclosing repetition can supply the identity of this instance.
-// An attributed block around the entire repetition belongs to every copy.
-enum Repetition {
-    Local(Span),
-    Unknown,
-}
-
 impl Expansions {
     pub(super) fn invocation(&mut self, span: Span) {
         if span.ctxt().is_root() {
@@ -125,44 +119,11 @@ impl Expansions {
         }
     }
 
-    fn repetition(&mut self, tcx: TyCtxt<'_>, span: Span) -> Option<Repetition> {
-        for site in call_chain(span).take_while(|s| s.from_expansion()) {
-            let Some(def) = site.ctxt().outer_expn_data().macro_def_id else {
-                return Some(Repetition::Unknown);
-            };
-            let Some(hir::Node::Item(item)) = tcx.hir_get_if_local(def) else {
-                return Some(Repetition::Unknown);
-            };
-            let hir::ItemKind::Macro(_, definition, _) = item.kind else {
-                return Some(Repetition::Unknown);
-            };
-            if !definition.macro_rules || !definition.body.dspan.entire().contains(site) {
-                return Some(Repetition::Unknown);
-            }
-            let groups = self.repetitions.entry(def).or_insert_with(|| {
-                let mut groups = Vec::new();
-                repetitions(&definition.body.tokens, &mut groups);
-                groups
-            });
-            if let Some(group) = groups.iter().rev().find(|group| group.contains(site)) {
-                return Some(Repetition::Local(*group));
-            }
-        }
-        None
-    }
-}
-
-// rustc already grouped these tokens. No macro matching is needed.
-fn repetitions(tokens: &TokenStream, groups: &mut Vec<Span>) {
-    let mut dollar = false;
-    for token in tokens.iter() {
-        if let TokenTree::Delimited(span, _, delimiter, inner) = token {
-            if dollar && *delimiter == Delimiter::Parenthesis {
-                groups.push(span.entire());
-            }
-            repetitions(inner, groups);
-        }
-        dollar = matches!(token, TokenTree::Token(t, _) if t.kind == TokenKind::Dollar);
+    // Only an enclosing repetition can supply the identity of this instance.
+    fn repetition(&mut self, tcx: TyCtxt<'_>, span: Span) -> Option<Span> {
+        call_chain(span)
+            .take_while(|s| s.from_expansion())
+            .find_map(|site| self.templates.at(tcx, site)?.repetition(site))
     }
 }
 
@@ -225,7 +186,7 @@ impl<'tcx> Visitor<'tcx> for Substitutions<'_, 'tcx> {
 
 impl Expansions {
     fn substitutions<'tcx>(
-        &self,
+        &mut self,
         tcx: TyCtxt<'tcx>,
         invocation: Span,
         call: &'tcx hir::Expr<'tcx>,
@@ -235,10 +196,12 @@ impl Expansions {
             invocation,
             call,
             roots: &self.roots,
-            projects: self
-                .nested
-                .get(&call.span.ctxt())
-                .is_some_and(|sites| sites.iter().any(|site| call.span.contains(*site))),
+            projects: self.nested.get(&call.span.ctxt()).is_some_and(|sites| {
+                let template = self.templates.at(tcx, call.span);
+                sites.iter().any(|site| {
+                    call.span.contains(*site) && template.is_some_and(|t| t.projects(*site))
+                })
+            }),
             direct: BTreeSet::new(),
             uncertain: BTreeSet::new(),
         };
@@ -264,11 +227,19 @@ impl Expansions {
             .is_some_and(|sites| sites.iter().any(|site| site.contains(expr.span)));
         let mut path = DefaultHasher::new();
         let mut inputs = None;
+        let mut projected = false;
         for span in call_chain(expr.span).take_while(|s| s.from_expansion()) {
             let expn = span.ctxt().outer_expn();
-            if !expn.expn_data().call_site.from_expansion() {
+            let caller = expn.expn_data().call_site;
+            if !caller.from_expansion() {
                 break;
             }
+            // A nested conditional repetition can expose different inputs
+            // of the same parent. Do not use those inputs as its identity.
+            projected |= self
+                .templates
+                .at(tcx, span)
+                .is_some_and(|t| t.selects_iteration(span));
             let loc = tcx.sess.source_map().lookup_byte_offset(span.lo());
             (loc.sf.src_hash, loc.pos).hash(&mut path);
             indirect |= std::iter::once(call)
@@ -284,6 +255,19 @@ impl Expansions {
             if direct.is_empty() {
                 break;
             }
+            if projected {
+                if self
+                    .templates
+                    .at(tcx, caller)
+                    .is_some_and(|t| t.selects_iteration(caller))
+                {
+                    self.conditional
+                        .entry(expn)
+                        .or_default()
+                        .extend(direct.iter().copied());
+                }
+                continue;
+            }
             let positions = if indirect {
                 self.indirect
                     .entry(expn)
@@ -298,21 +282,15 @@ impl Expansions {
         }
     }
 
-    // An indirect input identifies an invocation only if each unit saw
-    // the same forwarding paths. Keep the direct identity independently.
-    pub(super) fn forwarded(&self, expn: ExpnId, mut hash: DefaultHasher) -> Option<(u64, u64)> {
-        let groups = self.indirect.get(&expn)?;
-        let mut paths = DefaultHasher::new();
-        for path in groups.keys() {
-            path.hash(&mut paths);
-        }
-        groups
-            .values()
+    // Keep paths separate. A conditional sibling can disappear without
+    // invalidating the inputs forwarded by an unconditional invocation.
+    pub(super) fn forwarded(&self, expn: ExpnId) -> Vec<(u64, u64)> {
+        self.indirect
+            .get(&expn)
+            .into_iter()
             .flatten()
-            .copied()
-            .collect::<BTreeSet<_>>()
-            .hash(&mut hash);
-        Some((paths.finish(), hash.finish()))
+            .map(|(&path, inputs)| (path, fingerprint(inputs)))
+            .collect()
     }
 
     pub(super) fn identify(
@@ -356,13 +334,11 @@ impl Expansions {
             {
                 continue;
             }
-            match repetition {
-                Repetition::Local(range) if !range.contains(expr.span) => continue,
-                // An imported definition may wrap another repetition.
-                Repetition::Unknown if !call.is_some_and(|c| c.hir_id == node) => continue,
-                _ => {}
+            if !repetition.contains(expr.span) {
+                continue;
             }
-            let Some(groups) = self.groups.get(&expr.span.with_parent(None)) else {
+            let key = expr.span.with_parent(None);
+            let Some(groups) = self.groups.get(&key) else {
                 continue;
             };
             let matched = if let Some(&cached) = self.matched.get(&node) {
@@ -373,7 +349,8 @@ impl Expansions {
                 } else {
                     let mut inputs = self.substitutions(tcx, invocation, expr);
                     inputs.direct.extend(inputs.uncertain);
-                    groups.unique(&inputs.direct)
+                    let offsets = inputs.direct;
+                    self.groups[&key].unique(&offsets)
                 };
                 self.matched.insert(node, matched);
                 matched
@@ -411,12 +388,13 @@ impl Expansions {
         // A constant output can share an expansion with a sibling that
         // retained an argument. Do not cross a local repetition boundary.
         let mut enclosing = None;
-        if let Repetition::Local(range) = repetition
-            && let Some(parent) = call_chain(site)
-                .take_while(|s| s.from_expansion())
-                .find(|s| {
-                    !range.contains(*s) && range.contains(s.ctxt().outer_expn_data().call_site)
-                })
+
+        if let Some(parent) = call_chain(site)
+            .take_while(|s| s.from_expansion())
+            .find(|s| {
+                !repetition.contains(*s)
+                    && repetition.contains(s.ctxt().outer_expn_data().call_site)
+            })
         {
             let expn = parent.ctxt().outer_expn();
             self.outputs.get(&expn).hash(hash);

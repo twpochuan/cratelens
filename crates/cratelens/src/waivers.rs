@@ -74,7 +74,12 @@ fn occurrences(f: &Finding) -> Vec<(EvidenceKey, usize)> {
     } else {
         f.edges
             .iter()
-            .map(|e| (key(f, &e.source, &e.target), e.last_rank))
+            .map(|e| {
+                (
+                    key(f, &e.source, &e.target),
+                    e.sites.last().expect("ranked cycle edge").0,
+                )
+            })
             .collect()
     }
 }
@@ -200,21 +205,47 @@ pub(crate) fn apply(
     // In stable display order a moved site retains the same key and each additional
     // occurrence consumes one more allowance. A cycle remains visible if any edge is open.
     findings.sort();
-    findings.retain(|f| {
+    findings.retain_mut(|f| {
         if !waivable(f) {
             return true;
         }
-        let mut open = false;
-        for (k, n) in occurrences(f) {
-            let balance = remaining.entry((f.rule.clone(), k)).or_default();
-            open |= n > *balance;
-            // Every cycle containing an uncovered site needs its witness.
-            // Compare its highest rank with the original allowance.
-            if f.edges.is_empty() {
-                *balance = balance.saturating_sub(n);
+        if f.edges.is_empty() {
+            let id = (f.rule.clone(), key(f, &f.source, &f.target));
+            let balance = remaining.entry(id).or_default();
+            let open = *balance == 0;
+            *balance = balance.saturating_sub(1);
+            return open;
+        }
+        // The shortest cycle is context. Point the finding at a real
+        // uncovered site, even when it lies outside that shortest path.
+        let mut first = None;
+        let keys = occurrences(f);
+        for (edge, (k, _)) in f.edges.iter_mut().zip(keys) {
+            let allowed = remaining
+                .get(&(f.rule.clone(), k))
+                .copied()
+                .unwrap_or_default();
+            if let Some((_, site)) = edge.sites.iter().find(|(rank, _)| *rank > allowed) {
+                edge.location = site.clone();
+                if first.is_none() || f.location.as_ref() == Some(site) {
+                    first = Some(&*edge);
+                }
             }
         }
-        open
+        let Some(edge) = first else {
+            return false;
+        };
+        f.location = Some(edge.location.clone());
+        if !f
+            .hops
+            .iter()
+            .any(|h| h.source == edge.source && h.target == edge.target)
+        {
+            let mut location = edge.location.clone();
+            location.message = format!("Unwaived edge {} -> {}", edge.source, edge.target);
+            f.related.push(location);
+        }
+        true
     });
     findings.extend(health);
     findings.sort();
@@ -308,7 +339,7 @@ mod tests {
             target: t.into(),
             location: line(2),
             count: n,
-            last_rank: n,
+            sites: vec![(n, line(2))],
         };
         let mut f = hit("shown cycle", 2);
         f.kind = "cycle".into();
@@ -334,10 +365,12 @@ mod tests {
             .is_empty()
         );
         f.edges[0].count = 2;
-        f.edges[0].last_rank = 2;
+        f.edges[0].sites.push((2, line(3)));
         let r = apply(&w, "dev", |_| true, false, &ExcludedTargets::new(), vec![f]);
         assert_eq!(r.findings.len(), 1);
         assert_eq!(r.counts.iter().map(|k| k.open).sum::<usize>(), 1);
+        assert_eq!(r.findings[0].location, Some(line(3)));
+        assert_eq!(r.findings[0].related[0].message, "Unwaived edge a -> b");
     }
 
     #[test]
@@ -350,7 +383,7 @@ mod tests {
                 target: "b".into(),
                 location: line(n - 1),
                 count: 2,
-                last_rank: n,
+                sites: vec![(n - 1, line(n - 1)), (n, line(n))],
             }],
             ..hit("cycle", n - 1)
         };
@@ -378,7 +411,7 @@ mod tests {
                     expected
                 );
                 if budget == 2 {
-                    assert_eq!(result.findings[0].location, Some(line(2)));
+                    assert_eq!(result.findings[0].location, Some(line(3)));
                 }
                 if budget == 4 {
                     assert_eq!(result.findings[0].kind, "unused_allow");
