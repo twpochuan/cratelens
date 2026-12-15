@@ -122,6 +122,11 @@ pub(super) fn workspace_check(s: &Selection, host: &str) -> Command {
 // Do not turn arbitrary configuration text into shell input.
 pub(super) fn reproduce(s: &Selection, release: &str, host: &str, private_lock: bool) -> String {
     let target = s.target.as_deref().unwrap_or(host);
+    let context = if private_lock {
+        "in a disposable copy (Cargo will create a lockfile)"
+    } else {
+        "at the workspace root"
+    };
     if [release, &s.profile, target]
         .into_iter()
         .chain(s.features.iter().map(String::as_str))
@@ -133,16 +138,16 @@ pub(super) fn reproduce(s: &Selection, release: &str, host: &str, private_lock: 
                     .all(|b| b.is_ascii_alphanumeric() || b"-_./+".contains(&b))
         })
     {
-        return "Run Cargo manually with the reported compiler, profile, target and features."
-            .into();
+        let lock = if private_lock { "" } else { " with --locked" };
+        return format!(
+            "Run cargo check --workspace --all-targets --keep-going manually {context}{lock}. \
+             Use the reported compiler, profile, target, requested features and default-feature settings."
+        );
     }
     let mut check = workspace_check(s, host);
-    let context = if private_lock {
-        "in a disposable copy (Cargo will create a lockfile)"
-    } else {
+    if !private_lock {
         check.arg("--locked");
-        "at the workspace root"
-    };
+    }
     let args = check
         .get_args()
         .map(|arg| arg.to_string_lossy())

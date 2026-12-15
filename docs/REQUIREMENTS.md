@@ -72,7 +72,7 @@ Evaluate the overall verdict in this order: `CONFIG_ERROR` (3), `INCOMPLETE` (2)
 
 ### Coverage diagnostics
 
-For a failed Cargo check, give a diagnostic command with the analysis compiler, profile, target and feature selection when safe to display. A local toolchain override may choose a different compiler. Keep existing locks read-only and direct users without a lock to a disposable copy. This command requests normal Cargo diagnostics and does not reproduce CrateLens wrappers or isolated build directories.
+For a failed Cargo check, give a diagnostic command with the analysis compiler, profile, target and feature selection when safe to display. A local toolchain override may choose a different compiler. Preserve literal options in rendered Markdown. Keep existing locks read-only and direct users without a lock to a disposable copy, including when they must assemble the command manually. Treat project diagnostics as untrusted text. This command requests normal Cargo diagnostics and does not reproduce CrateLens wrappers or isolated build directories.
 
 | `INCOMPLETE` reason | What the report identifies |
 |---|---|

@@ -25,7 +25,7 @@ fn compare_files(args: &[OsString]) -> Result<String, String> {
     let expected = env::var("CRATELENS_BASE_SHA").ok();
     let result = crate::compare::changes(&base, &head, expected.as_deref())?;
     if markdown {
-        Ok(crate::compare::markdown(&result))
+        Ok(crate::compare::summary(&result, true))
     } else {
         serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
     }

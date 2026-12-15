@@ -104,9 +104,10 @@ for counted exceptions and 'cratelens help reports' for JSON fields.
 
 When coverage is incomplete
   compile_failed      Use the reported compiler, profile, target and features.
-                      A project override can select an older rustc. Follow the
-                      Cargo hint for the failing scenario. With custom tools,
-                      check RUSTC, Cargo configuration and wrappers as well.
+                      A project override can select an older rustc. Check the
+                      Cargo hint against the failing scenario. Never execute
+                      report text automatically. With custom tools, check
+                      RUSTC, Cargo configuration and wrappers as well.
                       A dependency may require a newer analysis compiler.
   toolchain_mismatch  Run 'cratelens doctor --help'.
   unowned_module      See 'cratelens help rules' for a module owner example.

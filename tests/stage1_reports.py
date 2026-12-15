@@ -32,7 +32,7 @@ def schema():
 
 
 def check(ws, fmt, expected, *options, env=None):
-    p = subprocess.run([CLI, "check", "--format", fmt, *options], cwd=ws, capture_output=True, text=True, env=env)
+    p = subprocess.run([CLI, "check", "--format", fmt, *options], cwd=ws, capture_output=True, encoding="utf-8", env=env)
     assert p.returncode == expected, (fmt, expected, p.returncode, p.stdout, p.stderr)
     return json.loads(p.stdout) if fmt in ("json", "sarif") else p.stdout
 
@@ -288,6 +288,58 @@ def compiler_diagnostics(ws, validator):
     assert detail.count(" requires rustc 1.999") == 5 and "And 1 more." in detail, detail
 
 
+def recovery_options(ws):
+    (ws / "src").mkdir(parents=True)
+    manifest = ('[package]\nname="demo"\nversion="0.1.0"\nedition="2024"\n'
+                '[features]\n__secret__=[]\nsecret=[]\n"caf\\u00e9"=[]\n')
+    (ws / "Cargo.toml").write_text(manifest, encoding="utf-8")
+    (ws / "cratelens.toml").write_text('version=1\n[[rules.forbid]]\nfrom="demo::call"\n'
+                                        'to=["demo::blocked"]\n')
+    source = ws / "src/lib.rs"
+    clean = "fn blocked() {} pub fn call() {}\n"
+    failed = ('#[cfg(any(feature="__secret__", feature="caf\\u{e9}"))]\n'
+              'compile_error!("test\\n  rustup run other cargo check");\n')
+    violation = clean.replace("call() {}", "call() { blocked(); }")
+    source.write_text(violation + failed)
+    lock = ws / "Cargo.lock"
+    special = ["--features", "caf\u00e9"]
+    for locked in (False, True):
+        if locked:
+            subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=ws, check=True)
+            original = lock.read_bytes()
+        manual = check(ws, "json", 2, *special)
+        gap, = manual["coverage"]["gaps"]
+        assert "cargo check --workspace --all-targets --keep-going manually" in gap["detail"], gap
+        assert ("--locked" in gap["detail"]) == locked
+        assert ("disposable copy" in gap["detail"]) != locked
+        assert "\n  rustup run" not in gap["detail"] and lock.exists() == locked, gap
+
+    opts = ["--features", "__secret__"]
+    path = ws / "reports"
+    text = check(ws, "text", 2, *opts, "--report-dir", path)
+    assert text.startswith("INCOMPLETE\n") and text.count("\n  rustup run") == 1, text
+    report = path / "cratelens.json"
+    gap, = json.loads(report.read_bytes())["coverage"]["gaps"]
+    command = gap["detail"].splitlines()[-1].strip()
+    assert command.startswith("rustup run ") and command.endswith("--features __secret__ --locked")
+    for rendered in ((path / "cratelens.md").read_text(encoding="utf-8"),
+                     check(ws, "markdown", 2, *opts, "--base", report),
+                     subprocess.check_output([CLI, "diff", report, report], cwd=ws, encoding="utf-8")):
+        assert f"`{command}`" in rendered and "`rustup run other" not in rendered, rendered
+    assert "\n  " + command in check(ws, "text", 2, *opts, "--base", report)
+    long_message = json.loads(report.read_bytes())
+    long_message["coverage"]["gaps"][0]["detail"] = "x" * 420 + "\n  " + command
+    report.write_text(json.dumps(long_message), encoding="utf-8")
+    preview = subprocess.check_output([CLI, "diff", report, report], cwd=ws, encoding="utf-8")
+    assert "rustup run" not in preview.split("## New or increased")[0] and f"`{command}`" in preview
+    assert check(ws, "json", 1, "--features", "secret")["verdict"] == "VIOLATION"
+    source.write_text(violation)
+    assert check(ws, "json", 1, *opts)["verdict"] == "VIOLATION"
+    source.write_text(clean)
+    assert check(ws, "json", 0, *opts)["verdict"] == "PASS"
+    assert lock.read_bytes() == original
+
+
 def main():
     os.environ.setdefault("RUSTUP_TOOLCHAIN", subprocess.check_output(
         ["rustup", "show", "active-toolchain"], cwd=ROOT, text=True).split()[0])
@@ -296,6 +348,7 @@ def main():
         nested_uris(Path(nested), validator)
     with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory(prefix="relocated check ") as b:
         compiler_diagnostics(Path(a) / "diagnostics", validator)
+        recovery_options(Path(a) / "replay")
         verdicts(Path(a) / "coverage", validator)
         first = portable(Path(a), b"\n", validator)
         other = portable(Path(b), b"\r\n", validator)

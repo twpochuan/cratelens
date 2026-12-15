@@ -49,7 +49,8 @@ impl Diagnostic {
         if let Some(c) = &self.code {
             write!(out, "[{}] ", c.code).unwrap();
         }
-        out.push_str(&self.message);
+        // Project messages such as compile_error! must not create extra command lines.
+        out.push_str(&self.message.replace(char::is_control, " "));
         // rustc reports the lint level and its suggested action as children.
         // Skip multiline excerpts, paths and long notes such as trait candidate lists.
         for level in ["note", "help"] {
