@@ -12,18 +12,10 @@ struct Export {
 pub(crate) fn link_bindings(refs: &mut [Reference]) {
     let mut exports = BTreeMap::<String, Export>::new();
     for r in refs.iter() {
-        for (member, to, tail) in &r.binding_links {
-            exports
-                .entry(member.clone())
-                .or_default()
-                .upstream
-                .insert((to.clone(), tail.clone()));
-        }
-        if let Some(id) = &r.binding {
-            let binding = exports.entry(id.clone()).or_default();
-            binding.paths.insert(r.target.clone());
-            binding.paths.extend(r.via.iter().cloned());
-            binding.upstream.extend(r.upstream.iter().cloned());
+        for export in &r.exports {
+            let binding = exports.entry(export.key.clone()).or_default();
+            binding.paths.extend(export.paths.iter().cloned());
+            binding.upstream.extend(export.upstream.iter().cloned());
         }
     }
     for r in refs {

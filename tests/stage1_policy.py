@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import tomllib
 
+import compiler_ports
 import macro_controls
 import macro_occurrences
 
@@ -303,6 +304,7 @@ def local_macro_waiver(top):
                 assert gap["code"] == "driver_io_error" and "conditional macro" in gap["detail"], result
                 assert not run([CLI, "init"], ws, 2)
                 substituted_calls(ws, policy, verify)
+    compiler_ports.repeated_imports(ws, CLI, run)
     macro_occurrences.verify(ws, CLI, run)
     macro_controls.external_cycles(top / "line endings", CLI, run)
 

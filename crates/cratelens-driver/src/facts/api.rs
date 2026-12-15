@@ -141,10 +141,8 @@ impl<'tcx> Collector<'_, 'tcx> {
                     let destination = self.tcx.parent_module(id).to_local_def_id();
                     for child in self.tcx.module_children_local(destination) {
                         if child.vis.is_public()
-                            && child
-                                .reexport_chain
-                                .iter()
-                                .any(|r| r.id() == Some(def.to_def_id()))
+                            && crate::compiler::direct(child).and_then(|link| link.id())
+                                == Some(def.to_def_id())
                             && let Some(def) = child.res.opt_def_id()
                         {
                             self.api_reexport(

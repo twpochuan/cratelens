@@ -25,6 +25,13 @@ fn source_site(span: Span) -> Option<Span> {
 }
 
 #[derive(Serialize, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct Export {
+    pub key: String,
+    pub paths: Vec<String>,
+    pub upstream: Vec<(String, String)>,
+}
+
+#[derive(Serialize, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) struct Reference {
     file: String,
     line: usize,
@@ -38,10 +45,11 @@ pub(crate) struct Reference {
     impl_trait: Option<String>,
     origin: String,
     via: Vec<String>,
-    binding: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    import_leaf: Option<String>,
     upstream: Vec<(String, String)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    binding_links: Vec<(String, String, String)>,
+    exports: Vec<Export>,
     kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     usage: Option<crate::usage::Declaration>,
@@ -303,9 +311,9 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             usage,
             api_owner: None,
             origin,
-            binding: None,
+            import_leaf: None,
             upstream: Vec::new(),
-            binding_links: Vec::new(),
+            exports: Vec::new(),
             via,
             kind,
             file,

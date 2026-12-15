@@ -26,7 +26,6 @@ impl<'a> Inventory<'a> {
         let mut symbols = BTreeSet::new();
         for r in refs {
             symbols.extend([r.target.as_str(), r.source.as_str()]);
-            symbols.extend(r.binding.as_deref());
             symbols.extend(r.via.iter().map(String::as_str));
         }
         let owners = modules

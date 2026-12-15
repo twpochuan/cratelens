@@ -122,6 +122,7 @@ def imports(ws, check):
     gaps = check(ws, POLICY, 2)["coverage"]["gaps"]
     assert gaps and all(g["code"] == "driver_io_error" for g in gaps), json.dumps(gaps)
     namespaces(ws, check)
+    renamed_exports(ws, check)
     dispatch(ws.with_name(ws.name + "-dispatch"), check)
 
 
@@ -293,3 +294,134 @@ only_from=[]
     # remain candidates. The two anonymous constants contribute nothing.
     unused = {f["location"]["line"] for f in findings if f["rule"] == "unused"}
     assert {3, 8, 17} <= unused and not {18, 19} & unused, unused
+
+
+def renamed_exports(ws, check):
+    # A later rename cannot select an unrelated sibling from an upstream glob.
+    # The two namespaces of a single binding can arrive via different globs.
+    (ws / "api/src/lib.rs").write_text("""
+pub mod source { pub fn safe(_: u8) {} pub use std::mem::drop as blocked; }
+pub mod bridge { pub use super::source::*; }
+pub mod ty { pub use core::num::*; fn Wrapping() {} }
+pub mod val { pub use std::num::*; type Wrapping = u8; }
+pub mod either { pub use crate::ty::*; pub use crate::val::*; }
+pub struct Ticket(pub u8);
+""")
+    (ws / "store/src/lib.rs").write_text("""
+pub use api::bridge::{safe as blocked, blocked as allowed, safe as renamed};
+pub use api::either::Wrapping;
+pub mod expose { pub use api::Ticket; }
+""")
+    (ws / "sample/src/lib.rs").write_text("""pub fn good() { store::blocked(1); store::renamed(1); }
+pub fn bad() { store::allowed(1); }
+pub fn constructor() { let _ = store::Wrapping(1); }
+pub fn direct() { let _ = api::either::Wrapping(2); }
+pub fn argument(_: store::Wrapping<u8>) {}
+pub mod surface {
+    pub use store::expose::*;
+    pub use self::Ticket as Alias;
+    #[doc(hidden)] pub use self::Ticket as Hidden;
+}
+pub use api::bridge::blocked as pick;
+pub mod parent {
+    pub use self::super::pick as skip;
+    pub mod child { pub fn nested() { super::super::pick(1); } }
+}
+pub fn through_parent() { parent::skip(1); }
+""")
+    result = check(ws, """
+[[rules.forbid]]
+id="renamed"
+from="sample::**"
+to=["std::mem::drop", "api::source::renamed"]
+[[rules.forbid]]
+id="constructors"
+from="sample::**"
+to=["std::num::Wrapping"]
+[[rules.forbid]]
+id="types"
+from="sample::**"
+to=["core::num::Wrapping"]
+[[rules.public_api_forbid]]
+id="surface"
+include_doc_hidden=false
+crate="sample"
+forbid_types=["api::Ticket"]
+[[rules.public_api_forbid]]
+id="hidden"
+crate="sample"
+include_doc_hidden=true
+forbid_types=["api::Ticket"]
+""", 1)
+    def rows(rule, kind=None):
+        return sorted((f["source"], f["location"]["line"]) for f in result["findings"]
+                      if f["rule"] == rule and f["location"] and (kind is None or f["kind"] == kind))
+    assert rows("renamed", "call") == [
+        ("sample::bad", 2), ("sample::parent::child::nested", 14), ("sample::through_parent", 16)
+    ], result
+    assert not any("::super::" in path for f in result["findings"] for path in f.get("via", [])), result
+    assert rows("constructors") == [("sample::constructor", 3), ("sample::direct", 4)], result
+    assert rows("types") == [("sample::argument", 5)], result
+    visible = [("sample::surface::Alias", 8), ("sample::surface::Ticket", 7)]
+    assert rows("surface") == visible, result
+    assert rows("hidden") == sorted(visible + [("sample::surface::Hidden", 9)]), result
+
+
+def repeated_imports(ws, cli, run):
+    # All imports below use one token supplied by the caller. Neither a
+    # second compilation nor the constructor of Ticket spends another slot.
+    source = """#![allow(unused)]
+pub mod api { pub struct Ticket(pub i32); pub fn back() { crate::facade::body(); } }
+macro_rules! expose { ($t:ident, $a:ident, $b:ident) => { pub use crate::api::{$t as $a}; }; }
+macro_rules! local { ($t:ident) => { use crate::api::{$t as _}; }; }
+pub mod facade { expose!(Ticket, First, Second); pub fn body() { local!(Ticket); } }
+"""
+    policy = ws / "cratelens.toml"
+    policy.write_text("""version=1
+[[rules.forbid]]
+id="export"
+from="macro_waiver::facade::**"
+to=["macro_waiver::api::Ticket"]
+[[rules.gateway]]
+id="gate"
+targets=["macro_waiver::api::Ticket"]
+only_from=[]
+[[rules.acyclic]]
+id="modules"
+scope="module"
+[[rules.acyclic]]
+id="owners"
+scope="owner"
+[modules.macro_waiver]
+allow_internal={""=[],api=[],facade=["api"]}
+""")
+    code = ws / "src/lib.rs"
+    code.write_text(source)
+    policy.write_text(run([cli, "init"], ws))
+    for n in (1, 2, 3, 1):
+        names = ", ".join("$t as " + name for name in ["$a", "$b", "Third"][:n])
+        code.write_text(source.replace("$t as $a", names).replace("$t as _", ", ".join(["$t as _"] * n)))
+        result = json.loads(run([cli, "check", "--strict-waivers", "--format", "json"], ws, int(n > 1)))
+        assert not result["coverage"]["gaps"], result
+        for rule in ("export", "gate"):
+            for kind in ("import", "reexport"):
+                rows = [w for w in result["waiver_counts"] if w["rule"] == rule and w["key"]["kind"] == kind]
+                assert [sum(row[key] for row in rows) for key in ("observed", "allowed", "open")] == [
+                    n, 1, n - 1
+                ], rows
+        for rule in ("modules", "owners"):
+            rows = {row["key"]["source"]: row for row in result["waiver_counts"] if row["rule"] == rule}
+            edge = rows["macro_waiver::facade"]
+            assert (edge["observed"], edge["allowed"], edge["open"]) == (2 * n, 2, 2 * n - 2), edge
+            assert rows["macro_waiver::api"]["observed"] == 1, rows
+    # Both cfg arms spell the same anonymous import at one call. Counting
+    # only the maximum imports in a compilation would miss the second arm.
+    code.write_text(source.replace("use crate::api::{$t as _};", """
+        #[cfg(not(test))] use crate::api::{$t as _};
+        #[cfg(test)] use crate::api::{$t as _};
+    """))
+    result = json.loads(run([cli, "check", "--strict-waivers", "--format", "json"], ws, 1))
+    for rule in ("export", "gate"):
+        row, = [w for w in result["waiver_counts"] if w["rule"] == rule and w["key"]["kind"] == "import"]
+        assert (row["observed"], row["allowed"], row["open"]) == (2, 1, 1), row
+    policy.unlink()

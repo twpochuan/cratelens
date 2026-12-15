@@ -84,6 +84,30 @@ pub(super) fn reconcile(
                 r.occurrence.1 = rank;
             }
         }
+        // A shared macro argument can give several import leaves the same
+        // location. Use their effective bindings across units, never the
+        // compiler's per-unit import IDs. Even repeated "as _" counts.
+        let mut leaves = BTreeMap::new();
+        for r in refs {
+            if let Some(leaf) = &r.import_leaf {
+                let mut hash = DefaultHasher::new();
+                (r.occurrence.0, leaf).hash(&mut hash);
+                r.occurrence.0 = hash.finish();
+                let key = (
+                    &r.file,
+                    r.line,
+                    r.column,
+                    &r.source,
+                    &r.target,
+                    &r.kind,
+                    &r.origin,
+                    r.occurrence.0,
+                );
+                let rank = leaves.entry(key).or_insert(0);
+                r.occurrence.1 = *rank;
+                *rank += 1;
+            }
+        }
     }
     for ((_, _, file, line, column), (all, largest, label)) in guards {
         if all.len() > largest {

@@ -44,3 +44,10 @@ Within one compilation unit, let `writer` import `reader`. Adding a reverse refe
 ## Release evidence
 
 Use equivalent, host-independent fixtures for byte comparisons across operating systems and checkout paths. Preserve differences caused by genuinely different build configurations. Validate SARIF locations against the relative paths used in each fixture. Record installation and runtime behavior separately on clean machines using the packaged tools. These cases describe planned checks. Product measurements belong in the release evidence. [Cost and adoption measures](ASSESSMENT.md)
+
+The import controls use a shared macro argument to expose one, two and
+three aliases. Each real leaf counts once for direct, gateway and cycle
+rules, even if the alias is anonymous. Swapping a name after a glob cannot
+select its old sibling. A type and constructor reaching the same import
+through separate globs keep independent paths at the consumer. Only the
+direct export contributes the visibility and location of a public alias.

@@ -154,6 +154,37 @@ pub(crate) fn imported<'tcx>(
     index.get(&def).cloned()
 }
 
+// rustc leaves "super" segments unresolved. Use its enclosing modules
+// to collapse any leading "self::super::..." to one resolved parent.
+pub(crate) fn path_root(
+    tcx: TyCtxt<'_>,
+    id: HirId,
+    segments: &mut Vec<&hir::PathSegment<'_>>,
+) -> Option<DefId> {
+    let first = segments.first()?;
+    let start = usize::from(first.ident.name == kw::SelfLower);
+    let count = segments[start..]
+        .iter()
+        .take_while(|s| s.ident.name == kw::Super)
+        .count();
+    if count == 0 {
+        return first.res.opt_def_id();
+    }
+    let mut module = tcx.parent_module(id);
+    for _ in 0..count {
+        module = tcx.parent_module_from_def_id(module.to_local_def_id());
+    }
+    segments.drain(..start + count - 1);
+    Some(module.to_def_id())
+}
+
+// A rename only describes the first hop. Each producer supplies the
+// spelling for the next one, including on rustc versions that retain
+// multiple links in downstream metadata.
+pub(crate) fn direct(child: &ModChild) -> Option<Reexport> {
+    child.reexport_chain.first().copied()
+}
+
 pub(crate) fn children<'tcx>(tcx: TyCtxt<'tcx>, module: DefId) -> &'tcx [ModChild] {
     match module.as_local() {
         Some(local) => tcx.module_children_local(local),

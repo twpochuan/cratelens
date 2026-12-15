@@ -12,6 +12,13 @@ pub(crate) struct Declaration {
     pub trait_member: Option<(String, String)>,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Export {
+    pub key: String,
+    pub paths: Vec<String>,
+    pub upstream: Vec<(String, String)>,
+}
+
 #[derive(Clone, Default, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Reference {
     #[serde(default)]
@@ -46,11 +53,11 @@ pub(crate) struct Reference {
     #[serde(default)]
     pub impl_trait: Option<String>,
     #[serde(default)]
-    pub binding: Option<String>,
+    pub import_leaf: Option<String>,
     #[serde(default)]
     pub upstream: Vec<(String, String)>,
     #[serde(default)]
-    pub binding_links: Vec<(String, String, String)>,
+    pub exports: Vec<Export>,
 }
 
 impl Reference {

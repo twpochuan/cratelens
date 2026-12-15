@@ -1,4 +1,4 @@
-use super::Collector;
+use super::{Collector, Export};
 use crate::compiler::{self, Reexport};
 use crate::symbols::definition_path;
 use rustc_hir::def::{DefKind, Namespace, Res};
@@ -67,15 +67,14 @@ impl<'tcx> Collector<'_, 'tcx> {
         }
         if self.indexed_modules.insert(module) {
             for binding in self.tcx.module_children_local(module) {
-                if let Some(id) = binding.res.opt_def_id() {
-                    for reexport in &binding.reexport_chain {
-                        if let Some(import) = reexport.id().and_then(|item| item.as_local()) {
-                            self.imports
-                                .entry((module, binding.ident.name, id))
-                                .or_default()
-                                .push(import);
-                        }
-                    }
+                if let Some(id) = binding.res.opt_def_id()
+                    && let Some(reexport) = compiler::direct(binding)
+                    && let Some(import) = reexport.id().and_then(|item| item.as_local())
+                {
+                    self.imports
+                        .entry((module, binding.ident.name, id))
+                        .or_default()
+                        .push(import);
                 }
             }
         }
@@ -115,40 +114,17 @@ impl<'tcx> Collector<'_, 'tcx> {
         }
     }
 
-    fn binding_links(
-        &self,
-        import: &compiler::Import<'tcx>,
-        origin: DefId,
-    ) -> Vec<(String, String, String)> {
-        if !self.tcx.visibility(import.def).is_public() {
+    fn glob_members(&self, import: &compiler::Import<'tcx>, origin: DefId) -> Vec<Export> {
+        if import.alias.is_some() || self.tcx.def_kind(origin) != DefKind::Mod {
             return vec![];
         }
         let id = import.def.to_def_id();
-        if import.alias.is_some() {
-            // An import of a tuple struct or variant contributes one nominal
-            // reference. Only link a constructor that rustc also resolved on
-            // this very import, never an unrelated value of the same name.
-            if let Some(Res::Def(DefKind::Ctor(..), ctor)) = import.path.res.value_ns
-                && import.path.res.type_ns.and_then(|r| r.opt_def_id()) == Some(origin)
-                && self.tcx.parent(ctor) == origin
-            {
-                return vec![(
-                    self.binding_key(id, Some(Namespace::ValueNS)),
-                    self.binding_key(id, Some(Namespace::TypeNS)),
-                    String::new(),
-                )];
-            }
-            return vec![];
-        }
-        if self.tcx.def_kind(origin) != DefKind::Mod {
-            return vec![];
-        }
         let dest = self.tcx.parent_module(import.id).to_local_def_id();
         let exported: HashSet<_> = self
             .tcx
             .module_children_local(dest)
             .iter()
-            .filter(|c| c.vis.is_public() && c.reexport_chain.iter().any(|r| r.id() == Some(id)))
+            .filter(|c| c.vis.is_public() && compiler::direct(c).and_then(|r| r.id()) == Some(id))
             .map(|c| (c.ident.name, c.res))
             .collect();
         let children = compiler::children(self.tcx, origin);
@@ -159,10 +135,12 @@ impl<'tcx> Collector<'_, 'tcx> {
                 continue;
             }
             let ns = child.res.ns();
-            for &link in &child.reexport_chain {
-                for (to, tail) in self.upstream_bindings(link, name, ns, "") {
-                    links.push((format!("{}/{name}", self.binding_key(id, ns)), to, tail));
-                }
+            if let Some(link) = compiler::direct(child) {
+                links.push(Export {
+                    key: format!("{}/{name}", self.binding_key(id, ns)),
+                    paths: Vec::new(),
+                    upstream: self.upstream_bindings(link, name, ns, ""),
+                });
             }
         }
         links.sort();
@@ -181,7 +159,7 @@ impl<'tcx> Collector<'_, 'tcx> {
             return;
         };
         let name = binding.ident.name;
-        for &link in &binding.reexport_chain {
+        if let Some(link) = compiler::direct(binding) {
             if let Some(local) = link.id().and_then(|d| d.as_local()) {
                 imports.push((local, name, selected, tail.to_owned()));
             } else {
@@ -211,6 +189,7 @@ impl<'tcx> Collector<'_, 'tcx> {
             .first()
             .is_some_and(|s| s.ident.name == kw::PathRoot);
         segments.retain(|s| s.ident.name != kw::PathRoot);
+        let root = compiler::path_root(self.tcx, id, &mut segments);
         let Some((first, rest)) = segments.split_first() else {
             return Vec::new();
         };
@@ -221,8 +200,9 @@ impl<'tcx> Collector<'_, 'tcx> {
         let mut via = Vec::new();
         // Each resolved intermediate prefix can preserve a facade (e.g. std) that
         // the terminal definition no longer names (e.g. core::mem::drop).
-        for (index, segment) in segments.iter().enumerate() {
-            if let Some(def) = segment.res.opt_def_id() {
+        let definitions = std::iter::once(root).chain(rest.iter().map(|s| s.res.opt_def_id()));
+        for (index, def) in definitions.enumerate() {
+            if let Some(def) = def {
                 let mut name = definition_path(self.tcx, self.nominal(def));
                 for child in &segments[index + 1..] {
                     name.push_str("::");
@@ -231,10 +211,11 @@ impl<'tcx> Collector<'_, 'tcx> {
                 via.push(name);
             }
         }
-        let first_def = first
-            .res
-            .opt_def_id()
-            .or_else(|| rest.is_empty().then(|| path.res.opt_def_id()).flatten());
+        let first_def = if rest.is_empty() {
+            path.res.opt_def_id().or(root)
+        } else {
+            root
+        };
         let Some(first_def) = first_def else {
             return via;
         };
@@ -261,11 +242,11 @@ impl<'tcx> Collector<'_, 'tcx> {
                 break;
             };
             let bindings = compiler::children(self.tcx, module);
-            let expected = child.res.opt_def_id().or_else(|| {
-                (index + 1 == rest.len())
-                    .then(|| path.res.opt_def_id())
-                    .flatten()
-            });
+            let expected = if index + 1 == rest.len() {
+                path.res.opt_def_id().or_else(|| child.res.opt_def_id())
+            } else {
+                child.res.opt_def_id()
+            };
             let binding = bindings.iter().find(|binding| {
                 binding.ident.name == child.ident.name
                     && binding
@@ -380,9 +361,6 @@ impl<'tcx> Collector<'_, 'tcx> {
         } else {
             span
         };
-        let mut upstream = Vec::new();
-        let prefix = import.map_or(&[][..], |(_, i)| i.prefix.as_slice());
-        let via = self.provenance(path, prefix, id, &mut HashSet::new(), &mut upstream);
         let inferred_kind = match category {
             DefKind::Trait | DefKind::TraitAlias => "trait",
             DefKind::TyAlias
@@ -392,19 +370,64 @@ impl<'tcx> Collector<'_, 'tcx> {
             | DefKind::AssocTy => "type",
             _ => "value",
         };
-        let binding = import.map(|(_, i)| self.binding_key(i.def.to_def_id(), path.res.ns()));
         let kind = import.map(|(kind, _)| kind);
-        let links = import
-            .map(|(_, i)| self.binding_links(i, target))
-            .unwrap_or_default();
+        let leaf = import.map(|(_, leaf)| leaf);
+        let prefix = leaf.map_or(&[][..], |i| i.prefix.as_slice());
+        let public = leaf.filter(|i| self.tcx.visibility(i.def).is_public());
+        let mut exports = public.map_or_else(Vec::new, |i| self.glob_members(i, target));
+        // The type and its constructor count as one nominal import, but
+        // they can reach the leaf through different globs. Store each
+        // export's own route before combining paths on the import itself.
+        let constructor = leaf.and_then(|i| i.path.res.value_ns).filter(|res| {
+            path.res.ns() == Some(Namespace::TypeNS)
+                && matches!(res, Res::Def(DefKind::Ctor(..), ctor) if self.tcx.parent(*ctor) == target)
+        });
+        let mut via = Vec::new();
+        let mut upstream = Vec::new();
+        for res in std::iter::once(path.res).chain(constructor) {
+            let selected = hir::Path {
+                span: path.span,
+                res,
+                segments: path.segments,
+            };
+            let mut links = Vec::new();
+            let paths = self.provenance(&selected, prefix, id, &mut HashSet::new(), &mut links);
+            if let Some(public) = public {
+                exports.push(Export {
+                    key: self.binding_key(public.def.to_def_id(), res.ns()),
+                    paths: paths
+                        .iter()
+                        .cloned()
+                        .chain([definition_path(self.tcx, self.nominal(target))])
+                        .collect(),
+                    upstream: links.clone(),
+                });
+            }
+            if res == path.res {
+                via = paths;
+                upstream = links;
+            } else {
+                via.extend(paths);
+                upstream.extend(links);
+            }
+        }
         let prior = self.references.len();
         self.record_resolved(id, target, span, kind.unwrap_or(inferred_kind), via);
         if let Some(reference) = self.references.get_mut(prior) {
             upstream.sort();
             upstream.dedup();
             reference.upstream = upstream;
-            reference.binding = binding;
-            reference.binding_links = links;
+            reference.import_leaf = leaf.map(|leaf| {
+                let name = leaf.alias.as_ref().map_or("*", |alias| alias.name.as_str());
+                let namespace = match path.res.ns() {
+                    Some(Namespace::TypeNS) => "type",
+                    Some(Namespace::ValueNS) => "value",
+                    Some(Namespace::MacroNS) => "macro",
+                    None => "other",
+                };
+                format!("{namespace} {name}")
+            });
+            reference.exports = exports;
         }
     }
 }
