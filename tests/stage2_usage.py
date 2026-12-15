@@ -142,6 +142,7 @@ to = ["internal::cross_crate"]
             del run["coverage"]["usage_only_gap"]
         elif mutation == "legacy":
             copy_of_run["schema_version"] = 1
+            del copy_of_run["rust_evidence_version"]
         elif mutation == "absent":
             copy_of_run["policy_snapshot"]["rules"]["usage"]["kind"] = "forbid"
         elif mutation == "other":
@@ -160,7 +161,8 @@ to = ["internal::cross_crate"]
             key = "commit" if mutation == "compiler" else "profile"
             run["execution"][mutation][key] = " "
         item = direct(aggregate, copy_of_run)
-        assert not item["after_complete"] and item["change"] == "coverage_changed", (mutation, item)
+        expected = "identity_changed" if mutation == "legacy" else "coverage_changed"
+        assert not item["after_complete"] and item["change"] == expected, (mutation, item)
 
 
 def derive_and_test_usage(ws):
@@ -200,6 +202,41 @@ def derive_and_test_usage(ws):
     assert all(f["severity"] == "error" for f in dead.values())
 
 
+def shadowed_macros(ws):
+    code, policy = usage_owners.library(ws)
+    policy.write_text(usage_owners.GATE)
+    normal = "macro_rules! emit {()=>{2}}\n#[test] fn live(){assert_eq!(emit!(),2);}\n"
+    extra = "#[cfg(test)] macro_rules! emit {()=>{1}}\n#[test] fn other(){assert_eq!(emit!(),1);}\n"
+    for pair in [normal + extra, extra + normal]:
+        code.write_text(pair)
+        assert not check(ws, 0)["findings"]
+        assert subprocess.check_output([CLI, "init"], cwd=ws)
+    policy.write_text(usage_owners.GATE + "include_tests=false\n")
+    dead, = check(ws, 1)["findings"]
+    assert dead["location"]["line"] == 3, dead
+    policy.write_text(usage_owners.GATE)
+    code.write_text(extra.splitlines()[0] + "\n" + normal)
+    dead, = check(ws, 1)["findings"]
+    assert dead["location"]["line"] == 1 and dead["source"].startswith("unproven:"), dead
+
+    policy.write_text(usage_owners.GATE + 'from="example::emit"\nroots=["example::emit"]\n')
+    code.write_text(normal + extra.splitlines()[0])
+    dead, = check(ws, 1)["findings"]
+    assert dead["location"]["line"] == 3 and dead["paths"]["source"] == "example::emit#1", dead
+
+    # The extra definition appears in one scenario only. The same
+    # invocation in the default build keeps just the original alive.
+    manifest = ws / "Cargo.toml"
+    manifest.write_text(manifest.read_text() + "[features]\nextra=[]\n")
+    policy.write_text(usage_owners.GATE + 'from="example::emit"\n[scenarios.plain]\n[scenarios.other]\nfeatures=["extra"]\n')
+    code.write_text(normal.replace("#[test]", '#[cfg(not(feature="extra"))] #[test]')
+                    + extra.replace("cfg(test)", 'cfg(feature="extra")'))
+    assert not check(ws, 0)["findings"]
+    code.write_text(code.read_text().split("#[test] fn other")[0])
+    dead, = check(ws, 1)["findings"]
+    assert (dead["scenario"], dead["location"]["line"]) == ("other", 3), dead
+
+
 def forwarded_glob(ws):
     (ws / "Cargo.toml").write_text('[workspace]\nmembers=["api","gate"]\nresolver="3"\n')
     for name, extra in [("api", "publish=false"), ("gate", '[dependencies]\napi={path="../api"}')]:
@@ -227,6 +264,8 @@ def main():
         ["rustup", "show", "active-toolchain"], cwd=ROOT, encoding="utf-8").split()[0])
     usage_owners.verify(CLI, check)
     public_routes.verify(check)
+    with tempfile.TemporaryDirectory(prefix="cratelens shadowed macros ") as tmp:
+        shadowed_macros(Path(tmp))
     with tempfile.TemporaryDirectory(prefix="cratelens reexports ") as tmp:
         forwarded_glob(Path(tmp))
     with tempfile.TemporaryDirectory(prefix="cratelens usage ") as tmp:

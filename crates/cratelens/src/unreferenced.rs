@@ -1,5 +1,5 @@
 use crate::boundaries::valid_pattern;
-use crate::judge::{Reference, matches};
+use crate::judge::{Identity, Reference, ScanName, matches};
 use crate::report::{Finding, Location, Severity};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,7 +59,7 @@ type Graph<'a> = BTreeMap<Node<'a>, BTreeSet<Node<'a>>>;
 
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) struct ItemKey {
-    name: String,
+    name: ScanName,
     location: Location,
     // Separate templates within this scan, never across edits.
     template: u64,
@@ -67,13 +67,13 @@ pub(crate) struct ItemKey {
 
 fn item_key(def: &Reference) -> ItemKey {
     ItemKey {
-        name: def.declaration(),
+        name: def.scan_name(),
         location: def.location(),
         template: def.occurrence.0,
     }
 }
 
-type Candidate = (ItemKey, String, String);
+type Candidate = (ItemKey, [String; 3]);
 
 // A declaration without a portable owner may share its location with
 // other expansions. Keep each unit's actual nodes until all runs arrive.
@@ -96,6 +96,9 @@ type Site = (ItemKey, Option<Anchor>);
 // Siblings can be renumbered by cfg. Their written sites cannot move
 // during the check, but are never portable allowances.
 fn written_owner(definitions: &BTreeMap<Node<'_>, &Reference>, r: &Reference) -> Option<Anchor> {
+    if r.written_macro() {
+        return Some(Anchor::Written(vec![item_key(r)]));
+    }
     let mut chain = Vec::new();
     let mut item = r;
     for _ in 0..32 {
@@ -104,12 +107,12 @@ fn written_owner(definitions: &BTreeMap<Node<'_>, &Reference>, r: &Reference) ->
             return None;
         }
         chain.push(ItemKey {
-            name: format!("{}:{name}", item.categories.1),
+            name: (format!("{}:{name}", item.categories.1), vec![]),
             location: item.location(),
             template: item.occurrence.0,
         });
         item = definitions.get(&(r.target_unit.as_str(), *parent))?;
-        if !item.target_key.unproven() {
+        if !item.needs_anchor() {
             chain.push(item_key(item));
             return Some(Anchor::Written(chain));
         }
@@ -119,12 +122,15 @@ fn written_owner(definitions: &BTreeMap<Node<'_>, &Reference>, r: &Reference) ->
 
 // Only follow compiler-proven derive relations within one unit. A used
 // macro or same-site sibling does not make all its products reachable.
-fn derived_owner(definitions: &BTreeMap<Node<'_>, &Reference>, r: &Reference) -> Option<ItemKey> {
+fn derived_owner(definitions: &BTreeMap<Node<'_>, &Reference>, r: &Reference) -> Option<Anchor> {
     let mut parent = r.usage.as_ref()?.derived_in?;
     for _ in 0..32 {
         let def = definitions.get(&(r.target_unit.as_str(), parent))?;
-        if !def.target_key.unproven() {
-            return Some(item_key(def));
+        if !def.needs_anchor() {
+            return Some(Anchor::Derived(item_key(def)));
+        }
+        if let Some(anchor) = written_owner(definitions, def) {
+            return Some(anchor);
         }
         parent = def.usage.as_ref()?.derived_in?;
     }
@@ -135,7 +141,7 @@ fn derived_owner(definitions: &BTreeMap<Node<'_>, &Reference>, r: &Reference) ->
 pub(crate) struct Observation {
     pub roots: BTreeMap<String, BTreeSet<String>>,
     pub reached: BTreeSet<ItemKey>,
-    candidates: BTreeMap<ItemKey, (String, String)>,
+    candidates: BTreeMap<ItemKey, [String; 3]>,
     pending: BTreeMap<Site, BTreeMap<String, Members>>,
     confirmed: Vec<Candidate>,
     pub uncertain: bool,
@@ -173,13 +179,13 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
         if r.usage.is_some()
             || matches!(
                 r.kind.as_str(),
-                "api" | "api_hidden" | "usage_export" | "usage_field"
+                "api" | "api_hidden" | "usage_export" | "usage_signature"
             )
         {
             labels.insert(target, r.target.as_str());
         }
         if let Some(d) = &r.usage {
-            if d.candidate {
+            if d.candidate || d.written_in.is_some() {
                 declarations.insert(target, r);
             }
             for reason in &d.roots {
@@ -248,8 +254,10 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
                 graph.entry(source).or_default().insert((source.0, link));
             }
             exports.push((module, target, &r.source));
-        } else if matches!(r.kind.as_str(), "api" | "api_hidden" | "usage_field") {
-            exposed.entry(source).or_default().insert(target);
+        } else if matches!(r.kind.as_str(), "api" | "api_hidden" | "usage_signature") {
+            if !r.restricted_trait {
+                exposed.entry(source).or_default().insert(target);
+            }
         } else if (r.is_dependency() && !matches!(r.kind.as_str(), "import" | "reexport"))
             || r.kind == "construct"
         {
@@ -288,20 +296,34 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
         }
     }
     for (&node, &reference) in &declarations {
+        if !reference.usage.as_ref().is_some_and(|d| d.candidate) {
+            continue;
+        }
         let key = item_key(reference);
         let used = reached.contains(&node);
-        let selected = selects(&rule.from, reference);
-        if reference.target_key.unproven() {
+        // An exact selector also selects a shadowed candidate. Never use
+        // this extra spelling to root another declaration.
+        let selected = selects(&rule.from, reference)
+            || matches!(&reference.target_key, Identity::Shadowed(name) if matches(&rule.from, name));
+        let symbol = reference.target_key.name(&reference.target);
+        let paths = || {
+            [
+                reference.declaration(),
+                symbol.into(),
+                reference.target.clone(),
+            ]
+        };
+        if reference.needs_anchor() {
             let anchor = written_owner(&declarations, reference)
-                .or_else(|| derived_owner(&declarations, reference).map(Anchor::Derived));
+                .or_else(|| derived_owner(&declarations, reference));
             let leaf = reference
                 .usage
                 .as_ref()
                 .and_then(|d| d.written_in.as_ref())
                 .map(|(_, name)| name.as_str())
-                .unwrap_or_else(|| reference.target.rsplit("::").next().unwrap_or(""));
+                .unwrap_or_else(|| symbol.rsplit("::").next().unwrap_or(""));
             let mut site = key.clone();
-            site.name = reference.owner_path(&format!("{}:{leaf}", reference.categories.1));
+            site.name.0 = reference.owner_path(&format!("{}:{leaf}", reference.categories.1));
             let members = result
                 .pending
                 .entry((site, anchor))
@@ -311,9 +333,7 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
             members.declarations += 1;
             members.used |= used;
             if selected && !used {
-                members
-                    .absent
-                    .push((key, reference.target.clone(), reference.target.clone()));
+                members.absent.push((key, paths()));
             }
             continue;
         }
@@ -321,13 +341,7 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
             result.reached.insert(key.clone());
         }
         if selected {
-            result.candidates.insert(
-                key,
-                (
-                    reference.target_key.name(&reference.target).into(),
-                    reference.target.clone(),
-                ),
-            );
+            result.candidates.insert(key, paths());
         }
     }
     result
@@ -402,13 +416,8 @@ impl Observation {
         self.candidates
             .iter()
             .filter(|(key, _)| !reached.contains(key))
-            .map(|(item, (symbol, display))| (item, symbol, display))
-            .chain(
-                self.confirmed
-                    .iter()
-                    .map(|(item, symbol, display)| (item, symbol, display)),
-            )
-            .map(|(item, symbol, display)| Finding {
+            .chain(self.confirmed.iter().map(|(item, paths)| (item, paths)))
+            .map(|(item, [source, symbol, display])| Finding {
                 paths: Some(crate::report::Paths {
                     source: display.clone(),
                     target: display.clone(),
@@ -416,7 +425,7 @@ impl Observation {
                 }),
                 rule: rule.id.clone(),
                 kind: "unreferenced".into(),
-                source: item.name.clone(),
+                source: source.clone(),
                 target: symbol.clone(),
                 origin: "source".into(),
                 reason: if rule.reason.is_empty() {

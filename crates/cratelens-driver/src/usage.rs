@@ -21,8 +21,20 @@ pub(crate) struct Declaration {
 }
 
 fn written_parent(tcx: TyCtxt<'_>, id: DefId) -> Option<DefId> {
-    let parent = tcx.opt_parent(id)?;
+    // Async bodies, closures and inline constants share their enclosing
+    // HIR owner. Use the same parent as the recorded edges.
+    let parent = tcx
+        .local_def_id_to_hir_id(tcx.opt_parent(id)?.as_local()?)
+        .owner
+        .to_def_id();
     let kind = tcx.def_kind(parent);
+    if kind == DefKind::Mod {
+        // Only modules nested in a body need an enclosing anchor.
+        return std::iter::successors(Some(parent), |id| tcx.opt_parent(*id))
+            .take(32)
+            .any(|p| tcx.def_kind(p) != DefKind::Mod)
+            .then_some(parent);
+    }
     if matches!(
         kind,
         DefKind::Fn | DefKind::AssocFn | DefKind::Static { .. }
@@ -110,7 +122,14 @@ pub(crate) fn declaration(tcx: TyCtxt<'_>, id: DefId) -> Option<Declaration> {
     };
     // Imports have separate resolved export edges, including glob leaves.
     let public = kind != DefKind::Use && api_kind(tcx, local).is_some();
-    let exposed_by = public
+    // A public subtrait can make the value usable through an
+    // inherited bound even if rustc does not export the named type.
+    let inherent = owner_type.is_some_and(|ty| ty.is_local() && tcx.visibility(ty).is_public())
+        && tcx
+            .impl_of_assoc(id)
+            .is_some_and(|imp| !tcx.impl_is_of_trait(imp))
+        && tcx.visibility(id).is_public();
+    let exposed_by = (public || inherent)
         .then(|| {
             owner_type
                 .filter(|p| p.is_local())
@@ -165,13 +184,15 @@ pub(crate) fn declaration(tcx: TyCtxt<'_>, id: DefId) -> Option<Declaration> {
     }
     // A written local item's position is useful within this checkout.
     // The compiler's block ordinals cannot identify it across edits.
-    let written_in = if candidate && !span.from_expansion() && generated_by.is_empty() {
-        written_parent(tcx, id)
-            .zip(tcx.opt_item_name(id))
-            .map(|(parent, name)| (parent.index.as_u32(), name.to_string()))
-    } else {
-        None
-    };
+    let written_in =
+        if (candidate || kind == DefKind::Mod) && !span.from_expansion() && generated_by.is_empty()
+        {
+            written_parent(tcx, id)
+                .zip(tcx.opt_item_name(id))
+                .map(|(parent, name)| (parent.index.as_u32(), name.to_string()))
+        } else {
+            None
+        };
     Some(Declaration {
         written_in,
         generated_by,

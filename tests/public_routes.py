@@ -42,6 +42,10 @@ pub fn hidden() -> impl Sized { dep::Blocked }
 pub fn callbacks<F: Fn(dep::Blocked), G: FnMut(dep::Blocked) -> dep::Param>(_: F, _: G) {}
 pub fn generic<F: dep::Family<dep::Blocked, Pick<dep::Param> = u8>>(_: F) {}
 pub fn higher<F: for<'a> Fn(&'a dep::Blocked) -> dep::Param>(_: F) {}
+pub fn projected<F: dep::Sub>() where F::Pick<dep::Param>: Default {}
+pub fn concrete<T>() where dep::R: dep::Family<T> {}
+pub fn nested<T>() where Vec<dep::Blocked>: IntoIterator<Item=T> {}
+fn private<T>() where dep::Blocked: Into<T> {}
 """)
         client.write_text("""use dep::*;
 pub fn call() {
@@ -50,17 +54,54 @@ pub fn call() {
     demo::callbacks(|_: Blocked| {}, |_: Blocked| Param);
     demo::generic(R);
     demo::higher(|_: &Blocked| Param);
+    demo::projected::<R>();
+    demo::concrete::<Blocked>();
+    demo::nested::<Blocked>();
 }
 """)
         subprocess.run(cargo, cwd=top / "client", check=True)
         policy.write_text('version=1\n[[rules.public_api_forbid]]\nid="sealed"\ncrate="demo"\n'
-                          'include_doc_hidden=true\nforbid_types=["dep::Blocked","dep::Param"]\n')
+                          'include_doc_hidden=true\nforbid_types=["dep::Blocked","dep::Param","dep::R"]\n')
         report = check(libroot, 1)
         pairs = [(f["paths"]["source"], f["paths"]["target"]) for f in report["findings"]]
         assert sorted(pairs) == sorted(
             [(source, target) for source in ["demo::inherited", "demo::ordinary", "demo::generic",
                                              "demo::higher", "demo::callbacks"]
-             for target in ["dep::Blocked", "dep::Param"]] + [("demo::callbacks", "dep::Blocked")]), pairs
+             for target in ["dep::Blocked", "dep::Param"]]
+            + [("demo::callbacks", "dep::Blocked"), ("demo::projected", "dep::Blocked"),
+               ("demo::projected", "dep::Param"), ("demo::nested", "dep::Blocked"),
+               ("demo::concrete", "dep::R")]), pairs
+
+        policy.write_text('version=1\n[[rules.unreferenced]]\nseverity="error"\n'
+                          'from="demo::private::Value::inspect"\ninclude_tests=false\n')
+        hidden = """mod private {
+            pub struct Value;
+            impl Value { pub fn inspect(self) {} }
+            pub trait Values: Iterator<Item=Value> {}
+            impl Values for std::vec::IntoIter<Value> {}
+        }
+        """
+        read = "pub fn read(){demo::make().next().unwrap().inspect();}"
+        make = "pub fn make()->impl private::Values {vec![private::Value].into_iter()}"
+        client.write_text(read)
+        lib.write_text(hidden + make)
+        subprocess.run(cargo, cwd=top / "client", check=True)
+        assert not check(libroot, 0)["findings"]
+        lib.write_text(hidden + make.replace("private::Values", "Sized"))
+        failed = subprocess.run(cargo, cwd=top / "client", capture_output=True)
+        assert failed.returncode and b"E0599" in failed.stderr, failed.stderr
+        dead, = check(libroot, 1)["findings"]
+        assert dead["paths"]["source"].endswith("::inspect"), dead
+        lib.write_text(hidden.replace("pub trait", "pub(crate) trait") + make)
+        failed = subprocess.run(cargo, cwd=top / "client", capture_output=True)
+        assert failed.returncode and b"private" in failed.stderr, failed.stderr
+        dead, = check(libroot, 1)["findings"]
+        assert dead["paths"]["source"].endswith("::inspect"), dead
+        client.write_text("pub fn read(mut x:impl demo::Public){x.next().unwrap().inspect();}")
+        for definition in [hidden, hidden.replace("pub trait", "pub(crate) trait")]:
+            lib.write_text(definition + "pub trait Public:private::Values {}")
+            subprocess.run(cargo, cwd=top / "client", check=True)
+            assert not check(libroot, 0)["findings"]
 
         policy.write_text('version=1\n[[rules.unreferenced]]\nid="unused"\nseverity="error"\n'
                           'from="demo::private::**"\ninclude_tests=false\n')

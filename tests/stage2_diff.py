@@ -195,6 +195,7 @@ def failed_policy(ws):
             assert not change["rules"] and not change["waivers"] and not change["scenarios"]
             assert {r["change"] for r in change["counts"]} == {"policy_unknown"}
     sentinel = json.loads(observed.read_bytes())
+    del sentinel["rust_evidence_version"]
     sentinel.update(schema_version=1, execution={"units": [], "compiler": None, "configuration": None})
     observed.write_text(json.dumps(sentinel))
     assert compare(observed, baseline)["initial_adoption"]
@@ -399,7 +400,7 @@ def main():
         assert "Analyzer changed" not in run(offline, "diff", base, head, status=0)
         head.write_text(json.dumps(waived))
         historical_waiver = {**waived, "schema_version": 1}
-        for field in ("scenarios", "policy_snapshot", "comparison"):
+        for field in ("scenarios", "policy_snapshot", "comparison", "rust_evidence_version"):
             historical_waiver.pop(field, None)
         base.write_text(json.dumps(historical_waiver))
         unchanged = json.loads(run(offline, "diff", base, head, "--format", "json", status=0))
@@ -411,9 +412,9 @@ def main():
         probe(2, "coverage_changed")
         cfg.write_text(POLICY)
         historical = {**orig, "schema_version": 1}
-        historical.pop("policy_snapshot")
+        del historical["policy_snapshot"], historical["rust_evidence_version"]
         base.write_text(json.dumps(historical))
-        probe(0, "legacy_policy_unknown")
+        probe(0, "identity_changed")
         env["CRATELENS_BASE_SHA"] = "0" * 40
         run(offline, "diff", base, head, status=3, env=env)
         run(w, "check", "--base", base, status=3, env=env)

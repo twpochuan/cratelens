@@ -203,7 +203,11 @@ pub(crate) fn changes(
             && a.rules
                 .get(rule)
                 .zip(b.rules.get(rule))
-                .is_some_and(|(old, new)| old["kind"] == new["kind"]);
+                // A historical rule ID may have no rule kind. It cannot
+                // prove that a missing Rust key represents a new finding.
+                .is_some_and(|(old, new)| {
+                    old.is_null() || new.is_null() || old["kind"] == new["kind"]
+                });
         let before_complete = complete(&a, &id) && (!identity_changed || old.0 > 0);
         let after_complete = complete(&b, &id) && (!identity_changed || new.0 > 0);
         let class = if !known {

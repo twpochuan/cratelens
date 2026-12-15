@@ -52,6 +52,8 @@ pub(crate) struct Reference {
     target_key: Identity,
     #[serde(skip_serializing_if = "Identity::plain")]
     origin_key: Identity,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    restricted_trait: bool,
     via: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     import_leaf: Option<String>,
@@ -348,6 +350,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             module_index: self.tcx.parent_module(id).to_def_id().index.as_u32(),
             origin,
             import_leaf: None,
+            restricted_trait: false,
             route: Vec::new(),
             upstream: Vec::new(),
             exports: Vec::new(),

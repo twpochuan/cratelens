@@ -40,6 +40,7 @@ def failures(ws, run, current, failed):
     # Simulate an early schema 1 return with no allowance inventory.
     for code in [2, 3]:
         legacy = dict(failed, schema_version=1, policy_snapshot=None)
+        legacy.pop("rust_evidence_version", None)
         if code == 2:
             legacy.update(configuration_errors=[], verdict="INCOMPLETE", exit_code=2,
                           coverage={"gaps": [{"code": "compile_failed", "detail": "no build"}],

@@ -270,6 +270,15 @@ fn test_only() {
     { fn inner() {} inner(); }
 }
 #[test] fn live() { test_only(); }
+pub async fn task() { const N: u8 = 1; let _ = N; }
+pub fn local() {
+    mod helper { pub mod inner { pub fn nested() {} } }
+    helper::inner::nested();
+    #[derive(Clone, Copy)] struct V;
+    let _ = V;
+    let _ = (|| { const N: u8 = 1; N })();
+    let _ = const { const N: u8 = 1; N };
+}
 """)
     assert not check(ws, 0)["findings"]
     assert subprocess.check_output([cli, "init"], cwd=ws)

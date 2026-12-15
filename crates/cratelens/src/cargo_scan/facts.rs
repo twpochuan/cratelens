@@ -148,7 +148,7 @@ fn dependencies(
     artifacts: &[Artifact],
     inputs: &BTreeMap<String, BTreeSet<PathBuf>>,
     owners: &mut BTreeMap<String, Rc<str>>,
-) {
+) -> BTreeMap<String, Rc<str>> {
     let mut by_path = BTreeMap::<_, Vec<_>>::new();
     for (id, paths) in inputs {
         if !owners.contains_key(id) {
@@ -191,14 +191,20 @@ fn dependencies(
                 .insert((&artifact.package_id, target.clone()));
         }
     }
+    // The portable name can survive a version upgrade. Within this
+    // checkout two package IDs can never supply the same nominal type.
+    let mut exact = owners.clone();
     for (id, candidates) in matches {
         if candidates.len() == 1
-            && let Some((_, Some(key))) = candidates.into_iter().next()
-            && packages[&key].len() == 1
+            && let Some((package, Some(key))) = candidates.into_iter().next()
         {
-            owners.insert(id.clone(), key.into());
+            exact.insert(id.clone(), format!("{key}/{package}").into());
+            if packages[&key].len() == 1 {
+                owners.insert(id.clone(), key.into());
+            }
         }
     }
+    exact
 }
 
 pub(super) fn reconcile(
@@ -338,7 +344,7 @@ pub(super) fn reconcile(
         }
         scan.units.push(label);
     }
-    dependencies(&build.artifacts, &inputs, &mut owners);
+    let exact = dependencies(&build.artifacts, &inputs, &mut owners);
     for r in &mut scan.refs {
         if inputs.contains_key(&r.target_unit) && !owners.contains_key(&r.target_unit) {
             r.target_key = Identity::Unproven;
@@ -348,6 +354,9 @@ pub(super) fn reconcile(
             .is_some_and(|id| inputs.contains_key(id) && !owners.contains_key(id))
         {
             r.origin_key = Identity::Unproven;
+        }
+        if let Some(decl) = &mut r.usage {
+            decl.receiver = r.target_key.resolve(&exact).map(Box::new);
         }
         r.source_key.qualify(&owners);
         r.target_key.qualify(&owners);

@@ -209,7 +209,9 @@ pub(super) fn parse(value: &Value) -> Result<Input, String> {
     if !matches!(d.schema_version, 1 | 2) {
         return Err(format!("unsupported report schema {}", d.schema_version));
     }
-    if value.get("rust_evidence_version").is_some() && d.rust_evidence_version != Some(1) {
+    if value.get("rust_evidence_version").is_some()
+        && (d.schema_version != 2 || d.rust_evidence_version != Some(1))
+    {
         return Err("unsupported Rust evidence version".into());
     }
     check_run(&d.overall, d.schema_version, !d.scenarios.is_empty())?;

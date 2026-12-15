@@ -3,8 +3,14 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+// Ordered Cargo identities distinguish receiver arguments within a scan.
+// A package ID can contain an absolute path. Never put one into a report.
+pub(crate) type ScanName = (String, Vec<Rc<str>>);
+
 #[derive(Clone, Default, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Declaration {
+    #[serde(skip)]
+    pub receiver: Option<Box<ScanName>>,
     pub candidate: bool,
     pub derived_in: Option<u32>,
     pub written_in: Option<(u32, String)>,
@@ -34,20 +40,30 @@ pub(crate) enum Identity {
 }
 
 impl Identity {
-    // The driver only knows compiler-local crate IDs. Resolve every nested
-    // type to its Cargo target before granting any authority to that key.
+    // Resolve each nested type in order. The in-memory declaration key
+    // uses exact packages. Portable grants use only verified target names.
+    pub(crate) fn resolve(&self, owners: &BTreeMap<String, Rc<str>>) -> Option<ScanName> {
+        let Self::Linked(link) = self else {
+            return None;
+        };
+        if link.1.is_empty() || link.0.matches('@').count() != link.1.len() {
+            return None;
+        }
+        let slots = link
+            .1
+            .iter()
+            .map(|id| owners.get(id).cloned())
+            .collect::<Option<_>>()?;
+        Some((link.0.clone(), slots))
+    }
+
     pub(crate) fn qualify(&mut self, owners: &BTreeMap<String, Rc<str>>) {
-        if let Self::Linked(link) = self {
-            let mut name = std::mem::take(&mut link.0);
-            if link.1.is_empty() || name.matches('@').count() != link.1.len() {
+        if matches!(self, Self::Linked(_)) {
+            let Some((mut name, slots)) = self.resolve(owners) else {
                 *self = Self::Unproven;
                 return;
-            }
-            for id in &link.1 {
-                let Some(scope) = owners.get(id) else {
-                    *self = Self::Unproven;
-                    return;
-                };
+            };
+            for scope in slots {
                 if name.len() + scope.len() + 3 > 4096 {
                     *self = Self::Unproven;
                     return;
@@ -88,6 +104,8 @@ pub(crate) struct Reference {
     pub origin_key: Identity,
     #[serde(default)]
     pub usage: Option<Declaration>,
+    #[serde(default)]
+    pub restricted_trait: bool,
     pub categories: (String, String),
     pub source_index: u32,
     pub target_index: u32,
@@ -144,6 +162,37 @@ impl Reference {
 
     pub(crate) fn destination(&self, name: &str) -> String {
         qualified(self.target_owner.as_deref(), name)
+    }
+
+    pub(crate) fn written_macro(&self) -> bool {
+        self.categories.1 == "macro"
+            && matches!(self.target_key, Identity::Plain | Identity::Shadowed(_))
+            && self.origin_unit.is_none()
+            && self
+                .usage
+                .as_ref()
+                .is_some_and(|d| d.generated_by.is_empty())
+    }
+
+    pub(crate) fn scan_name(&self) -> ScanName {
+        if self.written_macro() {
+            // A namesake in just one scenario can change the suffix and
+            // make the portable key unproven in that build alone.
+            (
+                self.owner_path(self.target_key.name(&self.target)),
+                Vec::new(),
+            )
+        } else if let Some(link) = self.usage.as_ref().and_then(|d| d.receiver.as_deref()) {
+            (self.owner_path(&link.0), link.1.clone())
+        } else {
+            (self.declaration(), Vec::new())
+        }
+    }
+
+    pub(crate) fn needs_anchor(&self) -> bool {
+        self.written_macro()
+            || (self.target_key.unproven()
+                && self.usage.as_ref().is_none_or(|d| d.receiver.is_none()))
     }
 
     pub(crate) fn declaration(&self) -> String {
@@ -241,7 +290,7 @@ impl Reference {
                 | "unsafe"
                 | "ffi"
                 | "usage_export"
-                | "usage_field"
+                | "usage_signature"
         )
     }
 }

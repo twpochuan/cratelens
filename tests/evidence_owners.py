@@ -228,6 +228,48 @@ def namesakes(ws, cli):
     manifest.write_text(PACKAGE)
 
 
+def versions(ws, cli):
+    # A package upgrade does not rename a definition in the public report.
+    # Within this checkout, however, Cargo's different instantiations are distinct.
+    second = ws / "wire-b/Cargo.toml"
+    previous = second.read_text()
+    second.write_text(previous.replace("wire-b", "wire-a").replace("0.1.0", "0.1.1"))
+    manifest = ws / "Cargo.toml"
+    body = (PACKAGE + '[dependencies]\na={package="wire-a",path="wire-a"}\n'
+            'b={package="wire-a",path="wire-b"}\n[workspace]\nexclude=["wire-a","wire-b"]\n'
+            '[features]\nextra=[]\n')
+    manifest.write_text(body)
+    (ws / "cratelens.toml").write_text('version=1\n[[rules.unreferenced]]\n'
+        'from="demo::Wrapper::act"\nseverity="error"\n[scenarios.default]\n[scenarios.extra]\nfeatures=["extra"]\n')
+    code = """struct Wrapper<T>(T);
+#[cfg(not(feature="extra"))] use a::Item;
+#[cfg(feature="extra")] use b::Item;
+impl Wrapper<Item> { fn act() {} }
+#[cfg(not(feature="extra"))] #[test] fn first() { Wrapper::<a::Item>::act(); }
+"""
+    src = ws / "src/lib.rs"
+    src.write_text(code)
+    report = check(cli, ws, 1)
+    dead, = report["findings"]
+    assert dead["scenario"] == "extra" and dead["paths"]["source"].endswith("::act"), dead
+    assert "path+" not in dead["source"] and str(ws) not in dead["source"], dead
+    policy = ws / "cratelens.toml"
+    original = policy.read_text()
+    grant, = approve(cli, ws)
+    assert grant["scenario"] == "extra", grant
+    src.write_text(code.split("#[cfg(not(feature=\"extra\"))] #[test]")[0])
+    reopened, = check(cli, ws, 1)["findings"]
+    assert reopened["scenario"] == "default", reopened
+    policy.write_text(original.replace("scenarios.default", "scenarios.last"))
+    src.write_text(code.replace("use b::Item", "use a::Item"))
+    assert not check(cli, ws, 0)["findings"]
+    # A namesake loaded only by the second build must not split the same receiver.
+    src.write_text(src.read_text() + '#[cfg(feature="extra")] fn second(_: b::Item) {}')
+    assert not check(cli, ws, 0)["findings"]
+    second.write_text(previous)
+    manifest.write_text(PACKAGE)
+
+
 def exports_and_platform(ws, cli):
     src = ws / "src/lib.rs"
     policy = ws / "cratelens.toml"
@@ -314,7 +356,7 @@ def migration(ws, cli):
     src.write_text("pub fn blocked() {} pub fn call() { blocked(); }")
     report = check(cli, ws, 1)
     assert report["rust_evidence_version"] == 1
-    # Model the older schema 2 key in the same native configuration.
+    # Older keys can predate the snapshot as well as the generation marker.
     old, new = ws / "old.json", ws / "new.json"
     new.write_text(json.dumps(report))
     del report["rust_evidence_version"]
@@ -322,17 +364,20 @@ def migration(ws, cli):
     source = finding.pop("paths")["source"]
     finding["source"] = source
     report["waiver_counts"][0]["key"]["source"] = source
-    old.write_text(json.dumps(report))
-    inline = check(cli, ws, 1, "--base", old)["comparison"]
-    for a, b in [(old, new), (new, old)]:
-        result = json.loads(subprocess.check_output([cli, "diff", a, b, "--format", "json"], cwd=ws))
-        if a == old:
-            assert result == inline
-        assert len(result["counts"]) == 2 and all(
-            row["change"] == "identity_changed" and row["before_complete"] != row["after_complete"]
-            for row in result["counts"]), result
-        summary = subprocess.check_output([cli, "diff", a, b], cwd=ws)
-        assert b"Rust evidence keys changed" in summary
+    legacy = dict(report, schema_version=1)
+    del legacy["policy_snapshot"]
+    for previous in [report, legacy]:
+        old.write_text(json.dumps(previous))
+        inline = check(cli, ws, 1, "--base", old)["comparison"]
+        for a, b in [(old, new), (new, old)]:
+            result = json.loads(subprocess.check_output([cli, "diff", a, b, "--format", "json"], cwd=ws))
+            if a == old:
+                assert result == inline
+            assert len(result["counts"]) == 2 and all(
+                row["change"] == "identity_changed" and row["before_complete"] != row["after_complete"]
+                for row in result["counts"]), result
+            summary = subprocess.check_output([cli, "diff", a, b], cwd=ws)
+            assert b"Rust evidence keys changed" in summary
     # A previously valid key cannot silently approve a new generation.
     prior = report["waiver_counts"][0]
     key = ", ".join(k + "=" + json.dumps(v) for k, v in prior["key"].items())
@@ -341,9 +386,8 @@ def migration(ws, cli):
     reopened = check(cli, ws, 1)
     assert {f["kind"] for f in reopened["findings"]} == {"call", "unused_allow"}
     config.write_text(CALL)
-    for value in [999, None, True]:
-        report["rust_evidence_version"] = value
-        old.write_text(json.dumps(report))
+    for base, value in [(report, 999), (report, None), (report, True), (legacy, 1)]:
+        old.write_text(json.dumps(dict(base, rust_evidence_version=value)))
         invalid = subprocess.run([cli, "diff", old, new], cwd=ws, capture_output=True)
         assert invalid.returncode == 3, invalid
     assert check(cli, ws, 3, "--base", old)["configuration_errors"]
@@ -399,6 +443,7 @@ def verify(ws: Path, cli):
     migration(ws, cli)
     nested(ws, cli)
     namesakes(ws, cli)
+    versions(ws, cli)
     exports_and_platform(ws, cli)
     unsupported(ws, cli)
     file_name(ws, cli)

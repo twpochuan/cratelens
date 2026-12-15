@@ -165,7 +165,7 @@ pub(super) fn analyze(
                 }
                 // Auxiliary visibility edges are not direct references or rule targets.
                 scan.refs
-                    .retain(|r| !matches!(r.kind.as_str(), "usage_export" | "usage_field"));
+                    .retain(|r| !matches!(r.kind.as_str(), "usage_export" | "usage_signature"));
                 raw.extend(judge::direct(&p.forbid, &scan.refs));
                 let findings = p.boundaries.evaluate(&scan.refs);
                 raw.extend(findings.findings);

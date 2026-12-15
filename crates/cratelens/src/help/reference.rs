@@ -62,7 +62,7 @@ include_doc_hidden = true
 
 Use the Rust crate name and one or more type selectors. Publicly reachable
 signatures such as Result<(), std::io::Error>, public fields, variants,
-aliases, re-exports, generic bounds and associated types can expose a type.
+aliases, re-exports, item bounds and associated types can expose a type.\nBounds written only on an enclosing impl are not yet checked.
 Async and opaque results expose their public constraints. A private
 helper may use it internally. Map it to an application error before return.
 Set the required include_doc_hidden flag to false to skip #[doc(hidden)]

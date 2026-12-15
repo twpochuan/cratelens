@@ -112,6 +112,11 @@ impl<'tcx> Collector<'_, 'tcx> {
         if let Some(hit) = self.references.get_mut(len) {
             // Keep source_index bound to the actual declaration.
             hit.source = source.to_owned();
+            // A restricted trait in a return signature is not callable
+            // downstream. Its bounds can still flow through a subtrait.
+            hit.restricted_trait = self.tcx.def_kind(def) == DefKind::Trait
+                && !self.tcx.visibility(def).is_public()
+                && self.tcx.def_kind(id.owner) != DefKind::Trait;
             // An exported name already identifies the selected binding.
             // An associated item's display name, in contrast, omits impl arguments.
             if self.tcx.def_kind(id.owner) == DefKind::Use {
@@ -174,6 +179,11 @@ impl<'tcx> Collector<'_, 'tcx> {
         for &(clause, span) in clauses.clone() {
             let mut types = Vec::new();
             let mut targets = HashSet::new();
+            // The left side of a written bound can itself expose types,
+            // for example F::Pick<Input>: Default.
+            if let ty::ClauseKind::Trait(t) = clause.kind().skip_binder() {
+                types.push(t.trait_ref.self_ty());
+            }
             // Fn(Input) -> Output also lowers to a FnOnce projection.
             // Only skip parent arguments already covered by this same bound.
             targets.extend(bound_types(self.tcx, clause, &mut types, |args| {
@@ -194,6 +204,11 @@ impl<'tcx> Collector<'_, 'tcx> {
     pub(super) fn api_item(&mut self, item: &'tcx hir::Item<'tcx>) {
         let def = item.owner_id.def_id;
         let Some(kind) = api_kind(self.tcx, def) else {
+            // A public subtrait can inherit an associated type through
+            // a private supertrait. Only a reachable trait enables this edge.
+            if self.tcx.def_kind(def) == DefKind::Trait {
+                self.api_bounds(item.hir_id(), "usage_signature");
+            }
             return;
         };
         if matches!(
@@ -281,7 +296,7 @@ impl<'tcx> Collector<'_, 'tcx> {
                 .effective_visibilities(())
                 .is_reachable(field.def_id)
                 && self.tcx.visibility(field.def_id).is_public())
-            .then_some("usage_field")
+            .then_some("usage_signature")
         });
         if let Some(kind) = kind {
             self.api_value(field.def_id, field.hir_id, field.ty.span, kind);
