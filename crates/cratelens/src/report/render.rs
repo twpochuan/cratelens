@@ -238,7 +238,7 @@ pub(super) fn markdown(r: &Report, mut out: impl Write) -> io::Result<()> {
             out,
             "- {}: {}",
             escape(&d.code),
-            crate::compare::gap_detail(&d.detail, true)
+            crate::compare::gap_detail(&d.code, &d.detail, true)
         )?;
     }
     if !r.findings.is_empty() {

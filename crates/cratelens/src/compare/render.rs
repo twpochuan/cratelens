@@ -21,9 +21,20 @@ fn safe(s: &str) -> String {
 
 // Keep Cargo feature names such as _fast_ literal when a reader copies the
 // diagnostic command from a rendered check, comparison or job summary.
-pub(crate) fn gap_detail(detail: &str, markdown: bool) -> String {
-    if let Some((message, command)) = detail.rsplit_once("\n  ")
+pub(crate) fn gap_detail(code: &str, detail: &str, markdown: bool) -> String {
+    // Older diagnostics can end with arbitrary multiline project text.
+    if code == "compile_failed"
+        && let Some((message, command)) = detail.rsplit_once("\n  ")
+        && matches!(
+            message.lines().last(),
+            Some(
+                "For full diagnostics with rustup at the workspace root, run"
+                    | "For full diagnostics with rustup in a disposable copy (Cargo will create a lockfile), run"
+            )
+        )
         && command.starts_with("rustup run ")
+        && command.contains(" cargo check --workspace --all-targets --keep-going --profile ")
+        && !command.chars().any(char::is_control)
     {
         let tick = if markdown { "`" } else { "" };
         format!("{}\n  {tick}{}{tick}", safe(message), safe(command))
@@ -163,7 +174,11 @@ fn diagnostics(out: &mut String, v: &Value, markdown: bool) -> String {
                         format!(
                             "{}: {}",
                             field(item, "code"),
-                            gap_detail(item["detail"].as_str().unwrap_or(""), markdown)
+                            gap_detail(
+                                item["code"].as_str().unwrap_or(""),
+                                item["detail"].as_str().unwrap_or(""),
+                                markdown,
+                            )
                         )
                     }
                 })

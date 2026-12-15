@@ -327,8 +327,18 @@ def recovery_options(ws):
                      subprocess.check_output([CLI, "diff", report, report], cwd=ws, encoding="utf-8")):
         assert f"`{command}`" in rendered and "`rustup run other" not in rendered, rendered
     assert "\n  " + command in check(ws, "text", 2, *opts, "--base", report)
+    # Old reports can end with multiline project output. Only our diagnostic
+    # hint gets command formatting, even when comparing both in one preview.
+    historical = json.loads(report.read_bytes())
+    example = "rustup run other cargo check"
+    historical["coverage"]["gaps"][0]["detail"] = "demo: sample\n  " + example
+    old = ws / "historical.json"
+    old.write_text(json.dumps(historical), encoding="utf-8")
+    for rendered in (check(ws, "markdown", 2, *opts, "--base", old),
+                     subprocess.check_output([CLI, "diff", report, old], cwd=ws, encoding="utf-8")):
+        assert example in rendered and f"`{example}`" not in rendered and f"`{command}`" in rendered
     long_message = json.loads(report.read_bytes())
-    long_message["coverage"]["gaps"][0]["detail"] = "x" * 420 + "\n  " + command
+    long_message["coverage"]["gaps"][0]["detail"] = "x" * 520 + "\n" + gap["detail"]
     report.write_text(json.dumps(long_message), encoding="utf-8")
     preview = subprocess.check_output([CLI, "diff", report, report], cwd=ws, encoding="utf-8")
     assert "rustup run" not in preview.split("## New or increased")[0] and f"`{command}`" in preview
