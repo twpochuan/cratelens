@@ -103,6 +103,16 @@ impl<'tcx> Collector<'_, 'tcx> {
             let suffix = tail.map_or_else(String::new, |part| format!("::{part}"));
             (leaf, name, def, suffix)
         }));
+        // A public local alias can name the chosen macro or a module on its path.
+        let tcx = self.tcx;
+        let via = imports
+            .iter()
+            .filter_map(|(leaf, name, _, tail)| {
+                let parent = tcx.parent(leaf.to_def_id());
+                (tcx.visibility(*leaf).is_public() && tcx.def_kind(parent) == DefKind::Mod)
+                    .then(|| format!("{}::{name}{tail}", definition_path(tcx, parent)))
+            })
+            .collect::<Vec<_>>();
         let mut seen = HashSet::new();
         self.trace_imports(imports, &mut seen, &mut upstream, &mut Vec::new());
         let hit = &mut self.references[index];
@@ -110,6 +120,9 @@ impl<'tcx> Collector<'_, 'tcx> {
         if ambiguous {
             hit.possible_route = std::mem::take(&mut hit.route);
         } else {
+            hit.via.extend(via);
+            hit.via.sort();
+            hit.via.dedup();
             hit.upstream = upstream;
         }
     }

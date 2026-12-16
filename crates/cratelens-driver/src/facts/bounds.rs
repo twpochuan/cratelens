@@ -64,65 +64,76 @@ fn clauses<'tcx>(
     symbols: &mut Exposures<'tcx>,
     pending: &mut Vec<Ty<'tcx>>,
 ) {
-    // rustc deduplicates each finite batch. Keep all its instantiations
-    // but do not reopen the same associated bound with growing arguments.
+    // Elaborate all instances of an associated item at the same depth together.
+    // Close a recursive edge only after that layer, even if its arguments grow.
     let mut inspected = HashMap::new();
-    let mut next = 0usize;
+    let mut level = 0;
     let mut work: Vec<_> = ty::elaborate::elaborate(tcx, bounds)
-        .map(|c| (c, None, 0))
+        .map(|c| (None, c))
         .collect();
-    while let Some((clause, owner, batch)) = work.pop() {
-        let subject = match clause.kind().skip_binder() {
-            ty::ClauseKind::Trait(t) => {
-                // A caller of `impl Parent` can rely on `type Entry: Into<T>`.
-                // A trait object cannot use an item that requires Self: Sized.
-                // Keep this distinction even within a single tuple position.
-                let object = matches!(t.self_ty().kind(), ty::Dynamic(..));
-                let id = t.trait_ref.def_id;
-                if let Some(id) = crate::compiler::trait_target(tcx, id) {
-                    symbols.definitions.entry(id).or_default();
+    let mut next = HashMap::<DefId, Vec<_>>::new();
+    while !work.is_empty() {
+        level += 1;
+        for (owner, clause) in work.drain(..) {
+            let kind = clause.kind().skip_binder();
+            let subject = match kind {
+                ty::ClauseKind::Trait(t) => {
+                    pending.extend(t.trait_ref.args.types().skip(1));
+                    t.self_ty()
                 }
-                if tcx.visibility(id).is_public()
-                    && *inspected.entry((owner, id, object)).or_insert(batch) == batch
+                ty::ClauseKind::Projection(p) => {
+                    pending.extend(p.projection_term.args.types().skip(1));
+                    pending.extend(p.term.as_type());
+                    p.self_ty()
+                }
+                ty::ClauseKind::TypeOutlives(p) => p.0,
+                _ => continue,
+            };
+            // Constraints like Item<T>: 'a also expose T.
+            if let ty::Alias(.., projection) = *subject.kind()
+                && matches!(projection.kind, ty::AliasTyKind::Projection { .. })
+            {
+                pending.extend(projection.args.types().skip(1));
+            }
+            let ty::ClauseKind::Trait(t) = kind else {
+                continue;
+            };
+            let id = t.trait_ref.def_id;
+            if let Some(target) = crate::compiler::trait_target(tcx, id) {
+                symbols.definitions.entry(target).or_default();
+            }
+            // An object cannot use an associated item requiring Self: Sized.
+            let object = matches!(subject.kind(), ty::Dynamic(..));
+            if !tcx.visibility(id).is_public()
+                || *inspected.entry((owner, id, object)).or_insert(level) != level
+            {
+                continue;
+            }
+            for item in tcx.associated_items(id).in_definition_order() {
+                let def = item.def_id;
+                if !item.is_type()
+                    || item.is_impl_trait_in_trait()
+                    || (object && tcx.generics_require_sized_self(def))
                 {
-                    for item in tcx.associated_items(id).in_definition_order() {
-                        if item.is_type()
-                            && !item.is_impl_trait_in_trait()
-                            && !(object && tcx.generics_require_sized_self(item.def_id))
-                        {
-                            let args = if tcx.generics_of(item.def_id).own_params.is_empty()
-                                && !t.trait_ref.has_escaping_bound_vars()
-                            {
-                                t.trait_ref.args
-                            } else {
-                                ty::GenericArgs::identity_for_item(tcx, item.def_id)
-                            };
-                            let bounds = tcx
-                                .explicit_item_bounds(item.def_id)
-                                .iter_instantiated_copied(tcx, args)
-                                .map(|b| b.skip_norm_wip().0);
-                            next += 1;
-                            let nested = ty::elaborate::elaborate(tcx, bounds);
-                            work.extend(nested.map(|c| (c, Some(item.def_id), next)));
-                        }
-                    }
+                    continue;
                 }
-                pending.extend(t.trait_ref.args.types().skip(1));
-                t.trait_ref.self_ty()
+                let args = if tcx.generics_of(def).own_params.is_empty()
+                    && !t.trait_ref.has_escaping_bound_vars()
+                {
+                    t.trait_ref.args
+                } else {
+                    ty::GenericArgs::identity_for_item(tcx, def)
+                };
+                let bounds = tcx
+                    .explicit_item_bounds(def)
+                    .iter_instantiated_copied(tcx, args);
+                next.entry(def)
+                    .or_default()
+                    .extend(bounds.map(|b| b.skip_norm_wip().0));
             }
-            ty::ClauseKind::Projection(p) => {
-                pending.extend(p.projection_term.args.types().skip(1));
-                pending.extend(p.term.as_type());
-                p.projection_term.self_ty()
-            }
-            ty::ClauseKind::TypeOutlives(p) => p.0,
-            _ => continue,
-        };
-        // Constraints like Item<T>: 'a also expose T.
-        if let ty::Alias(.., projection) = *subject.kind()
-            && matches!(projection.kind, ty::AliasTyKind::Projection { .. })
-        {
-            pending.extend(projection.args.types().skip(1));
+        }
+        for (item, bounds) in next.drain() {
+            work.extend(ty::elaborate::elaborate(tcx, bounds).map(|c| (Some(item), c)));
         }
     }
 }
@@ -281,24 +292,15 @@ fn collect<'tcx>(
             // The supplied types already contribute their symbols. An omitted
             // default can contribute new ones, for example Wrapper in Wrapper<T>.
             let generics = tcx.generics_of(id);
-            for param in generics
+            for default in generics
                 .own_params
                 .iter()
                 .filter(|p| matches!(p.kind, ty::GenericParamDefKind::Type { .. }))
                 .skip(supplied + usize::from(generics.has_self))
+                .filter_map(|p| p.default_value(tcx))
             {
-                if let ty::GenericParamDefKind::Type {
-                    has_default: true, ..
-                } = param.kind
-                {
-                    gather(
-                        tcx,
-                        tcx.type_of(param.def_id)
-                            .instantiate_identity()
-                            .skip_norm_wip(),
-                        symbols,
-                    );
-                }
+                let ty = default.instantiate_identity().skip_norm_wip().expect_ty();
+                gather(tcx, ty, symbols);
             }
             ty::TraitRef::identity(tcx, id).upcast(tcx)
         });

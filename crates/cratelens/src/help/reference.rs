@@ -122,10 +122,11 @@ Use one exact type. only_from lists authorized modules or items. An empty
 list permits none. Receiving a Ticket is allowed. Struct updates, enum
 construction and macro or derive output count. Raw memory is out of scope.
 
-For exposed trait impls, omit allowed_traits to allow any trait within
-only_from, use [] for none, or list paths such as ["core::convert::From"].
-If allowed_traits needs an unconfirmed impl, as with Box<dyn Factory>,
-expect INCOMPLETE and no draft. An only_from violation still stands."#,
+Within only_from, omit allowed_traits for any trait, use [] for none or
+list paths such as ["core::convert::From"]. If allowed_traits depends on
+an uncertain impl, expect INCOMPLETE and no draft. Check for factories in
+returned fn pointer outputs and explicit impl Iterator<Item=...> bindings.
+An only_from violation still stands."#,
     ),
     (
         "layers",

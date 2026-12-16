@@ -247,6 +247,46 @@ pub fn hidden() -> impl Sized { peer::Blocked }
         ("demo::" + name, "peer::Blocked") for name in ("callback", "early", "fixed", "late", "object")], hits
 
 
+def factories(ws, caller, peer, source, cli, check):
+    config = ws / "cratelens.toml"
+    policy = """version=1
+[[rules.construct]]
+id="record"
+type="dep::Ticket"
+only_from=["demo::inside"]
+allowed_traits=[]
+"""
+    config.write_text(policy)
+    peer.write_text("""pub struct Ticket { pub value:u8 }
+pub trait Factory { fn make(&self)->Ticket; }
+pub trait Service: Factory {}
+""")
+    # The bridge cannot load the private implementation in demo.
+    (ws / "bridge/src/lib.rs").write_text("pub fn get()->Box<dyn dep::Factory> { loop {} }")
+    code = """struct Maker;
+mod inside {
+    impl dep::Factory for crate::Maker {
+        fn make(&self) -> dep::Ticket { dep::Ticket { value:42 } }
+    }
+    impl dep::Service for crate::Maker {}
+}
+"""
+    view = "pub fn view() -> Box<dyn dep::Service> { Box::new(Maker) }"
+    source.write_text(code + view.replace("pub fn", "fn"))
+    consume(caller, "let _ = demo::view().make();", b"E0603")
+    check(ws, 0)
+    for name in ("Factory", "Service"):
+        source.write_text(code + view.replace("Service", name))
+        consume(caller, "let _ = view().make().value;")
+        report = check(ws, 2)
+        gap, = report["coverage"]["gaps"]
+        assert "record:" in gap["detail"] and "dep::Factory" in gap["detail"] and not report["findings"], report
+    draft = subprocess.run([cli, "init"], cwd=ws, capture_output=True)
+    assert draft.returncode == 2 and not draft.stdout, draft
+    config.write_text(policy.replace("[]", '["dep::Factory"]'))
+    check(ws, 0)
+
+
 def constructors(ws, cli, check):
     lib = library(ws, "demo")
     caller = library(ws, "client", '[dependencies]\ndemo={path="../demo"}\n')
@@ -330,6 +370,16 @@ pub fn view() -> Bundle { Bundle { factory: Box::new(Maker) } }
     projection = "pub trait Holder { type Obj; } impl Holder for () { type Obj=Box<dyn inside::Factory>; }"
     for source, path in [(boxed, "view()"), (bundle, "view().factory")]:
         lib.write_text(source.replace("Box<dyn inside::Factory>", "<() as Holder>::Obj") + projection)
+        consume(caller, f"let _: Record = {path}.make();")
+        report = check(root, 2)
+        gap, = report["coverage"]["gaps"]
+        assert "record:" in gap["detail"] and "demo::inside::Factory" in gap["detail"], report
+    for result, path in [
+        ("fn() -> Box<dyn inside::Factory> { || Box::new(Maker) }", "view()()"),
+        ("impl Iterator<Item=Box<dyn inside::Factory>> { std::iter::once(Box::new(Maker) as _) }",
+         "view().next().unwrap()"),
+    ]:
+        lib.write_text(maker + "pub fn view() -> " + result)
         consume(caller, f"let _: Record = {path}.make();")
         report = check(root, 2)
         gap, = report["coverage"]["gaps"]

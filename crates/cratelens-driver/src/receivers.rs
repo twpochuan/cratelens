@@ -89,12 +89,7 @@ pub(crate) fn objects<'tcx>(
     mut projections: HashMap<Ty<'tcx>, Option<Ty<'tcx>>>,
 ) -> HashSet<DefId> {
     let mut objects = HashSet::new();
-    // An async result exposes Future::Output, never the hidden state machine.
-    let output = tcx
-        .lang_items()
-        .future_trait()
-        .and_then(|_| tcx.get_impl_future_output_ty(ty));
-    let mut pending = vec![output.unwrap_or(ty)];
+    let mut pending = vec![ty];
     while let Some(ty) = pending.pop() {
         let mut parts = ty.walk();
         while let Some(arg) = parts.next() {
@@ -104,6 +99,29 @@ pub(crate) fn objects<'tcx>(
                     if let Some(principal) = bounds.principal() {
                         let root = principal.with_self_ty(tcx, ty);
                         objects.extend(ty::elaborate::supertraits(tcx, root).map(|tr| tr.def_id()));
+                    }
+                }
+                ty::FnPtr(sig, _) => pending.push(sig.output().skip_binder()),
+                ty::Alias(.., alias)
+                    if matches!(alias.kind, ty::AliasTyKind::Opaque { .. })
+                        || tcx.is_impl_trait_in_trait(crate::compiler::alias_id(alias.kind)) =>
+                {
+                    // Only a bound on Self can deliver a value. Never open the opaque body.
+                    let def = crate::compiler::alias_id(alias.kind);
+                    let lang = tcx.lang_items();
+                    for bound in tcx
+                        .explicit_item_self_bounds(def)
+                        .iter_instantiated_copied(tcx, alias.args)
+                    {
+                        let clause = bound.skip_norm_wip().0;
+                        if let Some(ty::ClauseKind::Projection(p)) = clause.kind().no_bound_vars()
+                            && p.self_ty() == ty
+                            && (Some(p.def_id()) == lang.future_output()
+                                || (Some(p.trait_def_id(tcx)) == lang.iterator_trait()
+                                    && tcx.item_name(p.def_id()) == rustc_span::sym::Item))
+                        {
+                            pending.extend(p.term.as_type());
+                        }
                     }
                 }
                 ty::Alias(.., alias)

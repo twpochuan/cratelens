@@ -2,7 +2,7 @@
 
 import subprocess
 
-from public_impls import consume
+from public_impls import consume, factories
 from public_routes import library
 from public_surface import package
 from review_waivers import reviewed
@@ -239,6 +239,16 @@ to=["dep::Selected"]
         assert [(h["kind"], h["paths"]["target"], h["via"]) for h in calls] == (
             [("macro", "dep::service", ["dep::Selected"])] if called else []), hits
 
+    source.write_text("pub use dep::Selected as Local; pub fn value() -> u8 { Local!() }")
+    cfg.write_text(policy + deny.replace("dep::Selected", "demo::Local"))
+    consume(caller, "let _ = (value(), demo::Local!());")
+    hits = check(ws, 1)["findings"]
+    assert sorted(h["rule"] for h in hits) == ["alias", "unused"], hits
+    assert [h["paths"]["source"] for h in hits if h["rule"] == "unused"] == ["dep::other"], hits
+    hit, = [h for h in hits if h["rule"] == "alias"]
+    assert hit["kind"] == "macro" and hit["paths"]["target"] == "dep::service", hit
+    assert hit["via"] == ["demo::Local", "dep::Selected"], hit
+
     # A re-exported module carries the remaining path to the macro.
     peer.write_text(service.replace("crate::service as", "crate::api as")
                     + "pub mod api { pub use crate::service as call; }")
@@ -271,46 +281,6 @@ only_from=[]
         assert hit["kind"] == "unreferenced" and hit["paths"]["source"] == "dep::other", hit
 
 
-def factories(ws, caller, peer, source, cli, check):
-    config = ws / "cratelens.toml"
-    policy = """version=1
-[[rules.construct]]
-id="record"
-type="dep::Ticket"
-only_from=["demo::inside"]
-allowed_traits=[]
-"""
-    config.write_text(policy)
-    peer.write_text("""pub struct Ticket { pub value:u8 }
-pub trait Factory { fn make(&self)->Ticket; }
-pub trait Service: Factory {}
-""")
-    # The bridge cannot load the private implementation in demo.
-    (ws / "bridge/src/lib.rs").write_text("pub fn get()->Box<dyn dep::Factory> { loop {} }")
-    code = """struct Maker;
-mod inside {
-    impl dep::Factory for crate::Maker {
-        fn make(&self) -> dep::Ticket { dep::Ticket { value:42 } }
-    }
-    impl dep::Service for crate::Maker {}
-}
-"""
-    view = "pub fn view() -> Box<dyn dep::Service> { Box::new(Maker) }"
-    source.write_text(code + view.replace("pub fn", "fn"))
-    consume(caller, "let _ = demo::view().make();", b"E0603")
-    check(ws, 0)
-    for name in ("Factory", "Service"):
-        source.write_text(code + view.replace("Service", name))
-        consume(caller, "let _ = view().make().value;")
-        report = check(ws, 2)
-        gap, = report["coverage"]["gaps"]
-        assert "record:" in gap["detail"] and "dep::Factory" in gap["detail"] and not report["findings"], report
-    draft = subprocess.run([cli, "init"], cwd=ws, capture_output=True)
-    assert draft.returncode == 2 and not draft.stdout, draft
-    config.write_text(policy.replace("[]", '["dep::Factory"]'))
-    check(ws, 0)
-
-
 def objects(top, cli, check):
     peer = library(top, "dep")
     peer.write_text("""pub struct A;
@@ -336,6 +306,11 @@ pub trait Batch { type Output: Read<A> + Read<B>; fn batch(self) -> Self::Output
 impl Batch for () { type Output=(); fn batch(self) {} }
 pub trait Group { type Output: Combined; fn group(self) -> Self::Output; }
 impl Group for () { type Output=(); fn group(self) {} }
+pub trait Packet<T:Map> { type Output: Read<T>; fn packet(self, key:T) -> Self::Output; }
+impl Packet<A> for () { type Output=(); fn packet(self,_:A) {} }
+impl Packet<B> for () { type Output=(); fn packet(self,_:B) {} }
+pub trait Packets: Packet<A> + Packet<B> {}
+impl Packets for () {}
 """)
     code = library(top, "demo", '[dependencies]\ndep={path="../dep"}\n')
     caller = library(top, "client", '[dependencies]\ndemo={path="../demo"}\n')
@@ -349,10 +324,14 @@ impl Group for () { type Output=(); fn group(self) {} }
     prefix = "#![allow(non_snake_case)]\npub trait Public: dep::View<dep::B> {}\nimpl Public for () {}\n"
     prefix += """pub use dep::Provide as _;
 pub use dep::Read as _;
+pub use dep::Packet as _;
+pub fn packets() -> impl dep::Packet<dep::B> + dep::Packet<dep::A> { () }
 pub trait Direct: dep::Batch {}
 impl Direct for () {}
 pub trait Indirect: dep::Group {}
 impl Indirect for () {}
+pub trait Nested: dep::Packets {}
+impl Nested for () {}
 pub trait Both: dep::Combined {}
 impl Both for () {}
 pub fn key() -> dep::B { dep::B }
@@ -370,7 +349,9 @@ impl PublicValue for () { type Value = (); fn value(self) {} }
         fn nested<T:Direct+Indirect+Copy>(t:T) -> u8 {
             t.batch().fetch(key()).next().unwrap().0 + t.group().fetch(key()).next().unwrap().0
         }
-        let _ = (fetch(()), nested(()));
+        fn packed<T:Nested>(t:T)->u8 { t.packet(key()).fetch(key()).next().unwrap().0 }
+        let _: u8 = packets().packet(key()).fetch(key()).next().unwrap().0;
+        let _ = (fetch(()), nested(()), packed(()));
         fn indirect<T:PublicRead>(t:T)->u8 { t.read().deliver().0 }
         fn by_value<T:PublicValue>(t:T)->u8 { t.value().deliver().0 }
         let _ = (indirect(()), by_value(()), read(()), view_AA().1.deliver(), view_AB().1.deliver().0,
@@ -378,25 +359,34 @@ impl PublicValue for () { type Value = (); fn value(self) {} }
     hits = check(root, 1)["findings"]
     assert sorted((h["rule"], h["paths"]["source"], h["paths"]["target"]) for h in hits) == [
         (r, "demo::" + s, "dep::Blocked") for r in ["all", "visible"]
-        for s in ["Both", "Direct", "Indirect", "Public", "PublicRead", "PublicValue::Value",
-                  "pair", "reverse", "view_AB", "view_BA", "view_BB"]], hits
+        for s in ["Both", "Direct", "Indirect", "Nested", "Public", "PublicRead", "PublicValue::Value",
+                  "packets", "pair", "reverse", "view_AB", "view_BA", "view_BB"]], hits
     config.write_text(reviewed(subprocess.check_output([cli, "init"], cwd=root).decode()))
     before = check(root, 0, "--strict-waivers")
     # Reordering two bounds cannot retire a reviewed public position.
-    peer.write_text(peer.read_text().replace("Read<A> + Read<B>", "Read<B> + Read<A>"))
+    peer.write_text(peer.read_text().replace("Read<A> + Read<B>", "Read<B> + Read<A>")
+                    .replace("Packet<A> + Packet<B>", "Packet<B> + Packet<A>"))
     prefix = prefix.replace("Read<dep::A> + dep::Read<dep::B>", "Read<dep::B> + dep::Read<dep::A>")
-    code.write_text(prefix + methods.replace("view_AB()", "view_AB(_: Option<dep::Blocked>)"))
+    prefix = prefix.replace("Packet<dep::B> + dep::Packet<dep::A>", "Packet<dep::A> + dep::Packet<dep::B>")
+    program = prefix + methods
+    added = ("packets", "view_AB")
+    for item in added:
+        program = program.replace(f"fn {item}()", f"fn {item}(_: Option<dep::Blocked>)")
+    code.write_text(program)
     changed = check(root, 1, "--strict-waivers")
-    for report in (before, changed):
-        for item in ("pair", "Direct", "Indirect", "Both"):
+    for report, changed_inputs in [(before, ()), (changed, added)]:
+        assert not report["coverage"]["gaps"], report["coverage"]
+        for item in ("pair", "Direct", "Indirect", "Both", "Nested", *added):
             rows = [r for r in report["waiver_counts"] if r["key"]["source"].endswith("::" + item)]
+            assert all(r["key"]["kind"] == "api" and r["key"]["target"].endswith("::dep::Blocked")
+                       for r in rows), rows
+            extra = int(item in changed_inputs)
             assert sorted((r["rule"], r["observed"], r["allowed"], r["open"]) for r in rows) == [
-                ("all", 1, 1, 0), ("visible", 1, 1, 0)], rows
-    assert sorted((h["rule"], h["paths"]["source"]) for h in changed["findings"]) == [
-        ("all", "demo::view_AB"), ("visible", "demo::view_AB")], changed
-    rows = [r for r in changed["waiver_counts"] if r["key"]["source"].endswith("::view_AB")]
-    assert sorted((r["rule"], r["observed"], r["allowed"], r["open"]) for r in rows) == [
-        ("all", 2, 1, 1), ("visible", 2, 1, 1)], rows
+                (rule, 1 + extra, 1, extra) for rule in ("all", "visible")], rows
+    assert sorted((h["rule"], h["paths"]["source"], h["paths"]["target"], h["kind"])
+                  for h in changed["findings"]) == [
+        (rule, "demo::" + item, "dep::Blocked", "api")
+        for rule in ("all", "visible") for item in added], changed
 
 
 def receivers(top, check):
