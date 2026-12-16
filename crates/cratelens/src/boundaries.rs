@@ -21,8 +21,9 @@ pub(crate) struct BoundaryResult {
 }
 
 impl BoundaryResult {
-    fn record(&mut self, r: &Reference, hit: Finding) {
-        self.counts.hit(&hit, r.count_evidence.as_ref());
+    fn record(&mut self, r: &Reference, mut hit: Finding) {
+        self.counts
+            .hit(&mut hit, r.repeated_site, r.count_evidence.as_ref());
         self.findings.push(hit);
     }
 }

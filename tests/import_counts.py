@@ -63,6 +63,51 @@ to=["std::mem::drop"]
         assert (go["observed"], go["allowed"], go["open"]) == (2, 1, 1), go
         assert any(f["rule"] == rule and f["kind"] == "call" for f in changed["findings"]), changed
 
+    selected_alias(ws, cli, run, command)
+
+
+def selected_alias(ws, cli, run, command):
+    # An unmatched alias of the same definition can sort before a
+    # matching one in just one build. Only matching calls spend a slot.
+    source = ws / "src/lib.rs"
+    policy = ws / "cratelens.toml"
+    code = """pub mod api { pub fn send() {} pub use send as a; pub use send as z; }
+pub mod nested {
+    macro_rules! batch { ($($skip:meta => $name:ident),+) => {{ $({
+        use crate::api::$name as dispatch;
+        #[cfg_attr($skip, cfg(any()))] dispatch();
+    })+ }} }
+    pub fn run() { batch!(any()=>z, test=>a); }
+}
+"""
+    policy.write_text("""version=1
+[[rules.forbid]]
+id="direct"
+from="app::nested::run"
+to=["app::api::z"]
+[[rules.gateway]]
+id="gate"
+targets=["app::api::z"]
+only_from=[]
+[[rules.forbid]]
+id="both"
+from="app::nested::run"
+to=["app::api::a","app::api::z"]
+""")
+    source.write_text(code)
+    policy.write_text(reviewed(run([cli, "init"], ws)))
+    result = json.loads(run(command, ws))
+    assert not result["coverage"]["gaps"]
+    counts = {(c["rule"], c["key"]["kind"]): (c["observed"], c["allowed"]) for c in result["waiver_counts"]}
+    assert counts == {(r, k): (n, n) for r, n in [("direct", 1), ("gate", 1), ("both", 2)]
+                      for k in ("call", "import")}, counts
+
+    source.write_text(code.replace("dispatch();", "dispatch(); dispatch();").replace("test=>a", "any()=>a"))
+    extra = json.loads(run(command, ws, 1))
+    assert not extra["coverage"]["gaps"]
+    assert {c["rule"]: (c["observed"], c["allowed"], c["open"]) for c in extra["waiver_counts"]
+            if c["key"]["kind"] == "call"} == {"direct": (2, 1, 1), "gate": (2, 1, 1), "both": (4, 2, 2)}
+
 
 def repeated_imports(ws, cli, run):
     # All imports below use one token supplied by the caller. Neither a

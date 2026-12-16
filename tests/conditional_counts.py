@@ -267,6 +267,19 @@ pub fn start() { #[cfg(not(test))] helper(); }
     policy.write_text(reviewed(run([cli, "init"], ws)), encoding="utf-8")
     assert json.loads(run(checks, ws))["verdict"] == "PASS"
 
+    # Each scenario proves its own use. The test unit has no public
+    # entry, so its absence must still be checked against the normal unit.
+    policy.write_text(rule.replace('roots=["macro_waiver::start"]', '') + scenarios, encoding="utf-8")
+    local = template.replace('test,not(test)', 'feature="extra",not(feature="extra")')
+    for code in [local, local.replace("fn helper", "pub fn helper").replace("helper();", "()")]:
+        source.write_text(code, encoding="utf-8")
+        covered = json.loads(run(checks, ws))
+        assert covered["verdict"] == "PASS" and not covered["coverage"]["gaps"]
+    source.write_text(template.replace("test", 'feature="extra"'), encoding="utf-8")
+    borrowed = json.loads(run(checks, ws, 2))
+    assert all(s["coverage"]["usage_only_gap"] for s in borrowed["scenarios"].values())
+    assert not run([cli, "init"], ws, 2)
+
     # Within one scenario a legacy allowance cannot cover the unproven
     # minimum, even if the two declarations are both unused.
     source.write_text(template.replace("#[cfg(not(test))] helper();", "")
@@ -344,6 +357,22 @@ pub mod calls {
             if count["key"]["source"].endswith("::caller"):
                 assert count["key"]["origin"] == "source"
         assert not run([cli, "init"], ws, 2)
+
+    # A direct cfg identifies both copies of the caller's expression.
+    # The equivalent cfg_attr above can prove only a lower bound.
+    write(False, True)
+    shared = source.read_text(encoding="utf-8").replace("cfg_attr(all(),cfg($g))", "cfg($g)")
+    source.write_text(shared, encoding="utf-8")
+    assert json.loads(run(checks, ws))["verdict"] == "PASS"
+    for guarded in [shared, shared.replace("{ crate::infra::mark(); $target; }", "$target;")]:
+        source.write_text(guarded.replace("write(); all()", "write(); test,not(test)"), encoding="utf-8")
+        result = json.loads(run(checks, ws, 1))
+        assert not result["coverage"]["gaps"]
+        assert {f["rule"] for f in result["findings"]} == {"direct", "gate"}
+        callers = [c for c in result["waiver_counts"] if c["key"]["source"].endswith("::caller")]
+        assert len(callers) == 2
+        for c in callers:
+            assert (c["observed"], c["allowed"], c["open"], c["key"]["origin"]) == (2, 1, 1, "source"), c
 
 
 def branches(ws, cli, run, checks, direct):

@@ -205,11 +205,14 @@ pub(crate) fn template_site(
         .take_while(|p| p.owner == id.owner)
         .find_map(|node| {
             let attrs = tcx.hir_attrs(node);
-            let trace = hir::find_attr!(attrs, CfgAttrTrace(t) => t)?;
+            let wrappers = hir::find_attr!(attrs, CfgAttrTrace(t) => t);
+            let direct = hir::find_attr!(attrs, CfgTrace(t) => t);
             // Prefer the outer attribute. A nested cfg_attr may be
             // present in just one build of a shared expression.
-            trace
-                .iter()
+            wrappers
+                .into_iter()
+                .chain(direct)
+                .flatten()
                 .map(|(_, attr)| *attr)
                 .filter(|a| {
                     a.from_expansion()

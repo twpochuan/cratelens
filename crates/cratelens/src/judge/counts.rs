@@ -70,11 +70,24 @@ impl Copies {
 // Cyclic edges instead combine sites on one logical direction.
 #[derive(Default)]
 pub(crate) struct CountChecks {
+    ranks: BTreeMap<(String, usize), usize>,
     matched: BTreeMap<(String, EvidenceKey, Location, u64), Copies>,
 }
 
 impl CountChecks {
-    pub(crate) fn hit(&mut self, hit: &Finding, copy: Option<&Rc<Conditional>>) {
+    pub(crate) fn hit(
+        &mut self,
+        hit: &mut Finding,
+        repeated_site: Option<usize>,
+        copy: Option<&Rc<Conditional>>,
+    ) {
+        // An unmatched alias in one unit cannot shift a matched copy
+        // to a new rank and inflate the allowance across builds.
+        if let Some(site) = repeated_site {
+            let rank = self.ranks.entry((hit.rule.clone(), site)).or_default();
+            hit.occurrence.1 = *rank;
+            *rank += 1;
+        }
         if let Some(copy) = copy {
             let key = hit.evidence_key(&hit.source, &hit.target);
             let at = hit.location.clone().expect("reference location");

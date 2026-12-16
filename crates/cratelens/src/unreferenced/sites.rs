@@ -39,11 +39,22 @@ pub(super) fn declaration_gaps<'a>(
         .collect();
     let mut groups = BTreeMap::<_, (bool, Copies)>::new();
     for (scenario, items) in runs.enumerate() {
+        let local: BTreeSet<_> = items
+            .iter()
+            .filter_map(|(site, used, _)| used.then_some(site))
+            .collect();
         for (site, used, copy) in items {
-            let budget = (!live.contains(site)).then_some(scenario);
-            let (needed, copies) = groups.entry((site, budget)).or_default();
-            *needed |= !used;
-            copies.observe(scenario, copy);
+            // A normal unit can establish use for its test build. Compare
+            // across scenarios only when a scenario needs another's use.
+            let mut observe = |budget, missing| {
+                let (needed, copies) = groups.entry((site, budget)).or_default();
+                *needed |= missing;
+                copies.observe(scenario, copy);
+            };
+            observe(Some(scenario), !used);
+            if live.contains(site) {
+                observe(None, !local.contains(site));
+            }
         }
     }
     let mut gaps = BTreeSet::new();

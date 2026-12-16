@@ -56,6 +56,8 @@ pub(crate) struct Reference {
     pub uncertain_parameter: bool,
     #[serde(skip)]
     pub count_evidence: Option<Rc<Conditional>>,
+    #[serde(skip)]
+    pub repeated_site: Option<usize>,
     pub categories: (String, String),
     pub source_index: u32,
     pub target_index: u32,
@@ -355,9 +357,9 @@ pub(crate) fn direct(
     for rule in rules {
         for r in refs.iter().filter(|r| r.is_dependency()) {
             if (matches(&rule.from, &r.source_module) || matches(&rule.from, &r.source))
-                && let Some(hit) = r.denied(&rule.to, &rule.id, &rule.reason)
+                && let Some(mut hit) = r.denied(&rule.to, &rule.id, &rule.reason)
             {
-                counts.hit(&hit, r.count_evidence.as_ref());
+                counts.hit(&mut hit, r.repeated_site, r.count_evidence.as_ref());
                 findings.push(hit);
             }
         }

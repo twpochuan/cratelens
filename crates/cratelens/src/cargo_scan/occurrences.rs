@@ -81,6 +81,7 @@ pub(super) fn reconcile(
                 .or_insert_with(|| r.forwarded.iter().map(|&(path, _)| path).collect());
         }
     }
+    let mut repeated = 0;
     for (range, label) in observations {
         let unit = range.start;
         let refs = &mut references[range];
@@ -127,13 +128,17 @@ pub(super) fn reconcile(
                 }));
             }
         }
-        // Two references in one unit can have the same displayed location
-        // and different routes. Preserve both before combining units.
-        // Rank by the paths available to selectors. A private compiler
-        // index can change between a normal build and its test harness.
+        // Preserve every copy for cycle edges. A rule can select only
+        // some routes, so give each repeated site a scan-local group
+        // for numbering its matches independently in this unit.
         refs.sort_unstable_by(|a, b| site(a).cmp(&site(b)).then_with(|| a.via.cmp(&b.via)));
         for group in refs.chunk_by_mut(|a, b| site(a) == site(b)) {
+            if group.len() < 2 {
+                continue;
+            }
+            repeated += 1;
             for (rank, r) in group.iter_mut().enumerate() {
+                r.repeated_site = Some(repeated);
                 r.occurrence.1 = rank;
             }
         }
