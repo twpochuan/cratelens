@@ -1,7 +1,7 @@
 mod counts;
 mod identity;
 
-pub(crate) use counts::{Conditional, Copies, CountChecks};
+pub(crate) use counts::{Conditional, Copies, CountChecks, FORWARDED_PATH, RESOLVED_SUBSTITUTION};
 
 use crate::report::{Finding, Location, Paths};
 pub(crate) use identity::{Identity, ScanName};

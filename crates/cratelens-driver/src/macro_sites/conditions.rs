@@ -3,6 +3,7 @@ use rustc_ast::attr::data_structures::CfgEntry;
 use rustc_ast::token::TokenKind;
 use rustc_ast::tokenstream::{TokenStream, TokenTree};
 use rustc_span::{Span, sym};
+use std::hash::{Hash, Hasher};
 
 pub(super) fn has_input(tokens: &TokenStream) -> bool {
     tokens.iter().any(|tree| match tree {
@@ -77,9 +78,20 @@ pub(super) fn parameter_sources(attrs: &[ast::Attribute], bindings: &mut Vec<Spa
     }
 }
 
+// Equal predicates can come from different arguments of a repetition.
+// Hash only caller offsets within this invocation, never session-local IDs.
+pub(super) fn hash_predicate(cfg: &CfgEntry, invocation: Span, hash: &mut impl Hasher) {
+    cfg.to_string().hash(hash);
+    predicate_sources(cfg, &mut |input| {
+        if invocation.contains(input) {
+            (input.lo() - invocation.lo()).hash(hash);
+        }
+    });
+}
+
 // A compound predicate can be written in a template with the
 // substituted condition inside it. rustc supplies the argument span.
-pub(super) fn predicate_sources(cfg: &CfgEntry, visit: &mut impl FnMut(Span)) {
+fn predicate_sources(cfg: &CfgEntry, visit: &mut impl FnMut(Span)) {
     if cfg.span().ctxt().is_root() {
         visit(cfg.span());
         return;

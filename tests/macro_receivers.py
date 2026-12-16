@@ -1,7 +1,7 @@
 """Test caller inputs and conditional receivers using real starter allowances."""
 
 import json
-from macro_siblings import repeated_blocks
+from macro_siblings import list_cases, repeated_blocks
 from review_waivers import reviewed
 
 
@@ -12,7 +12,7 @@ def received_inputs(ws, cli, run):
     policy = ws / "cratelens.toml"
     command = [cli, "check", "--strict-waivers", "--format", "json"]
 
-    def accept(code, targets):
+    def accept(code, targets, counts=None):
         source.write_text(code, encoding="utf-8")
         paths = json.dumps(["macro_waiver::" + t for t in targets])
         policy.write_text(f"""version=1
@@ -26,15 +26,21 @@ targets={paths}
 only_from=[]
 """, encoding="utf-8")
         policy.write_text(reviewed(run([cli, "init"], ws)), encoding="utf-8")
-        assert json.loads(run(command, ws))["verdict"] == "PASS"
+        report = json.loads(run(command, ws))
+        assert report["verdict"] == "PASS" and not report["coverage"]["gaps"]
+        if counts is not None:
+            verify_counts(report, counts)
 
-    def verify(code, status, counts):
-        source.write_text(code, encoding="utf-8")
-        result = json.loads(run(command, ws, status))
+    def verify_counts(result, counts):
         rows = result["waiver_counts"]
         actual = {(c["rule"], c["key"]["kind"]): (c["observed"], c["allowed"], c["open"]) for c in rows}
         assert len(rows) == len(actual), rows
         assert actual == {(r, k): v for r in ("direct", "gate") for k, v in counts.items()}, rows
+
+    def verify(code, status, counts):
+        source.write_text(code, encoding="utf-8")
+        result = json.loads(run(command, ws, status))
+        verify_counts(result, counts)
         if status == 2:
             gaps = result["coverage"]["gaps"]
             assert gaps and all("conditional macro" in g["detail"] for g in gaps), result
@@ -104,10 +110,10 @@ pub mod calls {
     pub fn run(a: bool, b: bool, c: bool) { guarded!(any()=>a,b,c); }
 }
 """
-    accept(siblings, ["calls::send"])
-    verify(siblings, 0, {"macro": (1, 1, 0)})
+    accept(siblings, ["calls::send"], {"macro": (1, 1, 0)})
 
     selected_calls(accept, verify)
+    list_cases(ws, cli, run)
     repeated_blocks(accept, verify)
     guarded_owners(accept, verify)
 
@@ -197,8 +203,7 @@ pub mod calls {
     pub fn run(a: bool, b: bool) { batch!(crate::infra::write(); any()=>a,b); }
 }
 """
-    accept(in_condition, ["infra::write"])
-    verify(in_condition, 0, {"call": (1, 1, 0)})
+    accept(in_condition, ["infra::write"], {"call": (1, 1, 0)})
 
     # A constant inner branch cannot hide the outer selector.
     layers = """pub mod infra { pub fn write() {} }
@@ -228,8 +233,7 @@ macro_rules! make { ($t:item) => {
 } }
 make!(pub fn run() { send!(); });
 """
-    accept(make, ["infra::write"])
-    verify(make, 0, {"call": (1, 1, 0)})
+    accept(make, ["infra::write"], {"call": (1, 1, 0)})
     verify(make.replace("send!();", "send!(); send!();"), 1, {"call": (2, 1, 1)})
     expr = make.replace("$t:item", "$t:expr").replace("{ $t }", "{ pub fn run() { $t; } }")
     expr = expr.replace("pub fn run() { send!(); }", "crate::infra::write()")

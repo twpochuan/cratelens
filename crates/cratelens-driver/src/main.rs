@@ -12,6 +12,8 @@ extern crate rustc_privacy;
 extern crate rustc_span;
 
 mod compiler;
+#[path = "../../conditional.rs"]
+mod conditional;
 mod facts;
 mod identity;
 mod inputs;

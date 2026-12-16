@@ -2,6 +2,8 @@ mod boundaries;
 mod cargo_scan;
 mod check;
 mod compare;
+#[path = "../../conditional.rs"]
+mod conditional;
 mod diff;
 mod help;
 mod init;
