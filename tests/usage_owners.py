@@ -151,7 +151,8 @@ def outputs(top, check):
                       'include_doc_hidden=true\nforbid_types=["example::private::**","example::Input"]\n')
     hits = check(ws, 1)["findings"]
     expected = {"fetch": "Async", "items": "Item", "nested": "Nested"}
-    expected.update({"Values": "ThroughTrait", "Sequence::Parts": "Associated",
+    expected.update({"Values": "ThroughTrait", "fetch_values": "ThroughTrait",
+                     "Sequence::Parts": "Associated",
                      "make": "Callback", "consume": "Argument", "generic": "Bound"})
     expected.update({f"private::{ty}::inspect": ty for ty in list(expected.values())})
     assert sorted((f["paths"]["source"], f["paths"]["target"]) for f in hits) == sorted(
