@@ -11,6 +11,7 @@ import public_callbacks
 import public_forwarding
 import public_routes
 import usage_owners
+from review_waivers import reviewed
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = (ROOT / Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug" /
@@ -235,6 +236,21 @@ def shadowed_macros(ws):
             dead, = check(ws, 1)["findings"]
             assert dead["location"]["line"] == line, dead
 
+    # A written macro forwarded into a private module retains its
+    # location. Only selecting that macro reaches the outer producer.
+    code.write_text("""macro_rules! make { ($m:item) => { mod inside {
+    $m
+    #[cfg(test)] macro_rules! emit {()=>{1}}
+} } }
+make!(macro_rules! emit {()=>{2}});
+""")
+    policy.write_text(usage_owners.GATE + 'roots=["example::inside::emit"]\n')
+    dead, = check(ws, 1)["findings"]
+    assert dead["paths"]["source"] == "example::inside::emit#1", dead
+    policy.write_text(usage_owners.GATE + 'from="example::make"\n')
+    dead, = check(ws, 1)["findings"]
+    assert dead["paths"]["source"] == "example::make", dead
+    policy.write_text(usage_owners.GATE + 'from="example::emit"\nroots=["example::emit"]\n')
     # A unique test-only name is usable. A bare name cannot select
     # between two declarations that always shadow each other.
     code.write_text(other)
@@ -276,6 +292,14 @@ only_from=[]
     code.write_text(regular + "\nmacro_rules! other {()=>{1}} pub fn go(){ let _ = other!(); }")
     assert not check(ws, 0)["findings"]
 
+    # A local macro can also receive a suffix within a named function.
+    code.write_text("pub fn go(){ " + regular + "\n" + regular + "\nlet _ = emit!(); }")
+    policy.write_text(policy.read_text().replace("example::emit", "example::go::emit"))
+    hits = check(ws, 1)["findings"]
+    assert sorted((f["rule"], f["paths"]["target"]) for f in hits) == [
+        ("deny", "example::go::emit#1"), ("gate", "example::go::emit#1")]
+    assert b"[[waivers]]" not in subprocess.check_output([CLI, "init"], cwd=ws)
+
     # The extra definition appears in one scenario only. The same
     # invocation in the default build keeps just the original alive.
     manifest = ws / "Cargo.toml"
@@ -298,6 +322,57 @@ only_from=[]
         # Mutually exclusive definitions are unambiguous within each build.
         code.write_text(feature + '\n#[cfg(not(feature="extra"))] ' + regular)
         assert not check(ws, 0)["findings"]
+
+
+def imported_macros(ws):
+    dep = public_routes.library(ws, "dep")
+    caller = public_routes.library(ws, "app", '[dependencies]\ndep={path="../dep"}\n')
+    caller.write_text("pub fn use_it() { let _ = dep::emit!(); }")
+    exported = "#[macro_export] macro_rules! emit {()=>{1}}\n"
+    local = "macro_rules! emit {()=>{2}}\n"
+    for member in [False, True]:
+        root = ws if member else ws / "app"
+        if member:
+            for manifest in ws.glob("*/Cargo.toml"):
+                manifest.write_text(manifest.read_text().replace("[workspace]\n", ""))
+            (ws / "Cargo.toml").write_text('[workspace]\nmembers=["dep","app"]\nresolver="2"\n')
+        (root / "cratelens.toml").write_text("""version=1
+[[rules.forbid]]
+id="deny"
+from="app::use_it"
+to=["dep::emit"]
+[[rules.gateway]]
+id="gate"
+targets=["dep::emit"]
+only_from=[]
+""")
+        for source, path in [(local + exported, "dep::emit#1"), (exported + local, "dep::emit"),
+                             ("mod private { " + exported + "}", "dep::private::emit")]:
+            dep.write_text(source)
+            findings = check(root, 1)["findings"]
+            assert sorted((f["rule"], f["kind"], f["paths"]["target"]) for f in findings) == [
+                ("deny", "macro", path), ("gate", "macro", path)], findings
+            if "#" in path:
+                assert all(f["source"].startswith("unproven:") and f["target"].endswith("::dep::emit")
+                           for f in findings)
+                assert b"[[waivers]]" not in subprocess.check_output([CLI, "init"], cwd=root)
+            if "private" in path:
+                assert all("dep::emit" in f["via"] for f in findings)
+
+    # A binary and its library share a crate name but not a Cargo
+    # target. An external identity cannot keep the old grant alive.
+    caller.write_text("")
+    dep.with_name("main.rs").write_text("fn main(){ let _ = dep::emit!(); }")
+    policy = ws / "cratelens.toml"
+    policy.write_text(policy.read_text().replace("app::use_it", "dep::main"))
+    dep.write_text(exported)
+    policy.write_text(reviewed(subprocess.check_output([CLI, "init"], cwd=ws).decode()))
+    assert not check(ws, 0, "--strict-waivers")["findings"]
+    for source in [exported + local, local + exported]:
+        dep.write_text(source)
+        hits = check(ws, 1, "--strict-waivers")["waiver_counts"]
+        assert sorted((r["rule"], r["open"], r["key"]["source"].startswith("unproven:"))
+                      for r in hits if r["observed"]) == [("deny", 1, True), ("gate", 1, True)]
 
 
 def forwarded_glob(ws):
@@ -334,6 +409,7 @@ def main():
     public_routes.verify(check)
     with tempfile.TemporaryDirectory(prefix="cratelens shadowed macros ") as tmp:
         shadowed_macros(Path(tmp))
+        imported_macros(Path(tmp) / "imports")
     with tempfile.TemporaryDirectory(prefix="cratelens reexports ") as tmp:
         forwarded_glob(Path(tmp))
     with tempfile.TemporaryDirectory(prefix="cratelens usage ") as tmp:

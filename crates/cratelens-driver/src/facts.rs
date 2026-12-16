@@ -299,6 +299,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
                 self.tcx.item_name(target)
             ));
         }
+        via.extend(crate::symbols::exported_macro(self.tcx, target));
         let target_module = self.module_of(target);
         if self.tcx.is_foreign_item(target)
             && self.tcx.def_kind(self.tcx.parent(self.tcx.parent(target))) == DefKind::Mod

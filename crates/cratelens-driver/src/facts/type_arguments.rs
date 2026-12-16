@@ -1,5 +1,5 @@
 //! Count repeated uses of the same input across nested signatures.
-use super::arity::{adds_evidence, inherited_count, parameters, written_count};
+use super::arity::{adds_evidence, inherited_count, instantiated, parameters, written_count};
 use rustc_hir as hir;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, Ty, TyCtxt};
@@ -35,6 +35,18 @@ impl<'tcx> Input<'tcx> {
         }
     }
 
+    // An ordinary wrapper keeps only the symbols it introduces.
+    // Substitute earlier defaults when a signature opens new positions.
+    pub fn slot(&self, tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> {
+        if self.default_index.is_some()
+            && signature(ty)
+            && let Some(frame) = &self.forwarding
+        {
+            return crate::compiler::substitute(tcx, ty, frame.symbolic);
+        }
+        ty
+    }
+
     pub fn actual<T: ty::TypeFoldable<TyCtxt<'tcx>>>(&self, tcx: TyCtxt<'tcx>, mut value: T) -> T {
         let mut current = self.forwarding.as_deref();
         while let Some(frame) = current {
@@ -52,27 +64,15 @@ impl<'tcx> Input<'tcx> {
         };
         // Forwarding through an ordinary wrapper does not open another
         // callback position. Nested signatures start their own slots.
-        if self.default_index.is_some() {
-            return (false, None);
-        }
-        let first = frame.seen.borrow_mut().insert(index);
+        let first = if self.default_index.is_some() {
+            !same_slot
+        } else {
+            frame.seen.borrow_mut().insert(index)
+        };
         let mut extra = Self::new(frame.args.type_at(index as usize), frame.syntax);
         extra.forwarding = frame.outer.clone();
         let ty = extra.actual(tcx, extra.ty);
-        let nested = ty.walk().filter_map(|a| a.as_type()).any(|ty| {
-            matches!(
-                ty.kind(),
-                ty::FnPtr(..)
-                    | ty::Dynamic(..)
-                    | ty::Alias(
-                        ..,
-                        ty::AliasTy {
-                            kind: ty::AliasTyKind::Opaque { .. },
-                            ..
-                        }
-                    )
-            )
-        });
+        let nested = ty.walk().filter_map(|a| a.as_type()).any(signature);
         extra.nested_only = self.nested_only || same_slot;
         (
             nested,
@@ -81,10 +81,26 @@ impl<'tcx> Input<'tcx> {
     }
 }
 
+fn signature(ty: Ty<'_>) -> bool {
+    matches!(
+        ty.kind(),
+        ty::FnPtr(..)
+            | ty::Dynamic(..)
+            | ty::Alias(
+                ..,
+                ty::AliasTy {
+                    kind: ty::AliasTyKind::Opaque { .. },
+                    ..
+                }
+            )
+    )
+}
+
 // The written inputs of one bound may be visited separately. Only
 // its omitted arguments and selected parent paths share this state.
 struct Forwarding<'tcx> {
     args: ty::GenericArgsRef<'tcx>,
+    symbolic: ty::GenericArgsRef<'tcx>,
     syntax: Option<&'tcx hir::Ty<'tcx>>,
     outer: Option<Rc<Self>>,
     seen: RefCell<HashSet<u32>>,
@@ -180,24 +196,15 @@ fn forwarded<'tcx>(
     tcx: TyCtxt<'tcx>,
     tr: ty::TraitRef<'tcx>,
     parents: &HashSet<DefId>,
-    inputs: &[Input<'tcx>],
 ) -> HashSet<u32> {
     if parents.is_empty() {
         return HashSet::new();
     }
     let root = ty::Binder::dummy(ty::TraitRef::identity(tcx, tr.def_id));
-    let mut used: HashSet<_> = ty::elaborate::supertraits(tcx, root)
+    ty::elaborate::supertraits(tcx, root)
         .filter(|p| parents.contains(&p.def_id()))
         .flat_map(|p| p.skip_binder().args.types().skip(1).flat_map(indices))
-        .collect();
-    // Only defaults used by a selected parent can suppress a
-    // principal input when different parent instantiations overlap.
-    for input in inputs.iter().rev() {
-        if input.default_index.is_some_and(|i| used.contains(&i)) {
-            used.extend(indices(input.ty));
-        }
-    }
-    used
+        .collect()
 }
 
 pub(super) fn object_arguments<'tcx>(
@@ -231,7 +238,7 @@ pub(super) fn object_arguments<'tcx>(
             .filter(|p| ids.contains(&p.def_id()))
             .collect()
     };
-    let used = forwarded(tcx, tr, &ids, &inputs);
+    let mut used = forwarded(tcx, tr, &ids);
     let overlap = selected.len() != parents.len();
     let mut confirmed = Vec::new();
     if overlap {
@@ -240,6 +247,13 @@ pub(super) fn object_arguments<'tcx>(
         for parent in parents {
             let base = parent.skip_binder().with_self_ty(tcx, tcx.types.unit);
             confirmed.extend(parent_inputs(tcx, tr.def_id, base, None));
+        }
+        // Only defaults used by a selected parent can suppress a
+        // principal input when different parent instantiations overlap.
+        for input in inputs.iter().rev() {
+            if input.default_index.is_some_and(|i| used.contains(&i)) {
+                used.extend(indices(input.ty));
+            }
         }
         // Do not add a principal input again if the resolved parent
         // already carries it. Separate inputs and results stay intact.
@@ -306,19 +320,30 @@ fn fill_defaults<'tcx>(
 ) -> Rc<Forwarding<'tcx>> {
     let frame = Rc::new(Forwarding {
         args: tr.args,
+        symbolic: symbolic.args,
         syntax,
         outer,
         seen: RefCell::default(),
     });
-    for input in inputs.iter().filter(|i| i.default_index.is_some()) {
-        used.extend(indices(input.ty));
+    for input in inputs.iter().rev().filter(|i| i.default_index.is_some()) {
+        if input.default_index.is_some_and(|i| used.contains(&i)) {
+            used.extend(indices(input.ty));
+        } else {
+            for part in input
+                .ty
+                .walk()
+                .filter_map(|a| a.as_type())
+                .filter(|&ty| signature(ty))
+            {
+                used.extend(indices(part));
+            }
+        }
     }
     inputs.retain_mut(|input| {
         if let Some(i) = input.default_index {
             if used.contains(&i) {
                 return false;
             }
-            input.ty = symbolic.args.type_at(i as usize);
             input.forwarding = Some(frame.clone());
         } else {
             input.forwarding = frame.outer.clone();
@@ -337,8 +362,7 @@ fn parent_inputs<'tcx>(
     let mut inputs = trait_arguments(tcx, root, base, None);
     if inputs.iter().any(|input| input.default_index.is_some()) {
         let symbolic = template(tcx, base, &inputs);
-        let used = forwarded(tcx, base, &HashSet::new(), &inputs);
-        fill_defaults(base, symbolic, &mut inputs, used, None, outer);
+        fill_defaults(base, symbolic, &mut inputs, HashSet::new(), None, outer);
     } else {
         for input in &mut inputs {
             input.forwarding = outer.clone();
@@ -366,7 +390,7 @@ pub(super) fn bound_arguments<'tcx>(
     }
     let tr = ty::TraitRef::new_from_args(tcx, id, instantiated(tcx, id, supplied));
     let root = template(tcx, tr, &inputs);
-    let used = forwarded(tcx, tr, &parents, &inputs);
+    let used = forwarded(tcx, tr, &parents);
     let frame = fill_defaults(tr, root, &mut inputs, used, None, None);
     if !parents.is_empty() {
         for parent in ty::elaborate::supertraits(tcx, ty::Binder::dummy(root))
@@ -381,31 +405,4 @@ pub(super) fn bound_arguments<'tcx>(
         }
     }
     inputs
-}
-
-// Leave Self and non-type parameters symbolic. Substitute earlier
-// type arguments only when a bound omits a default.
-fn instantiated<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    id: DefId,
-    supplied: &[Ty<'tcx>],
-) -> ty::GenericArgsRef<'tcx> {
-    let mut types = supplied.iter();
-    ty::GenericArgs::for_item(tcx, id, |param, prior| {
-        if param.index != 0
-            && let ty::GenericParamDefKind::Type { has_default, .. } = param.kind
-        {
-            if let Some(ty) = types.next() {
-                return (*ty).into();
-            }
-            if has_default {
-                return tcx
-                    .type_of(param.def_id)
-                    .instantiate(tcx, prior)
-                    .skip_norm_wip()
-                    .into();
-            }
-        }
-        tcx.mk_param_from_def(param)
-    })
 }

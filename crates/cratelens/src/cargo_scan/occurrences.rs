@@ -34,8 +34,10 @@ fn shadows(references: &mut [Reference]) {
             ),
             (&r.origin_owner, &mut r.origin_key, &r.origin, true),
         ] {
+            // A binary can import its same-named library. Its external
+            // spelling still refers to this owner's shadowed macro.
             if is_macro
-                && *key == Identity::Plain
+                && matches!(key, Identity::Plain | Identity::Named(_))
                 && let Some(scope) = owner
                 && conflicts
                     .get(scope)

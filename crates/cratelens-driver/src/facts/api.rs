@@ -124,8 +124,26 @@ impl<'tcx> Collector<'_, 'tcx> {
 
     fn api_bounds(&mut self, id: HirId, kind: &'static str) {
         let def = id.owner.def_id;
+        let source = self.public_name(def);
+        if let Some(generics) = self.tcx.hir_get_generics(def) {
+            for param in generics.params {
+                if let hir::GenericParamKind::Type {
+                    default: Some(ty), ..
+                } = param.kind
+                {
+                    // Keep the parameter's template when the caller supplied the type.
+                    let ty_ref = rustc_hir_analysis::lower_ty(self.tcx, ty);
+                    self.api_type(
+                        param.hir_id,
+                        &source,
+                        Input::new(ty_ref, Some(ty)),
+                        ty.span,
+                        kind,
+                    );
+                }
+            }
+        }
         for (span, bound) in written(self.tcx, def) {
-            let source = self.public_name(def);
             match bound {
                 Bound::Type(input) => self.api_type(id, &source, input, span, kind),
                 Bound::Trait(target) => self.api_record(id, &source, target, span, kind),

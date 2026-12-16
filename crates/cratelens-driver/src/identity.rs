@@ -65,6 +65,18 @@ pub(crate) fn category(kind: DefKind) -> &'static str {
     }
 }
 
+// The local HIR can expose both namesakes. Imported metadata can
+// expose only the suffixed one. Neither ordinal identifies a grant.
+fn shadowed(tcx: TyCtxt<'_>, id: DefId, name: rustc_span::Symbol) -> Identity {
+    let parent = tcx.parent(id);
+    let module = definition_path(tcx, parent);
+    if !anonymous(&module) {
+        Identity::Shadowed(format!("{module}::{name}"))
+    } else {
+        Identity::Unproven
+    }
+}
+
 pub(crate) struct Names<'tcx> {
     tcx: TyCtxt<'tcx>,
     known: HashMap<DefId, Identity>,
@@ -81,13 +93,7 @@ impl<'tcx> Names<'tcx> {
                 && let Some(name) = tcx.opt_item_name(id.to_def_id())
                 && let Some(other) = macros.insert((tcx.parent(id.to_def_id()), name), id)
             {
-                let parent = tcx.parent(id.to_def_id());
-                let module = definition_path(tcx, parent);
-                let key = if tcx.def_kind(parent) == DefKind::Mod && !anonymous(&module) {
-                    Identity::Shadowed(format!("{module}::{name}"))
-                } else {
-                    Identity::Unproven
-                };
+                let key = shadowed(tcx, id.to_def_id(), name);
                 known.insert(other.to_def_id(), key.clone());
                 known.insert(id.to_def_id(), key);
             }
@@ -173,6 +179,9 @@ impl<'tcx> Names<'tcx> {
 
     fn declaration(&self, id: DefId) -> Option<Identity> {
         let tcx = self.tcx;
+        if matches!(tcx.def_kind(id), DefKind::Macro(..)) {
+            return Some(shadowed(tcx, id, tcx.opt_item_name(id)?));
+        }
         if tcx.def_kind(id) == DefKind::Use {
             return self.module(id).map(Identity::Named);
         }

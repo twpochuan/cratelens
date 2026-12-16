@@ -171,7 +171,7 @@ impl Reference {
             && self
                 .usage
                 .as_ref()
-                .is_some_and(|d| d.generated_by.is_empty())
+                .is_some_and(|d| d.written_in.is_none() && d.generated_by.is_empty())
     }
 
     pub(crate) fn scan_name(&self) -> ScanName {

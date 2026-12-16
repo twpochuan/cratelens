@@ -334,6 +334,53 @@ mod private {
                            + " } } make!(pub fn ready() {});")
             subprocess.run(cargo, cwd=top / "client", check=True)
             assert not check(libroot, 0)["findings"]
+        # A private module can be used without being re-exported.
+        # Its caller-provided item has no expansion of its own.
+        client.write_text("pub fn run() { demo::visible(); }")
+        generated = ("#![allow(dead_code)] macro_rules! make { ($f:item) => { fn unused() {} mod hidden { "
+                     "pub mod inner { $f } } } } make!(pub fn ready() {});")
+        for path in ["pub use hidden::inner::ready as visible;",
+                     "pub fn visible() { hidden::inner::ready(); }"]:
+            lib.write_text(generated + path)
+            subprocess.run(cargo, cwd=top / "client", check=True)
+            assert not check(libroot, 0)["findings"]
+        lib.write_text(generated + "pub fn visible() {}")
+        unused, = check(libroot, 1)["findings"]
+        assert unused["paths"]["source"] == "demo::make", unused
         lib.write_text("macro_rules! make { () => { fn unused() {} mod hidden {} } } make!();")
         unused, = check(libroot, 1)["findings"]
         assert unused["paths"]["source"] == "demo::make"
+
+        # A generated module does not make a forwarded function or its
+        # nested local module generated. Their anchors survive a test build.
+        lib.write_text("""macro_rules! wrap { ($i:item) => { mod inside { $i } } }
+wrap!(pub fn outer(){
+    fn first() {}
+    mod local { pub fn helper() {} }
+    macro_rules! invoke { () => { first(); local::helper(); } }
+    invoke!();
+});
+#[test] fn live(){ inside::outer(); }
+""")
+        policy.write_text('version=1\n[[rules.unreferenced]]\nid="unused"\nseverity="error"\n'
+                          'from="demo::inside::outer::**"\n')
+        assert not check(libroot, 0)["findings"]
+        policy.write_text(policy.read_text() + "include_tests=false\n")
+        hits = check(libroot, 1)["findings"]
+        assert sorted(f["paths"]["source"].split("::")[-1] for f in hits) == ["first", "helper", "invoke", "outer"], hits
+
+        # The selected item proves the enclosing producer, not a sibling
+        # producer under the same generated module.
+        policy.write_text('version=1\n[[rules.unreferenced]]\nid="unused"\nseverity="error"\ninclude_tests=false\n')
+        lib.write_text("""#![allow(dead_code)]
+macro_rules! make { ($f:item) => { mod hidden {
+    macro_rules! other { () => { pub fn sibling() {} } }
+    other!();
+    $f
+} } }
+make!(pub fn ready() {});
+pub use hidden::ready as visible;
+""")
+        subprocess.run(cargo, cwd=top / "client", check=True)
+        hits = check(libroot, 1)["findings"]
+        assert sorted(f["paths"]["source"] for f in hits) == ["demo::hidden::other", "demo::hidden::sibling"], hits

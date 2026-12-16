@@ -309,6 +309,7 @@ impl Report {
         let unverified = self
             .findings
             .iter()
+            .filter(|f| f.kind != "unused_allow")
             .filter(|f| {
                 unproven(&f.kind, &f.source, &f.target)
                     || f.edges

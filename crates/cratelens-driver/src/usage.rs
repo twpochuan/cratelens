@@ -168,19 +168,19 @@ pub(crate) fn declaration(tcx: TyCtxt<'_>, id: DefId) -> Option<Declaration> {
     };
     // A macro can generate several siblings. Each reachable declaration
     // uses its producer, including names supplied at the invocation.
+    let node = tcx.local_def_id_to_hir_id(local);
     let mut generated_by = Vec::new();
-    if candidate || matches!(kind, DefKind::Use | DefKind::Mod) {
-        for span in [
-            tcx.def_span(id),
-            tcx.hir_span_with_body(tcx.local_def_id_to_hir_id(local)),
-        ] {
-            for issuer in span.macro_backtrace().filter_map(|exp| exp.macro_def_id) {
-                let producer = symbol(issuer);
-                if !generated_by.contains(&producer) {
-                    generated_by.push(producer);
-                }
+    let add = |span: rustc_span::Span, producers: &mut Vec<_>| {
+        for issuer in span.macro_backtrace().filter_map(|exp| exp.macro_def_id) {
+            let producer = symbol(issuer);
+            if !producers.contains(&producer) {
+                producers.push(producer);
             }
         }
+    };
+    if candidate || matches!(kind, DefKind::Use | DefKind::Mod) {
+        add(span, &mut generated_by);
+        add(tcx.hir_span_with_body(node), &mut generated_by);
     }
     // A written local item's position is useful within this checkout.
     // The compiler's block ordinals cannot identify it across edits.
@@ -193,6 +193,17 @@ pub(crate) fn declaration(tcx: TyCtxt<'_>, id: DefId) -> Option<Declaration> {
         } else {
             None
         };
+    // A generated module can contain a whole item supplied by the
+    // caller. Inherit its producers without changing the item's identity.
+    if kind == DefKind::Mod {
+        for (_, parent) in tcx.hir_parent_iter(node) {
+            if let rustc_hir::Node::Item(item) = parent
+                && matches!(item.kind, rustc_hir::ItemKind::Mod(..))
+            {
+                add(item.span, &mut generated_by);
+            }
+        }
+    }
     Some(Declaration {
         written_in,
         generated_by,

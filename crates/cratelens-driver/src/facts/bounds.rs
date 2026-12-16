@@ -87,14 +87,6 @@ fn collect<'tcx>(
 pub(super) fn written<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> Vec<(Span, Bound<'tcx>)> {
     let mut result = Vec::new();
     if let Some(generics) = tcx.hir_get_generics(def) {
-        for param in generics.params {
-            if let hir::GenericParamKind::Type {
-                default: Some(ty), ..
-            } = param.kind
-            {
-                result.push((ty.span, lowered(tcx, ty)));
-            }
-        }
         for p in generics.predicates {
             if let hir::WherePredicateKind::BoundPredicate(bound) = p.kind {
                 if bound.origin == hir::PredicateOrigin::WhereClause {
@@ -189,6 +181,7 @@ pub(super) fn signature_types<'tcx>(
                 pending.push(input);
                 Ok(())
             };
+            let part = input.slot(tcx, part);
             let target = match *part.kind() {
                 ty::Param(p) => {
                     let (nested, extra) = input.repeated(tcx, p.index, !params.insert(p.index));

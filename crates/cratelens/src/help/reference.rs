@@ -211,6 +211,9 @@ same declaration unambiguously. A root and an unused macro may share
 a displayed name across builds. Check their locations or rename one.
 Use app::emit::** as a root only to select all macros named app::emit.
 A forbid or gateway target of app::emit checks every such macro.
+An exported macro can also match its crate-root path in via. For a
+macro inside a closure or async body use the enclosing function with
+a recursive wildcard such as app::run::** to cover anonymous scopes.
 Before deleting candidates inspect execution.usage_roots or, for named
 builds, scenarios.NAME.execution.usage_roots.
 

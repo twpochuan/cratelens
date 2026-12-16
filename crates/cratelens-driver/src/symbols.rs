@@ -9,6 +9,21 @@ pub(crate) fn definition_path(tcx: TyCtxt<'_>, id: DefId) -> String {
     )
 }
 
+// An exported macro has a public crate-root binding even if it was
+// declared inside a private module. Keep its definition path as well.
+pub(crate) fn exported_macro(tcx: TyCtxt<'_>, id: DefId) -> Option<String> {
+    if matches!(tcx.def_kind(id), rustc_hir::def::DefKind::Macro(..))
+        && rustc_hir::find_attr!(tcx, id, MacroExport { .. })
+    {
+        return Some(format!(
+            "{}::{}",
+            tcx.crate_name(id.krate),
+            tcx.opt_item_name(id)?
+        ));
+    }
+    None
+}
+
 pub(crate) fn api_kind(tcx: TyCtxt<'_>, definition: LocalDefId) -> Option<&'static str> {
     let vis = tcx.effective_visibilities(());
     // Trait impl members are exposed through the trait and its public self type.

@@ -174,6 +174,19 @@ impl<T> Base<T> for () {type Item=();}
 impl<T,U> Expose<T,U> for () {}
 pub trait Chain<T,U=Wrap<T>,V=Other<U>>: Fn(V) {}
 pub trait Twice<T,U=Wrap<T>>: Fn(U,U) {}
+pub trait Partial<T,U=Wrap<T>,V=Other<U>>: Fn(U) {}
+pub struct Next<T>(pub T);
+pub trait Siblings<T,U=Wrap<T>,V=Other<U>,W=Next<U>> {}
+pub trait Distinct<T,U=Wrap<T>,V=Wrap<T>> {}
+pub trait Callback<T,U=Wrap<T>,V=fn(U)>: Fn(U) {}
+pub trait Branch<T,U=Wrap<T>,V=Other<U>,W=fn(U)> {fn apply(&self, _: W) {}}
+pub trait Split<T,U=Wrap<T>,V=(Other<U>,fn(U))> {}
+impl<T,U,V,W> Branch<T,U,V,W> for () {}
+impl<T,U,V> Split<T,U,V> for () {}
+impl<T,U,V,W> Siblings<T,U,V,W> for () {}
+impl<T,U,V> Distinct<T,U,V> for () {}
+impl<T,U,V,F:Fn(U)> Callback<T,U,V> for F {}
+impl<T,U,V,F:Fn(U)> Partial<T,U,V> for F {}
 pub trait Plain<T,U=Wrap<T>>: Fn(T) {}
 impl<T,U,V,F:Fn(V)> Chain<T,U,V> for F {}
 impl<T,U,F:Fn(U,U)> Twice<T,U> for F {}
@@ -181,10 +194,18 @@ impl<T,U,F:Fn(T)> Plain<T,U> for F {}
 pub fn inherited(_: &dyn Expose<Input>) {}
 pub fn chain(_: &dyn Chain<Input>) {}
 pub fn repeated(_: &dyn Twice<Input>) {}
+pub fn partial(_: &dyn Partial<Input>) {}
+pub fn siblings(_: &dyn Siblings<Input>) {}
+pub fn distinct(_: &dyn Distinct<Input>) {}
+pub fn callback(_: &dyn Callback<Input>) {}
+pub fn branch(_: &dyn Branch<Input>) {}
+pub fn split(_: &dyn Split<Input>) {}
 pub fn retained(_: &dyn Plain<Input>) {}
 """
     client = """pub fn caller() {
-    demo::inherited(&()); demo::chain(&|_|{}); demo::repeated(&|_,_|{}); demo::retained(&|_|{});
+    demo::siblings(&()); demo::distinct(&()); demo::callback(&|_|{});
+    demo::branch(&()); demo::split(&());
+    demo::partial(&|_|{}); demo::inherited(&()); demo::chain(&|_|{}); demo::repeated(&|_,_|{}); demo::retained(&|_|{});
 }
 """
     cargo = ["cargo", "check", "--offline", "--quiet", "--target-dir", ws / "target"]
@@ -197,13 +218,24 @@ pub fn retained(_: &dyn Plain<Input>) {}
     code.write_text(explicit)
     written = check(root, 0, "--strict-waivers")
     assert before["waiver_counts"] == written["waiver_counts"]
-    code.write_text(original.replace(">) {}", ">, _: Wrap<u8>) {}"))
+    # A new parameter cannot spend a second allowance on a wrapper
+    # that appeared only once before the equivalent explicit spelling.
+    changed = original.replace("V=Other<U>,W=fn(U)", "V=Other<u8>,W=fn(U,U)")
+    changed = changed.replace("V=(Other<U>,fn(U))", "V=(Other<u8>,fn(U,U))")
+    code.write_text(changed)
+    subprocess.run(cargo, cwd=caller.parents[1], check=True)
+    branches = check(root, 1, "--strict-waivers")
+    assert sorted((r["key"]["source"].split("::")[-1], r["observed"], r["allowed"], r["open"])
+                  for r in branches["waiver_counts"] if r["open"]) == [("branch", 2, 1, 1), ("split", 2, 1, 1)]
+    code.write_text(explicit.replace(">) {}", ">, _: Wrap<u8>) {}"))
     caller.write_text(client.replace(");", ",demo::Wrap(0));"))
     subprocess.run(cargo, cwd=caller.parents[1], check=True)
     after = check(root, 1, "--strict-waivers")
     assert sorted((c["key"]["source"].split("::")[-1], c["observed"], c["allowed"])
                   for c in after["waiver_counts"] if c["open"]) == [
-                      ("chain", 2, 1), ("inherited", 2, 1), ("repeated", 3, 2), ("retained", 2, 1)]
+                      ("branch", 2, 1), ("callback", 3, 2), ("chain", 2, 1), ("distinct", 3, 2), ("inherited", 2, 1),
+                      ("partial", 2, 1), ("repeated", 3, 2), ("retained", 2, 1), ("siblings", 2, 1),
+                      ("split", 2, 1)]
 
 
 def substitutions(ws, cli, check):
@@ -246,6 +278,9 @@ pub trait Reverse<T,U=fn(u8),V=fn(T)> {}
 pub trait Same<T,U=Wrap<T>,V=fn((T,U))> {}
 pub trait Nested<T,U=fn(T),V=fn(U)> {}
 pub trait Combined<T,U=fn(T),V=fn(U)>: Fn(U) { fn take(&self, _:V) {} }
+pub trait Both<T,U=fn(T),V=(U,U)> {}
+impl<T,U,V> Both<T,U,V> for () {}
+pub fn both(_: &dyn Both<Input>) {}
 impl<T,U,V> Mixed<T,U,V> for () {}
 impl<T,U,V> Wrapped<T,U,V> for () {}
 impl<T,U,V> Siblings<T,U,V> for () {}
@@ -275,6 +310,8 @@ macro_rules! expose {
         pub fn generated(_: $t) {}
         pub fn parameter(_: $t) {}
         pub fn shared(_: $t) {}
+        pub struct With<V=$t>(pub V);
+        pub struct Stable<V=$t>(pub V);
     }
 }
 expose!(Input,Public,_arg);
@@ -285,8 +322,9 @@ pub fn client() {
     inherited(&()); object(&()); let _ = opaque(); argument(()); predicate(()); result(&()); tuple(&());
     pointer(&|(a,_)| a.unwrap()(Input)); boxed(&|(a,_)| a.unwrap()(Input)); ordinary(&|_|{});
     generated(Input); parameter(Input); shared(Input);
+    let _: With = With(Input); let _: Stable = Stable(Input);
     mixed(&()); wrapped(&()); siblings(&()); reverse(&()); bounded(()); pair(());
-    let _ = returned(); same(&()); nested(&()); combined(&|f| f(Input));
+    let _ = returned(); both(&()); same(&()); nested(&()); combined(&|f| f(Input));
 }
 pub fn use_defaults(m:&dyn Mixed<Input>, w:&dyn Wrapped<Input>, s:&dyn Siblings<Input>,
                     c:&dyn Combined<Input>) {
@@ -309,6 +347,8 @@ pub fn use_defaults(m:&dyn Mixed<Input>, w:&dyn Wrapped<Input>, s:&dyn Siblings<
                     .replace("fn(T, u8)", "fn(T,U)").replace("fn(u8)", "fn(T)")
                     .replace("pub use Input as $name;", "#[cfg(not(test))] pub use Input as $name; "
                              "#[cfg(test)] pub use Input as $name;")
+                    .replace("With<V=$t>", "With<#[cfg(test)] V=$t, #[cfg(not(test))] V=$t>")
+                    .replace("Stable<V=$t>", "Stable<#[cfg(test)] const N:usize=0, V=$t>")
                     .replace("parameter(_: $t)", "parameter(#[cfg(test)] _: $t, #[cfg(not(test))] _: $t)")
                     .replace("required(_: $t)", "required(#[cfg(not(test))] _: $t, #[cfg(test)] _: $t)")
                     .replace("shifted($n: $t)", "shifted(#[cfg(test)] _: u8, $n: $t)")
@@ -320,15 +360,15 @@ pub fn use_defaults(m:&dyn Mixed<Input>, w:&dyn Wrapped<Input>, s:&dyn Siblings<
     subprocess.run(cargo, cwd=caller.parents[1], check=True)
     after = check(root, 1, "--strict-waivers", "--base", baseline)
     expected = [(name, 2, 1, 1) for name in
-                ["Public", "argument", "boxed", "generated", "inherited", "object", "opaque", "parameter",
+                ["Public", "With", "argument", "boxed", "generated", "inherited", "object", "opaque", "parameter",
                  "pointer", "predicate", "required", "result", "named", "provided",
                  "mixed", "wrapped", "siblings", "reverse", "bounded", "returned", "pair"]]
-    expected.append(("combined", 2, 2, 0))
-    expected.extend((name, 1, 1, 0) for name in ["ordinary", "shared", "tuple", "shifted", "same", "nested"])
+    expected.extend([("combined", 2, 2, 0), ("both", 2, 2, 0)])
+    expected.extend((name, 1, 1, 0) for name in ["ordinary", "shared", "tuple", "shifted", "same", "nested", "Stable"])
     rows = sorted((r["key"]["source"].split("::")[-1], r["observed"], r["allowed"], r["open"])
                   for r in after["waiver_counts"])
     assert rows == sorted(expected), rows
     current = root / "current.json"
     current.write_text(json.dumps(after))
     diff = json.loads(subprocess.check_output([cli, "diff", baseline, current, "--format", "json"], cwd=root))
-    assert diff == after["comparison"] and len(diff["counts"]) == 21, diff
+    assert diff == after["comparison"] and len(diff["counts"]) == 22, diff

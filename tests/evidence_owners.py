@@ -249,8 +249,7 @@ impl Wrapper<Item> { fn act() {} }
 """
     src = ws / "src/lib.rs"
     src.write_text(code)
-    report = check(cli, ws, 1)
-    dead, = report["findings"]
+    dead, = check(cli, ws, 1)["findings"]
     assert dead["scenario"] == "extra" and dead["paths"]["source"].endswith("::act"), dead
     assert "path+" not in dead["source"] and str(ws) not in dead["source"], dead
     policy = ws / "cratelens.toml"
@@ -423,13 +422,15 @@ def file_name(ws, cli):
     subprocess.run(["git", "add", "--", name], cwd=ws, check=True)
     (ws / "cratelens.toml").write_text(
         'version=1\n[[limits.files]]\npath="*.rs"\nmax_lines=1\nseverity="error"\n')
-    report = check(cli, ws, 1)
     before = ws / "limits.json"
-    before.write_text(json.dumps(report))
+    before.write_text(json.dumps(check(cli, ws, 1)))
     grant, = approve(cli, ws)
     assert grant["key"]["target"] == name, grant
     row, = check(cli, ws, 0, "--base", before)["comparison"]["counts"]
     assert row["change"] == "waived", row
+    (ws / name).write_text("// First line\n")
+    text = subprocess.check_output([cli, "check"], cwd=ws)
+    assert b"Unused allowances: 1" in text and b"unverified Rust declarations" not in text
 
 
 def verify(ws: Path, cli):

@@ -169,3 +169,30 @@ pub(super) fn inherited_count(tcx: TyCtxt<'_>, root: DefId, target: DefId) -> Op
         None
     }
 }
+
+// Leave Self and non-type parameters symbolic. Substitute earlier
+// type arguments only when a bound omits a default.
+pub(super) fn instantiated<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    id: DefId,
+    supplied: &[Ty<'tcx>],
+) -> ty::GenericArgsRef<'tcx> {
+    let mut types = supplied.iter();
+    ty::GenericArgs::for_item(tcx, id, |param, prior| {
+        if param.index != 0
+            && let ty::GenericParamDefKind::Type { has_default, .. } = param.kind
+        {
+            if let Some(ty) = types.next() {
+                return (*ty).into();
+            }
+            if has_default {
+                return tcx
+                    .type_of(param.def_id)
+                    .instantiate(tcx, prior)
+                    .skip_norm_wip()
+                    .into();
+            }
+        }
+        tcx.mk_param_from_def(param)
+    })
+}
