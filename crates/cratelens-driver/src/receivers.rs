@@ -2,7 +2,7 @@
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt};
 use rustc_privacy::DefIdVisitor;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 // A generic definition can be reached through a value without exposing
@@ -76,22 +76,45 @@ pub(crate) fn defaults<'tcx>(
     }
 }
 
+// Projection lookup and insertion must agree when a callback binds a lifetime.
+pub(crate) fn projection_key<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> {
+    ty::fold_regions(tcx, ty, |_, _| tcx.lifetimes.re_erased)
+}
+
 // Values can carry objects in containers. Do not treat callback inputs,
 // hidden representations or the arguments of a trait as delivered objects.
-pub(crate) fn objects(ty: Ty<'_>) -> HashSet<DefId> {
+pub(crate) fn objects<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    mut projections: HashMap<Ty<'tcx>, Option<Ty<'tcx>>>,
+) -> HashSet<DefId> {
     let mut objects = HashSet::new();
-    let mut parts = ty.walk();
-    while let Some(arg) = parts.next() {
-        let Some(ty) = arg.as_type() else { continue };
-        match ty.kind() {
-            ty::Dynamic(bounds, _) => {
-                objects.extend(bounds.principal().map(|p| p.def_id()));
+    let mut pending = vec![ty];
+    while let Some(ty) = pending.pop() {
+        let mut parts = ty.walk();
+        while let Some(arg) = parts.next() {
+            let Some(ty) = arg.as_type() else { continue };
+            match ty.kind() {
+                ty::Dynamic(bounds, _) => {
+                    if let Some(principal) = bounds.principal() {
+                        let root = principal.with_self_ty(tcx, ty);
+                        objects.extend(ty::elaborate::supertraits(tcx, root).map(|tr| tr.def_id()));
+                    }
+                }
+                ty::Alias(.., alias)
+                    if matches!(alias.kind, ty::AliasTyKind::Projection { .. }) =>
+                {
+                    let key = projection_key(tcx, ty);
+                    if let Some(Some(value)) = projections.remove(&key) {
+                        pending.push(value);
+                    }
+                }
+                ty::Adt(adt, _) if !adt.is_phantom_data() => continue,
+                ty::Tuple(_) | ty::Ref(..) | ty::Array(..) | ty::Slice(..) => continue,
+                _ => {}
             }
-            ty::Adt(adt, _) if !adt.is_phantom_data() => continue,
-            ty::Tuple(_) | ty::Ref(..) | ty::Array(..) | ty::Slice(..) => continue,
-            _ => {}
+            parts.skip_current_subtree();
         }
-        parts.skip_current_subtree();
     }
     objects
 }

@@ -41,7 +41,7 @@ pub(crate) struct Declaration {
 pub(crate) struct FactoryTrait {
     pub path: String,
     pub indirect_method: Option<u32>,
-    pub object_trait: Option<u32>,
+    pub object_trait: Option<(String, u32)>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]

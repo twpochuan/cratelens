@@ -190,7 +190,7 @@ pub(crate) struct FactoryTrait {
     // Only indirect access needs a method in this unit. An object can
     // supply a possible route unless the trait item requires Self: Sized.
     indirect_method: Option<u32>,
-    object_trait: Option<u32>,
+    object_trait: Option<(String, u32)>,
 }
 
 // The implementation belongs to the parent trait. A visible subtrait
@@ -202,19 +202,20 @@ pub(crate) fn construct_trait(tcx: TyCtxt<'_>, mut definition: DefId) -> Option<
         {
             let exposed = api_kind(tcx, definition.as_local()?).is_some();
             let id = tcx.impl_trait_id(implementation);
-            if !exposed && (!id.is_local() || !tcx.visibility(id).is_public()) {
+            if !exposed && !tcx.visibility(id).is_public() {
                 return None;
             }
-            let indirect_method = id
-                .as_local()
-                .filter(|&local| !exposed || !tcx.effective_visibilities(()).is_exported(local))
-                .map(|_| definition.index.as_u32());
+            let indirect_method = (!exposed
+                || id
+                    .as_local()
+                    .is_some_and(|local| !tcx.effective_visibilities(()).is_exported(local)))
+            .then_some(definition.index.as_u32());
             let object_trait = indirect_method.and_then(|_| {
                 let sized = tcx
                     .opt_associated_item(definition)
                     .and_then(|item| item.trait_item_def_id())
                     .is_some_and(|item| tcx.generics_require_sized_self(item));
-                (!sized).then_some(id.index.as_u32())
+                (!sized).then(|| symbol(tcx, id))
             });
             return Some(FactoryTrait {
                 path: definition_path(tcx, id),

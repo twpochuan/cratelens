@@ -65,8 +65,12 @@ fn clauses<'tcx>(
     pending: &mut Vec<Ty<'tcx>>,
 ) {
     let mut inspected = HashSet::new();
-    let mut work: Vec<_> = ty::elaborate::elaborate(tcx, bounds).collect();
-    while let Some(clause) = work.pop() {
+    // Each initial bound has finite, possibly distinct arguments. A
+    // recursive associated bound can keep growing its arguments.
+    let mut work: Vec<_> = ty::elaborate::elaborate(tcx, bounds)
+        .map(|c| (c, true))
+        .collect();
+    while let Some((clause, initial)) = work.pop() {
         let subject = match clause.kind().skip_binder() {
             ty::ClauseKind::Trait(t) => {
                 // A caller of `impl Parent` can rely on `type Entry: Into<T>`.
@@ -77,7 +81,9 @@ fn clauses<'tcx>(
                 if let Some(id) = crate::compiler::trait_target(tcx, id) {
                     symbols.definitions.entry(id).or_default();
                 }
-                if tcx.visibility(id).is_public() && inspected.insert((id, object)) {
+                if tcx.visibility(id).is_public()
+                    && inspected.insert((id, object, initial.then_some(t.trait_ref)))
+                {
                     for item in tcx.associated_items(id).in_definition_order() {
                         if item.is_type()
                             && !item.is_impl_trait_in_trait()
@@ -94,7 +100,7 @@ fn clauses<'tcx>(
                                 .explicit_item_bounds(item.def_id)
                                 .iter_instantiated_copied(tcx, args)
                                 .map(|b| b.skip_norm_wip().0);
-                            work.extend(ty::elaborate::elaborate(tcx, bounds));
+                            work.extend(ty::elaborate::elaborate(tcx, bounds).map(|c| (c, false)));
                         }
                     }
                 }
@@ -132,8 +138,9 @@ pub(super) fn signature_types<'tcx>(
 }
 
 pub(super) fn result_types<'tcx>(tcx: TyCtxt<'tcx>, owner: DefId, ty: Ty<'tcx>) -> Exposures<'tcx> {
-    let mut symbols = signature_types(tcx, owner, ty);
-    symbols.returned_objects = crate::receivers::objects(ty);
+    let mut symbols = Exposures::new(owner);
+    let projections = gather(tcx, ty, &mut symbols);
+    symbols.returned_objects = crate::receivers::objects(tcx, ty, projections);
     symbols.restricted = symbols
         .definitions
         .keys()
@@ -142,11 +149,15 @@ pub(super) fn result_types<'tcx>(tcx: TyCtxt<'tcx>, owner: DefId, ty: Ty<'tcx>) 
     symbols
 }
 
-fn gather<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, symbols: &mut Exposures<'tcx>) {
+fn gather<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    symbols: &mut Exposures<'tcx>,
+) -> HashMap<Ty<'tcx>, Option<Ty<'tcx>>> {
     let mut pending = vec![ty];
     let mut expanded = HashSet::new();
     let mut objects = HashSet::new();
-    let mut projections = HashSet::new();
+    let mut projections = HashMap::new();
     while let Some(current) = pending.pop() {
         let mut parts = current.walk();
         while let Some(arg) = parts.next() {
@@ -183,8 +194,7 @@ fn gather<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, symbols: &mut Exposures<'tcx>) 
                             symbols.definitions.entry(id).or_default();
                             // A concrete projection can expose the implementation's
                             // associated value. Preserve opaque representation privacy.
-                            // A callback can bind a lifetime outside this projection.
-                            let part = ty::fold_regions(tcx, part, |_, _| tcx.lifetimes.re_erased);
+                            let part = crate::receivers::projection_key(tcx, part);
                             if matches!(alias.kind, ty::AliasTyKind::Projection { .. })
                                 && !part.has_non_region_param()
                                 && !part.has_non_region_infer()
@@ -192,7 +202,8 @@ fn gather<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, symbols: &mut Exposures<'tcx>) 
                                 && !part.has_escaping_bound_vars()
                                 && !part.references_error()
                                 && !part.has_opaque_types()
-                                && projections.insert(part)
+                                && let std::collections::hash_map::Entry::Vacant(slot) =
+                                    projections.entry(part)
                             {
                                 let env = ty::TypingEnv::non_body_analysis(tcx, symbols.owner);
                                 match tcx.try_normalize_erasing_regions(
@@ -200,9 +211,11 @@ fn gather<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, symbols: &mut Exposures<'tcx>) 
                                     ty::Unnormalized::new_wip(part),
                                 ) {
                                     Ok(value) if value != tcx.erase_and_anonymize_regions(part) => {
+                                        slot.insert(Some(value));
                                         pending.push(value)
                                     }
                                     _ => {
+                                        slot.insert(None);
                                         symbols.unresolved.insert(id);
                                     }
                                 }
@@ -228,6 +241,7 @@ fn gather<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, symbols: &mut Exposures<'tcx>) 
             symbols.definitions.entry(target).or_default();
         }
     }
+    projections
 }
 
 // Do not use a flattened list of compiler clauses for written bounds.

@@ -1,7 +1,7 @@
 use super::{Collector, Export};
 use crate::compiler::{self, Reexport};
 use crate::symbols::definition_path;
-use rustc_hir::def::{DefKind, Namespace, Res};
+use rustc_hir::def::{DefKind, Namespace};
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::{self as hir, HirId};
 use rustc_span::{Symbol, kw};
@@ -49,6 +49,7 @@ impl<'tcx> Collector<'_, 'tcx> {
             }
         }
         let ambiguous = roots.len() > 1;
+        let mut upstream = Vec::new();
         if let Some(tail) = tail {
             let (start, suffix) = match roots.first() {
                 Some((_, first)) => {
@@ -64,7 +65,7 @@ impl<'tcx> Collector<'_, 'tcx> {
                 return Default::default();
             };
             for binding in bindings {
-                self.follow(binding, "", &mut imports, &mut Vec::new());
+                self.follow(binding, "", &mut imports, &mut upstream);
             }
         } else if roots.is_empty() {
             roots.extend(
@@ -79,11 +80,13 @@ impl<'tcx> Collector<'_, 'tcx> {
                 .map(|(leaf, def)| (leaf, name, def, String::new())),
         );
         let mut seen = HashSet::new();
-        self.trace_imports(imports, &mut seen, &mut Vec::new(), &mut Vec::new());
+        self.trace_imports(imports, &mut seen, &mut upstream, &mut Vec::new());
         let hit = &mut self.references[index];
         hit.import_route(self.tcx, seen.into_iter());
         if ambiguous {
             hit.possible_route = std::mem::take(&mut hit.route);
+        } else {
+            hit.upstream = upstream;
         }
         (hit.route.clone(), hit.possible_route.clone())
     }
@@ -401,50 +404,5 @@ impl<'tcx> Collector<'_, 'tcx> {
                 }
             }
         }
-    }
-
-    pub(super) fn path_target(
-        &self,
-        path: &hir::Path<'tcx>,
-        id: HirId,
-    ) -> Option<(DefId, rustc_span::Span, &'static str)> {
-        let (category, target) = match path.res {
-            Res::Def(category, target) => (category, target),
-            Res::SelfTyAlias { alias_to, .. } | Res::SelfCtor(alias_to) => {
-                let adt = self
-                    .tcx
-                    .type_of(alias_to)
-                    .instantiate_identity()
-                    .skip_norm_wip()
-                    .ty_adt_def()?;
-                (self.tcx.def_kind(adt.did()), adt.did())
-            }
-            _ => return None,
-        };
-        if matches!(
-            category,
-            DefKind::TyParam | DefKind::LifetimeParam | DefKind::ConstParam
-        ) {
-            return None;
-        }
-        let mut span = path.segments.last().map_or(path.span, |s| s.ident.span);
-        // A generated segment can point into the macro definition, even for
-        // local macros. The HIR node at the same byte range retains the call site.
-        if span.ctxt().is_root() {
-            let node = self.tcx.hir_span_with_body(id);
-            if node.source_equal(span) && !node.ctxt().is_root() {
-                span = node;
-            }
-        }
-        let inferred_kind = match category {
-            DefKind::Trait | DefKind::TraitAlias => "trait",
-            DefKind::TyAlias
-            | DefKind::Struct
-            | DefKind::Enum
-            | DefKind::Union
-            | DefKind::AssocTy => "type",
-            _ => "value",
-        };
-        Some((target, span, inferred_kind))
     }
 }

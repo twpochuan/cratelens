@@ -62,6 +62,15 @@ pub(crate) fn exposed<'a>(
     seeds: impl Iterator<Item = Node<'a>>,
     include_hidden: bool,
 ) -> BTreeMap<Node<'a>, Route<'a>> {
+    traverse(refs, seeds, include_hidden, &BTreeMap::new())
+}
+
+fn traverse<'a>(
+    refs: impl Iterator<Item = &'a Reference> + Clone,
+    seeds: impl Iterator<Item = Node<'a>>,
+    include_hidden: bool,
+    factories: &BTreeMap<Node<'a>, Vec<Node<'a>>>,
+) -> BTreeMap<Node<'a>, Route<'a>> {
     let mut links = Links::new();
     let seeds: Vec<_> = seeds.collect();
     let mut linked = BTreeMap::new();
@@ -178,6 +187,20 @@ pub(crate) fn exposed<'a>(
             if r.usage.is_some() && target.0 != node.0 && !loaded(target.0) {
                 continue;
             }
+            // Only the constructor check needs these possible implementations.
+            // They do not expose a receiver or its other members.
+            if r.returned_object
+                && let Some(methods) = factories.get(&target)
+            {
+                for &method in methods {
+                    if loaded(method.0) {
+                        exposed.entry(method).or_insert(Route {
+                            entry: None,
+                            uncertain: true,
+                        });
+                    }
+                }
+            }
             let mut next_route = route;
             if let Some(d) = &r.usage
                 && let Some((unit, index)) = &d.trait_member
@@ -264,22 +287,16 @@ pub(super) fn constructors(refs: &[Reference]) -> BTreeMap<Node<'_>, Route<'_>> 
         .iter()
         .filter(|r| r.kind == "module" && !r.target.contains("::"))
         .map(|r| (r.target_unit.as_str(), r.target_index));
-    let mut visible = exposed(refs.iter(), seeds, true);
-    let objects: BTreeSet<_> = refs
-        .iter()
-        .filter(|r| r.returned_object && !r.restricted_trait && visible.contains_key(&owner(r)))
-        .map(|r| (r.target_unit.as_str(), r.target_index))
-        .collect();
+    let mut factories = BTreeMap::new();
     for r in refs {
         if let Some(f) = &r.impl_trait
-            && let (Some(method), Some(tr)) = (f.indirect_method, f.object_trait)
-            && objects.contains(&(r.unit.as_str(), tr))
+            && let (Some(method), Some((unit, tr))) = (f.indirect_method, &f.object_trait)
         {
-            visible.entry((&r.unit, method)).or_insert(Route {
-                entry: None,
-                uncertain: true,
-            });
+            factories
+                .entry((unit.as_str(), *tr))
+                .or_insert_with(Vec::new)
+                .push((r.unit.as_str(), method));
         }
     }
-    visible
+    traverse(refs.iter(), seeds, true, &factories)
 }

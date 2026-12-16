@@ -15,6 +15,7 @@ def consume(caller, body, error=None):
         assert build.returncode and error in build.stderr, build.stderr
     else:
         assert not build.returncode, build.stderr
+    return build.stderr
 
 
 def inherent(ws, cli, check):
@@ -282,16 +283,16 @@ mod inside {
         config.write_text(policy.replace("[]", f'["demo::{name}"]'))
         check(root, status)
 
-    dynamic = """pub struct Record { value:u32 }
-pub struct Maker;
+    maker = """pub struct Record { value:u32 }
+struct Maker;
 mod inside {
     pub trait Factory { fn make(&self) -> crate::Record; }
     impl Factory for crate::Maker { fn make(&self) -> crate::Record { crate::Record { value:0 } } }
 }
-pub fn view() -> &'static dyn inside::Factory { &Maker }
 """
-    boxed = dynamic.replace("pub struct Maker", "struct Maker").replace(
-        "&'static dyn inside::Factory { &Maker }", "Box<dyn inside::Factory> { Box::new(Maker) }")
+    dynamic = (maker.replace("struct Maker;", "pub struct Maker;") +
+               "pub fn view() -> &'static dyn inside::Factory { &Maker }")
+    boxed = maker + "pub fn view() -> Box<dyn inside::Factory> { Box::new(Maker) }"
     for source, call in [
         (code + child + "impl<T:inside::Factory> Service for T {}", indirect),
         (dynamic, "let _: Record = view().make();"),
@@ -312,15 +313,30 @@ pub fn view() -> &'static dyn inside::Factory { &Maker }
         hit, = check(root, 1)["findings"]
         assert hit["rule"] == "record" and hit["paths"]["target"] == "demo::Record"
     config.write_text(policy)
-    bundle = boxed.replace("pub fn view() -> Box<dyn inside::Factory> { Box::new(Maker) }", """
+    bundle = maker + """
 pub struct Bundle { pub factory: Box<dyn inside::Factory> }
 pub fn view() -> Bundle { Bundle { factory: Box::new(Maker) } }
-""")
+"""
     for visible in (True, False):
         lib.write_text(bundle if visible else bundle.replace("pub factory:", "pub(crate) factory:"))
         consume(caller, "let _: Record = view().factory.make();", None if visible else b"E0616")
         report = check(root, 2 if visible else 0)
-        assert len(report["coverage"]["gaps"]) == int(visible)
+        assert len(report["coverage"]["gaps"]) == int(visible) and not report["findings"], report
+        if visible:
+            detail = report["coverage"]["gaps"][0]["detail"]
+            assert "record:" in detail and "demo::inside::Factory" in detail, detail
+
+    projection = "pub trait Holder { type Obj; } impl Holder for () { type Obj=Box<dyn inside::Factory>; }"
+    for source, path in [(boxed, "view()"), (bundle, "view().factory")]:
+        lib.write_text(source.replace("Box<dyn inside::Factory>", "<() as Holder>::Obj") + projection)
+        consume(caller, f"let _: Record = {path}.make();")
+        report = check(root, 2)
+        gap, = report["coverage"]["gaps"]
+        assert "record:" in gap["detail"] and "demo::inside::Factory" in gap["detail"], report
+    lib.write_text(maker + projection +
+                   "pub fn callback() -> fn(<() as Holder>::Obj) { |_| {} }")
+    consume(caller, "let _ = callback();")
+    check(root, 0)
     sized = dynamic.replace("make(&self) -> crate::Record;", "make(&self) -> crate::Record where Self:Sized;")
     lib.write_text(sized)
     consume(caller, "let _ = view().make();", b"Sized")

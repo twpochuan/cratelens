@@ -82,10 +82,76 @@ impl<'tcx> Collector<'_, 'tcx> {
             let mut used = HashSet::new();
             let mut upstream = Vec::new();
             self.trace_imports(imports, &mut used, &mut upstream, &mut Vec::new());
+            let tcx = self.tcx;
             let hit = &mut self.references[prior];
+            // Keep only the selected public binding. A private block import or
+            // an anonymous export supplies no public alias for the method.
+            for import in &used {
+                if let Some(leaf) = self.import_leaves.get(import)
+                    && let Some(alias) = leaf.alias
+                    && alias.name != kw::Underscore
+                    && leaf.path.res.type_ns.and_then(|r| r.opt_def_id()) == Some(owner)
+                    && tcx.visibility(*import).is_public()
+                    && tcx.def_kind(tcx.parent(leaf.id.owner.to_def_id())) == DefKind::Mod
+                {
+                    let module = definition_path(tcx, tcx.parent_module(leaf.id).to_def_id());
+                    hit.via.push(format!(
+                        "{module}::{}::{}",
+                        alias.name,
+                        tcx.item_name(declared)
+                    ));
+                }
+            }
+            hit.via.sort();
+            hit.via.dedup();
             hit.import_route(self.tcx, used.into_iter());
             hit.upstream = upstream;
         }
+    }
+
+    fn path_target(
+        &self,
+        path: &hir::Path<'tcx>,
+        id: HirId,
+    ) -> Option<(DefId, Span, &'static str)> {
+        let (category, target) = match path.res {
+            Res::Def(category, target) => (category, target),
+            Res::SelfTyAlias { alias_to, .. } | Res::SelfCtor(alias_to) => {
+                let adt = self
+                    .tcx
+                    .type_of(alias_to)
+                    .instantiate_identity()
+                    .skip_norm_wip()
+                    .ty_adt_def()?;
+                (self.tcx.def_kind(adt.did()), adt.did())
+            }
+            _ => return None,
+        };
+        if matches!(
+            category,
+            DefKind::TyParam | DefKind::LifetimeParam | DefKind::ConstParam
+        ) {
+            return None;
+        }
+        let mut span = path.segments.last().map_or(path.span, |s| s.ident.span);
+        // A generated segment can point into the macro definition, even for
+        // local macros. The HIR node at the same byte range retains the call site.
+        if span.ctxt().is_root() {
+            let node = self.tcx.hir_span_with_body(id);
+            if node.source_equal(span) && !node.ctxt().is_root() {
+                span = node;
+            }
+        }
+        let inferred_kind = match category {
+            DefKind::Trait | DefKind::TraitAlias => "trait",
+            DefKind::TyAlias
+            | DefKind::Struct
+            | DefKind::Enum
+            | DefKind::Union
+            | DefKind::AssocTy => "type",
+            _ => "value",
+        };
+        Some((target, span, inferred_kind))
     }
 
     pub(super) fn referred_path(

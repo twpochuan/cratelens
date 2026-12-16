@@ -56,6 +56,8 @@ include_tests=false
     parents(ws, caller, peer, source, check)
     defaults(ws, caller, peer, source, check)
     producers(ws, caller, peer, source, check)
+    macro_producers(ws, caller, peer, source, check)
+    factories(ws, caller, peer, source, cli, check)
     objects(top / "objects", cli, check)
     receivers(top / "receivers", check)
 
@@ -175,6 +177,93 @@ only_from=[]
             else:
                 assert (hit["kind"], hit["severity"]) == ("rule_target_absent", "warning"), hit
 
+    # The selected local alias has a method path even without a downstream import.
+    source.write_text("""mod inner {
+    pub trait Ext { fn run(self); }
+    impl Ext for u8 { fn run(self) {} }
+}
+pub use inner::Ext as Selected;
+pub fn call() { 1u8.run(); }
+""")
+    config.write_text("version=1\n" + banned.replace("dep::Selected", "demo::Selected"))
+    consume(caller, "call();")
+    hits = check(ws, 1)["findings"]
+    assert sorted(h["rule"] for h in hits) == ["direct", "gate"], hits
+    assert all(h["kind"] == "method" and h["via"] == [
+        "demo::Selected::run", "demo::inner::Ext::run"] for h in hits), hits
+
+
+def macro_producers(ws, caller, peer, source, check):
+    (ws / "bridge/src/lib.rs").write_text("")
+    peer.write_text("""#[macro_export]
+macro_rules! service { () => { 42u8 } }
+macro_rules! chosen { () => { pub use crate::service as Selected; } }
+macro_rules! other { () => { pub use crate::service as Other; } }
+chosen!();
+other!();
+""")
+    (ws / "cratelens.toml").write_text("""version=1
+[[rules.unreferenced]]
+id="unused"
+from="dep::**"
+include_tests=false
+severity="error"
+[[rules.forbid]]
+id="alias"
+from="demo::value"
+to=["dep::Selected"]
+""")
+    for called in (True, False):
+        body = "Selected!()" if called else "42"
+        source.write_text(f"#[allow(unused)] use dep::Selected; pub fn value()->u8 {{ {body} }}")
+        consume(caller, "let _ = value();")
+        hits = check(ws, 1)["findings"]
+        names = {h["paths"]["source"] for h in hits if h["kind"] == "unreferenced"}
+        assert "dep::other" in names and ("dep::chosen" in names) != called, hits
+        calls = [f for f in hits if f["rule"] == "alias"]
+        assert [(h["kind"], h["paths"]["target"], h["via"]) for h in calls] == (
+            [("macro", "dep::service", ["dep::Selected"])] if called else []), hits
+
+
+def factories(ws, caller, peer, source, cli, check):
+    config = ws / "cratelens.toml"
+    policy = """version=1
+[[rules.construct]]
+id="record"
+type="dep::Ticket"
+only_from=["demo::inside"]
+allowed_traits=[]
+"""
+    config.write_text(policy)
+    peer.write_text("""pub struct Ticket { pub value:u8 }
+pub trait Factory { fn make(&self)->Ticket; }
+pub trait Service: Factory {}
+""")
+    # The bridge cannot load the private implementation in demo.
+    (ws / "bridge/src/lib.rs").write_text("pub fn get()->Box<dyn dep::Factory> { loop {} }")
+    code = """struct Maker;
+mod inside {
+    impl dep::Factory for crate::Maker {
+        fn make(&self) -> dep::Ticket { dep::Ticket { value:42 } }
+    }
+    impl dep::Service for crate::Maker {}
+}
+"""
+    view = "pub fn view() -> Box<dyn dep::Service> { Box::new(Maker) }"
+    source.write_text(code + view.replace("pub fn", "fn"))
+    consume(caller, "let _ = demo::view().make();", b"E0603")
+    check(ws, 0)
+    for name in ("Factory", "Service"):
+        source.write_text(code + view.replace("Service", name))
+        consume(caller, "let _ = view().make().value;")
+        report = check(ws, 2)
+        gap, = report["coverage"]["gaps"]
+        assert "record:" in gap["detail"] and "dep::Factory" in gap["detail"] and not report["findings"], report
+    draft = subprocess.run([cli, "init"], cwd=ws, capture_output=True)
+    assert draft.returncode == 2 and not draft.stdout, draft
+    config.write_text(policy.replace("[]", '["dep::Factory"]'))
+    check(ws, 0)
+
 
 def objects(top, cli, check):
     peer = library(top, "dep")
@@ -192,6 +281,11 @@ impl View<A> for () {}
 impl View<B> for () {}
 pub trait Access<T:Map> { type Out: Provide<T::Item>; fn read(self) -> Self::Out; }
 impl Access<B> for () { type Out = (); fn read(self) {} }
+pub trait Read<T:Map> { type Out: Iterator<Item=T::Item>; fn fetch(self, key:T) -> Self::Out; }
+impl Read<A> for () { type Out=std::iter::Once<u8>; fn fetch(self,_:A)->Self::Out { std::iter::once(7) } }
+impl Read<B> for () { type Out=std::iter::Once<Blocked>; fn fetch(self,_:B)->Self::Out { std::iter::once(Blocked(9)) } }
+pub trait Combined: Read<A> + Read<B> {}
+impl Combined for () {}
 """)
     code = library(top, "demo", '[dependencies]\ndep={path="../dep"}\n')
     caller = library(top, "client", '[dependencies]\ndemo={path="../demo"}\n')
@@ -204,6 +298,12 @@ impl Access<B> for () { type Out = (); fn read(self) {} }
                     f"&'static dyn dep::View<dep::{second}>) {{ (&(), &()) }}\n")
     prefix = "#![allow(non_snake_case)]\npub trait Public: dep::View<dep::B> {}\nimpl Public for () {}\n"
     prefix += """pub use dep::Provide as _;
+pub trait Both: dep::Combined {}
+impl Both for () {}
+pub fn key() -> dep::B { dep::B }
+pub fn pair() -> impl dep::Read<dep::A> + dep::Read<dep::B> { () }
+pub fn reverse() -> impl dep::Read<dep::B> + dep::Read<dep::A> { () }
+pub fn safe() -> impl dep::Read<dep::A> { () }
 pub trait PublicRead: dep::Access<dep::B> {}
 impl PublicRead for () {}
 pub trait PublicValue { type Value: dep::View<dep::B>; fn value(self) -> Self::Value; }
@@ -211,6 +311,8 @@ impl PublicValue for () { type Value = (); fn value(self) {} }
 """
     code.write_text(prefix + methods)
     consume(caller, """fn read<T:Public>(t:T)->u8 { t.deliver().0 }
+        fn fetch<T:Both>(t:T)->u8 { t.fetch(key()).next().unwrap().0 }
+        let _ = fetch(());
         fn indirect<T:PublicRead>(t:T)->u8 { t.read().deliver().0 }
         fn by_value<T:PublicValue>(t:T)->u8 { t.value().deliver().0 }
         let _ = (indirect(()), by_value(()), read(()), view_AA().1.deliver(), view_AB().1.deliver().0,
@@ -218,11 +320,17 @@ impl PublicValue for () { type Value = (); fn value(self) {} }
     hits = check(root, 1)["findings"]
     assert sorted((h["rule"], h["paths"]["source"], h["paths"]["target"]) for h in hits) == [
         (r, "demo::" + s, "dep::Blocked") for r in ["all", "visible"]
-        for s in ["Public", "PublicRead", "PublicValue::Value", "view_AB", "view_BA", "view_BB"]], hits
+        for s in ["Both", "Public", "PublicRead", "PublicValue::Value", "pair", "reverse", "view_AB", "view_BA", "view_BB"]], hits
     config.write_text(reviewed(subprocess.check_output([cli, "init"], cwd=root).decode()))
-    check(root, 0, "--strict-waivers")
+    before = check(root, 0, "--strict-waivers")
+    # Reordering two bounds cannot retire a reviewed public position.
+    prefix = prefix.replace("Read<dep::A> + dep::Read<dep::B>", "Read<dep::B> + dep::Read<dep::A>")
     code.write_text(prefix + methods.replace("view_AB()", "view_AB(_: Option<dep::Blocked>)"))
     changed = check(root, 1, "--strict-waivers")
+    for report in (before, changed):
+        pair = [r for r in report["waiver_counts"] if r["key"]["source"].endswith("::pair")]
+        assert sorted((r["rule"], r["observed"], r["allowed"], r["open"]) for r in pair) == [
+            ("all", 1, 1, 0), ("visible", 1, 1, 0)], pair
     rows = [r for r in changed["waiver_counts"] if r["key"]["source"].endswith("::view_AB")]
     assert sorted((r["rule"], r["observed"], r["allowed"], r["open"]) for r in rows) == [
         ("all", 2, 1, 1), ("visible", 2, 1, 1)], rows
@@ -260,8 +368,10 @@ pub fn get() -> private::Wrap<Option<TYPE>, SIZE> { private::Wrap(None) }
         lib.write_text(body.replace("TYPE", ty).replace("SIZE", size))
         consume(caller, "let _: (Blocked, Blocked) = (view().read(), view().hidden());")
         consume(caller, "let _: Blocked = get().reveal();", None if hit else b"E0599")
-        consume(caller, "let _: (Blocked,Blocked) = (value().specific(), ().wrapped().extra());",
-                None if ty == "u16" else b"E0599")
+        errors = consume(caller, "let _: (Blocked,Blocked) = (value().specific(), ().wrapped().extra());",
+                         None if ty == "u16" else b"E0599")
+        if ty == "u8":
+            assert b"no method named `specific`" in errors and b"no method named `extra`" in errors, errors
         hits = check(root, 1)["findings"]
         expected = [("all", "hidden"), ("all", "read"), ("visible", "read")]
         if hit:
