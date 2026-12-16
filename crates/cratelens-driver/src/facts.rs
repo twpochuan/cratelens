@@ -59,6 +59,9 @@ pub(crate) struct Reference {
     uncertain_parameter: bool,
     via: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    former_target: Option<String>,
+    os_export: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     import_leaf: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     route: Vec<u32>,
@@ -307,30 +310,6 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             return;
         };
         let target = self.nominal(target);
-        if self.tcx.def_kind(target) == DefKind::TyAlias
-            && let Some(adt) = self
-                .tcx
-                .type_of(target)
-                .instantiate_identity()
-                .skip_norm_wip()
-                .ty_adt_def()
-        {
-            via.push(definition_path(self.tcx, adt.did()));
-        }
-        if let Some(implementation) = self.tcx.impl_of_assoc(target)
-            && let Some(adt) = self
-                .tcx
-                .type_of(implementation)
-                .instantiate_identity()
-                .skip_norm_wip()
-                .ty_adt_def()
-        {
-            via.push(format!(
-                "{}::{}",
-                definition_path(self.tcx, adt.did()),
-                self.tcx.item_name(target)
-            ));
-        }
         via.extend(crate::symbols::exported_macro(self.tcx, target));
         let target_module = crate::symbols::module_of(self.tcx, target);
         if self.tcx.is_foreign_item(target)
@@ -349,6 +328,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         let resolved = target;
         let target = definition_path(self.tcx, target);
         let target_key = self.names.evidence(resolved, &target);
+        let former_target = crate::symbols::add_type_paths(self.tcx, resolved, &target, &mut via);
         via.retain(|path| path != &target);
         via.sort();
         via.dedup();
@@ -393,6 +373,8 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             upstream: Vec::new(),
             exports: Vec::new(),
             via,
+            former_target,
+            os_export: crate::symbols::os_export(self.tcx, resolved),
             kind,
             file,
             line,
