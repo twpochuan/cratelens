@@ -30,6 +30,9 @@ class Delivery(unittest.TestCase):
         after = delivery.bundle(verdict, env["CRATELENS_HEAD_SHA"], env["CRATELENS_BASE_SHA"], base_verdict)
 
         def check(args, cwd, env, stdout):
+            self.assertNotIn("RUSTC_BOOTSTRAP", env)
+            self.assertNotIn("RUSTC", env)
+            self.assertNotIn("RUSTUP_TOOLCHAIN", env)
             self.assertIn("--strict-waivers", args)
             self.assertEqual(args[args.index("--config") + 1], "cratelens.toml")
             if cwd == base:
@@ -43,6 +46,7 @@ class Delivery(unittest.TestCase):
                 damage(stage)
             return subprocess.CompletedProcess(args, after[0]["exit_code"], stdout=after[1].encode())
 
+        env.update(RUSTC="wrong", RUSTUP_TOOLCHAIN="unrelated", RUSTC_BOOTSTRAP="1")
         with patch.dict(os.environ, env), patch.object(pr_check, "cli", return_value="cratelens"), \
              patch("subprocess.run", side_effect=check), patch("sys.stderr") as errors, \
              patch("subprocess.check_output", side_effect=[env["CRATELENS_BASE_SHA"], env["CRATELENS_HEAD_SHA"]]):

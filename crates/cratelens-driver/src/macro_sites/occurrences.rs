@@ -20,20 +20,18 @@ pub(crate) struct Expansions {
 }
 
 impl Expansions {
-    pub(crate) fn expanded<'a>(
+    pub(crate) fn expanded(
         &mut self,
         krate: &rustc_ast::ast::Crate,
-        owner: impl Fn(
-            rustc_ast::ast::NodeId,
-        ) -> Option<(LocalDefId, &'a rustc_ast::node_id::NodeMap<LocalDefId>)>,
+        resolver: &rustc_middle::middle::resolve::ResolverAstLowering<'_>,
     ) {
         rustc_ast::visit::Visitor::visit_crate(&mut self.templates, krate);
         for (node, params) in self.templates.parameters.drain(..) {
-            if let Some((id, definitions)) = owner(node) {
+            if let Some(owner) = resolver.owners.get(&node) {
                 // Lowering reuses each impl Trait node's definition for its
                 // synthetic parameter, including associated constraints.
                 self.parameters.insert(
-                    id,
+                    owner.def_id,
                     params
                         .into_iter()
                         .map(|p| Parameter {
@@ -42,7 +40,7 @@ impl Expansions {
                             impl_traits: p
                                 .impl_traits
                                 .into_iter()
-                                .filter_map(|n| definitions.get(&n).copied())
+                                .filter_map(|n| owner.node_id_to_def_id.get(&n).copied())
                                 .collect(),
                         })
                         .collect(),

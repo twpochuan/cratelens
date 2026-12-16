@@ -21,6 +21,7 @@ class ReleaseTests(unittest.TestCase):
         self.enterContext(contextlib.chdir(self.root))
         self.tag = "v0.1.0"
         Path("Cargo.toml").write_text('[workspace.package]\nversion = "0.1.0"\n', encoding="utf-8")
+        Path("rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.89.0"\n')
         Path("CHANGELOG.md").write_text("# Changelog\n\n## 0.1.0\n\n- First.\n\n## 0.0.9\n\n- Previous.\n")
 
     def git(self, *args):
@@ -69,7 +70,14 @@ class ReleaseTests(unittest.TestCase):
             release.publish(self.tag, base, sums)
             create.assert_called_once_with(["gh", "release", "create", self.tag, *assets, sums, "--repo",
                                              "owner/repo", "--verify-tag", "--title", self.tag, "--notes-file", "-"],
-                                            input=b"- First.\n", check=True)
+                                            input=release.release_notes(self.tag, "owner/repo").encode(), check=True)
+            notes = create.call_args.kwargs["input"].decode()
+            self.assertTrue(notes.startswith("- First.\n\n## Run locally"))
+            self.assertNotIn("Previous", notes)
+            self.assertIn("uses: owner/repo@v0.1.0\n", notes)
+            self.assertIn("toolchain: '1.89.0'", notes)
+            self.assertIn("rustup run 1.89.0 cratelens check --config cratelens.toml", notes)
+            self.assertIn("strict-waivers: 'true'", notes)
             create.reset_mock()
             sums.write_bytes(b"different checksums\n")
             with self.assertRaisesRegex(ValueError, "smoke jobs"):

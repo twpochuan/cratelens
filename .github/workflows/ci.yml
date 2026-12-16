@@ -62,7 +62,7 @@ jobs:
         run: cargo clippy --locked -p cratelens --all-targets -- -D warnings
       - name: Lint the matched compiler driver
         env:
-          RUSTC_BOOTSTRAP: '1'
+          RUSTC_BOOTSTRAP: cratelens_driver
         run: cargo clippy --locked -p cratelens-driver --all-targets -- -D warnings
 
   unit:
@@ -117,7 +117,7 @@ jobs:
       - name: Build the matched compiler driver
         id: driver
         env:
-          RUSTC_BOOTSTRAP: '1'
+          RUSTC_BOOTSTRAP: cratelens_driver
         run: cargo build --locked -p cratelens-driver
       - name: Check native launcher lints and unit tests
         if: runner.os != 'Linux'
@@ -129,7 +129,7 @@ jobs:
       - name: Lint the native matched driver
         if: runner.os != 'Linux'
         env:
-          RUSTC_BOOTSTRAP: '1'
+          RUSTC_BOOTSTRAP: cratelens_driver
         run: cargo clippy --locked -p cratelens-driver --all-targets -- -D warnings
       - name: Run compiler and workspace qualification
         run: |
@@ -172,7 +172,7 @@ jobs:
         run: cargo build --release --locked -p cratelens
       - name: Build release driver
         env:
-          RUSTC_BOOTSTRAP: '1'
+          RUSTC_BOOTSTRAP: cratelens_driver
         run: cargo build --release --locked -p cratelens-driver
       - name: Package native tools and check runtime identity
         env:
@@ -258,19 +258,38 @@ jobs:
         id: fixture
         shell: bash
         run: '"$SMOKE_PYTHON" kit/tests/install_smoke.py prepare'
-      - name: Exercise composite download, verification and check
+      - name: Exercise composite download and check with the archive compiler
         id: installed
         uses: ./kit
+        env:
+          RUSTUP_TOOLCHAIN: ''
         with:
           distribution-url: ${{ steps.fixture.outputs.url }}
-          toolchain: ${{ steps.fixture.outputs.toolchain }}
           working-directory: consumer
       - name: Provision a genuinely different compiler
-        run: rustup toolchain install 1.86.0 --profile minimal
+        id: other
+        shell: bash
+        env:
+          CHANNEL: ${{ steps.fixture.outputs.toolchain }}
+        run: |
+          rustup toolchain install 1.86.0 --profile minimal
+          echo "compiler=$(rustup which --toolchain "$CHANNEL" rustc)" >> "$GITHUB_OUTPUT"
+      - name: Check the selected toolchain despite an inherited compiler
+        id: mismatched
+        continue-on-error: true
+        uses: ./kit
+        env:
+          RUSTC: ${{ steps.other.outputs.compiler }}
+          RUSTUP_TOOLCHAIN: ${{ steps.fixture.outputs.toolchain }}
+        with:
+          distribution-url: ${{ steps.fixture.outputs.url }}
+          toolchain: '1.86.0'
+          working-directory: consumer
       - name: Exercise commands and loader before and after relocation
         env:
           BIN_DIR: ${{ steps.installed.outputs.bin }}
           REPORT_DIR: ${{ steps.installed.outputs.report-dir }}
+          MISMATCH_DIR: ${{ steps.mismatched.outputs.report-dir }}
         shell: bash
         run: '"$SMOKE_PYTHON" kit/tests/install_smoke.py "$BIN_DIR"'
       - name: Exercise composite offline diff
@@ -323,17 +342,20 @@ jobs:
           release: ${{ steps.fixture.outputs.tag }}
           distribution-url: ${{ steps.fixture.outputs.corrupt }}
           working-directory: consumer
-      - name: Verify both failure paths
+      - name: Verify all failure paths
         shell: bash
         env:
           GATE: ${{ steps.violation.outcome }}
           EXIT: ${{ steps.violation.outputs.exit-code }}
+          MISMATCH: ${{ steps.mismatched.outcome }}
+          MISMATCH_EXIT: ${{ steps.mismatched.outputs.exit-code }}
           STALE: ${{ steps.stale.outcome }}
           STALE_EXIT: ${{ steps.stale.outputs.exit-code }}
           CORRUPT: ${{ steps.corrupt.outcome }}
           CORRUPT_BIN: ${{ steps.corrupt.outputs.bin }}
         run: |
           [[ "$GATE" == failure && "$EXIT" == 1 ]]
+          [[ "$MISMATCH" == failure && "$MISMATCH_EXIT" == 2 ]]
           [[ "$STALE" == failure && "$STALE_EXIT" == 3 ]]
           [[ "$CORRUPT" == failure && -z "$CORRUPT_BIN" ]]
 

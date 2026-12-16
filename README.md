@@ -190,40 +190,42 @@ Save your edits and check them directly in your workspace. You can install Crate
 
 ### Install CrateLens
 
-CrateLens v0.1.3 uses **Rust 1.97.1**. You'll need [rustup](https://rustup.rs/) and a native linker. Select the compiler for your current terminal as shown below. In PowerShell, replace the last line with `$env:RUSTUP_TOOLCHAIN = "1.97.1"`.
-
-```sh
-rustup toolchain install 1.97.1 --profile minimal
-rustup component add --toolchain 1.97.1 rustc-dev llvm-tools-preview
-export RUSTUP_TOOLCHAIN=1.97.1
-```
-
-Download your [release archive](https://github.com/twpochuan/cratelens/releases/tag/v0.1.3) and [SHA256SUMS](https://github.com/twpochuan/cratelens/releases/download/v0.1.3/SHA256SUMS). Verify the checksum before extracting. Keep `cratelens` and `cratelens-driver` together and add their directory to your `PATH`.
+Open the [latest release](https://github.com/twpochuan/cratelens/releases/latest). Pick one release tag and download both your native archive and `SHA256SUMS` from that tag. Verify the checksum before extracting.
 
 <details>
 <summary>Choose an archive and verify it</summary>
 
+Replace `TAG` with the full tag, including its leading `v`. Compare the full digest with the line for that exact filename in `SHA256SUMS`. Stop if they differ.
+
 | Platform | Archive |
 |---|---|
-| macOS (Apple Silicon only) | `cratelens-v0.1.3-aarch64-apple-darwin.tar.gz` |
-| Linux x86_64 (glibc 2.35+) | `cratelens-v0.1.3-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux ARM64 (glibc 2.35+) | `cratelens-v0.1.3-aarch64-unknown-linux-gnu.tar.gz` |
-| Windows x86_64 (MSVC) | `cratelens-v0.1.3-x86_64-pc-windows-msvc.zip` |
-
-In the download directory, run the command for your platform. Compare the full digest with the entry for the same filename in `SHA256SUMS`. Stop if they differ.
+| macOS (Apple Silicon) | `cratelens-TAG-aarch64-apple-darwin.tar.gz` |
+| Linux x86_64 (glibc 2.35+) | `cratelens-TAG-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux ARM64 (glibc 2.35+) | `cratelens-TAG-aarch64-unknown-linux-gnu.tar.gz` |
+| Windows x86_64 (MSVC) | `cratelens-TAG-x86_64-pc-windows-msvc.zip` |
 
 ```sh
 # macOS
-shasum -a 256 cratelens-v0.1.3-aarch64-apple-darwin.tar.gz
+shasum -a 256 cratelens-TAG-aarch64-apple-darwin.tar.gz
 # Linux x86_64 (use aarch64 for ARM64)
-sha256sum cratelens-v0.1.3-x86_64-unknown-linux-gnu.tar.gz
+sha256sum cratelens-TAG-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 ```powershell
-Get-FileHash -Algorithm SHA256 cratelens-v0.1.3-x86_64-pc-windows-msvc.zip
+Get-FileHash -Algorithm SHA256 cratelens-TAG-x86_64-pc-windows-msvc.zip
 ```
 
 </details>
+
+Keep `cratelens` and `cratelens-driver` together and add their directory to your `PATH`. You'll need [rustup](https://rustup.rs/) and a native linker. Read `toolchain` in the extracted `manifest.json`. Replace `VERSION` below with that exact Rust version. The release notes and `cratelens doctor --help` give the commands for recent releases.
+
+```sh
+rustup toolchain install VERSION --profile minimal --component rustc-dev,llvm-tools-preview
+rustup run VERSION cratelens doctor
+rustup run VERSION cratelens check --config cratelens.toml
+```
+
+**Keep your own Rust version.** For a project pinned to an older compiler, prefix analysis commands with `rustup run VERSION`. Leave the project's toolchain file, edition, MSRV and normal builds unchanged. Check for a conflicting `RUSTC` override if `doctor` reports a different compiler. On a project without a policy yet, start with the next section.
 
 ### Try it on your project
 
@@ -270,7 +272,7 @@ Look for new open findings and changes to rules, waivers, or build coverage. If 
 
 ## Optional CI
 
-If you use GitHub Actions and want the same checks on pull requests, commit `cratelens.toml` and save the workflow below as `.github/workflows/architecture.yml`.
+If you use GitHub Actions and want the same checks on pull requests, commit `cratelens.toml`. Copy the pinned workflow from the [release notes](https://github.com/twpochuan/cratelens/releases/latest) or replace `TAG` below with the full release tag before saving `.github/workflows/architecture.yml`.
 
 <details>
 <summary>GitHub Actions workflow</summary>
@@ -285,13 +287,13 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v6
-      - uses: twpochuan/cratelens@v0.1.3
+      - uses: twpochuan/cratelens@TAG
         with:
           config: cratelens.toml
           strict-waivers: 'true'
 ```
 
-The [Action](action.yml) downloads and verifies the release, sets up the matching compiler components, and adds the report to the job summary. It uses Bash, Python 3.9+, rustup, and a native linker.
+The [Action](action.yml) downloads and verifies the release, sets up the compiler components, and adds the report to the job summary. For a check it selects the `toolchain` input, then `RUSTUP_TOOLCHAIN`, then the archive's pin. Its selected compiler takes precedence over an inherited `RUSTC`. A different compiler build returns `INCOMPLETE`. It uses Bash, Python 3.9+, rustup, and a native linker.
 
 </details>
 
@@ -312,7 +314,7 @@ A `PASS` on macOS can miss a call inside `#[cfg(windows)]`. Check the host, targ
 ### Costs and limits
 
 - **Build time.** Each analysis recompiles selected workspace units. CrateLens reuses dependency builds and caps its cache at 1 GiB between runs. Cargo may execute build scripts and procedural macros.
-- **Toolchain.** The project must compile with the release's pinned compiler. Use `RUSTUP_TOOLCHAIN` or the Action's `toolchain` input to analyze an older project with Rust 1.97.1. If the build fails, check the compiler and build options in the report before running Cargo to see the full diagnostic. Treat project messages as untrusted input. A plain `cargo check` may use a different compiler or skip tests.
+- **Toolchain.** CrateLens tracks stable Rust, one verified compiler build per release. A new stable compiler needs a driver update and native tests before it is supported. Your project and dependencies must compile with the archive's compiler. A successful check cannot prove compatibility with your older compiler. If the build fails, check the compiler and build options in the report before running Cargo to see the full diagnostic. Treat project messages as untrusted input. A plain `cargo check` may use a different compiler or skip tests.
 - **Coverage.** Checks cover the selected builds and rules. Use scenarios for different profiles or features and native runners for OS-specific code. Static analysis cannot follow every runtime call through trait objects or function pointers.
 - **Conditional macro repetitions.** A repetition such as `#[cfg_attr($skip, cfg(feature = "extra"))] write(1);` can lose every distinguishing source position across builds. The same can happen if only nested macro outputs retain those positions. Both the report and the `init` draft can undercount calls, even with strict waivers. Compare the count with the static calls you expect from the source. If unsure, use separate call sites or leave the finding unwaived.
 
@@ -332,17 +334,18 @@ A `PASS` on macOS can miss a call inside `#[cfg(windows)]`. Check the host, targ
 <details>
 <summary>Build from source</summary>
 
-From a checkout of the release, install the compiler components above. Build the CLI on stable Rust and enable `RUSTC_BOOTSTRAP` only for the driver.
+For a source checkout, use its [pinned Rust version](rust-toolchain.toml). This can differ from the latest published archive. Install the components in that checkout and enable `RUSTC_BOOTSTRAP` only for the driver.
 
 ```sh
+rustup component add rustc-dev llvm-tools-preview
 cargo build --locked -p cratelens
-RUSTC_BOOTSTRAP=1 cargo build --locked -p cratelens-driver
+RUSTC_BOOTSTRAP=cratelens_driver cargo build --locked -p cratelens-driver
 ```
 
 In PowerShell, use the following for the driver.
 
 ```powershell
-$env:RUSTC_BOOTSTRAP = "1"
+$env:RUSTC_BOOTSTRAP = "cratelens_driver"
 try { cargo build --locked -p cratelens-driver } finally { Remove-Item Env:RUSTC_BOOTSTRAP }
 ```
 

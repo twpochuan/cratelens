@@ -109,9 +109,19 @@ def check_allowances(root):
     raise ValueError("docs/CHECKING.md: example accepted an increased allowance")
 
 
+def check_installation(page):
+    # The release PR can precede publication. Pin copyable commands
+    # in its release notes and keep the README independent of that tag.
+    if ("https://github.com/twpochuan/cratelens/releases/latest" not in page
+            or "cratelens-TAG-" not in page or "twpochuan/cratelens@TAG" not in page
+            or re.search(r"cratelens-v\d+\.\d+\.\d+-|twpochuan/cratelens@(?!TAG\b)", page)):
+        raise ValueError("README.md: use the latest release link and TAG placeholders for installation")
+
+
 def check_example(root):
     """Run the dependency-free example with the runner's installed stable compiler."""
     page = (root / "README.md").read_text(encoding="utf-8")
+    check_installation(page)
     files = re.findall(r"^`src/([a-z_]+\.rs)`\n\n```rust\n(.*?)^```$", page, re.M | re.S)
     if not files or not any(name == "lib.rs" for name, _ in files):
         raise ValueError("README.md: missing standalone library example")

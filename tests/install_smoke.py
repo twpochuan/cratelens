@@ -106,6 +106,9 @@ def relocate(installed):
     assert "CrateLens OBSERVED" in (reports / "cratelens.md").read_text(encoding="utf-8")
     properties = json.loads((reports / "cratelens.sarif").read_bytes())["runs"][0]["properties"]
     assert properties["verdict"] == "OBSERVED"
+    mismatch = json.loads((Path(os.environ["MISMATCH_DIR"]) / "cratelens.json").read_bytes())
+    assert mismatch["verdict"] == "INCOMPLETE" and mismatch["execution"]["compiler"]["release"] == "1.86.0"
+    assert "toolchain_mismatch" in {g["code"] for g in mismatch["coverage"]["gaps"]}
     meta = inspect(installed, project, channel)
     components = subprocess.check_output(["rustup", "component", "list", "--installed",
                                           "--toolchain", channel], cwd=project, encoding="utf-8").splitlines()

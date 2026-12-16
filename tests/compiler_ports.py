@@ -405,12 +405,8 @@ to=["std::mem::drop"]
     assert "store::blocked" in resolved["sample::sibling"], resolved
     assert "api::blocked" not in resolved["sample::sibling"], resolved
     matched = [f["paths"]["source"] for f in calls if f["rule"] == "facade"]
-    if result["execution"]["compiler"]["release"] == "1.97.1":
-        # The older metadata ends at the excluded crate.
-        assert not matched or matched == ["sample::selected"], matched
-    else:
-        assert "api::blocked" in resolved["sample::selected"], resolved
-        assert matched == ["sample::selected"], matched
+    assert "api::blocked" in resolved["sample::selected"], resolved
+    assert matched == ["sample::selected"], matched
 
     # Pure glob chains preserve the spelling. Never use the name after
     # a rename to select an earlier glob sibling.
@@ -435,8 +431,6 @@ to=["std::mem::drop", "std::mem::renamed", "api::renamed"]
         "core::mem::drop", "core::mem::forget"
     ], calls
     hits = [f["paths"]["source"] for f in calls if f["rule"] == "spelling"]
-    assert hits in ([], ["sample::wild"]), hits
-    if report["execution"]["compiler"]["release"] != "1.97.1":
-        assert hits == ["sample::wild"], calls
-        wild, = [f for f in calls if f["rule"] == "spelling"]
-        assert {"std::mem::drop", "api::drop", "store::drop"} <= set(wild["via"]), wild
+    assert hits == ["sample::wild"], calls
+    wild, = [f for f in calls if f["rule"] == "spelling"]
+    assert {"std::mem::drop", "api::drop", "store::drop"} <= set(wild["via"]), wild
