@@ -1,5 +1,7 @@
 """Report pairs for delivery and hosted feedback controls."""
+import hashlib
 import json
+import subprocess
 from pathlib import Path
 import sys
 
@@ -68,3 +70,63 @@ def exchange_coverage(ws, check, malformed):
             assert "json digest" in str(error), error
         else:
             raise AssertionError("Accepted a different policy with the same revisions and verdicts")
+
+
+def verify_delivery(ws, validator, cli, check):
+    (ws / "src").mkdir(parents=True)
+    (ws / "Cargo.toml").write_text('[package]\nname="demo"\nversion="0.1.0"\nedition="2024"\n')
+    cfg = ws / "cratelens.toml"
+    policy = 'version=1\n[[rules.forbid]]\nfrom="demo::run"\nto=["demo::blocked"]\n'
+    cfg.write_text(policy)
+    src = ws / "src/lib.rs"
+    src.write_text("pub fn blocked() {} pub fn run() {}")
+    base = ws / "good.json"
+    base.write_text(json.dumps(check(ws, "json", 0)))
+    saved = ws / "current.json"
+    # Dropping all unit identities and cfg digests together used to pass.
+    for extra in ("", "[scenarios.selected]\n"):
+        cfg.write_text(policy + extra)
+        full = check(ws, "json", 0)
+        for damage in (dict(units=[], unit_cfg={}), dict(inputs=[]), dict(compiler=None),
+                       dict(configuration=None), dict(scenario=" "), dict(inputs=[{"file": "a", "sha256": "x"}])):
+            bad = json.loads(json.dumps(full))
+            (bad["scenarios"].get("selected") or bad)["execution"].update(damage)
+            saved.write_text(json.dumps(bad))
+            for a, b in [(saved, base), (base, saved)]:
+                proc = subprocess.run([cli, "diff", a, b], cwd=ws, capture_output=True)
+                assert proc.returncode == 3 and b"completed build" in proc.stderr
+        assert check(ws, "json", 3, "--base", saved)["comparison"] is None
+    cfg.write_text(policy)
+    paired = ws / "paired"
+    sarif = check(ws, "sarif", 0, "--base", base, "--report-dir", paired)
+    for ext, key in (("md", "markdownSha256"), ("json", "jsonSha256")):
+        assert sarif["runs"][0]["properties"][key] == hashlib.sha256((paired / f"cratelens.{ext}").read_bytes()).hexdigest()
+    assert json.loads((paired / "cratelens.sarif").read_bytes()) == sarif
+    for ext in ("md", "sarif", "json"):
+        output = ws / ext
+        name = f"cratelens.{ext}"
+        (output / name).mkdir(parents=True)
+        options = ["--config", cfg, "--base", base, "--report-dir", output]
+        current = check(ws, "json", 2, *options)
+        assert current["verdict"] == "INCOMPLETE" and current["comparison"] is None
+        gap, = current["coverage"]["gaps"]
+        assert gap["code"] == "driver_io_error" and name in gap["detail"]
+        assert "fresh --report-dir" in gap["detail"] and str(ws) not in gap["detail"]
+        saved.write_text(json.dumps(current))
+        for a, b in [(base, saved), (saved, base)]:
+            subprocess.run([cli, "diff", a, b], cwd=ws, stdout=subprocess.DEVNULL, check=True)
+    for fmt in ("text", "markdown"):
+        result = check(ws, fmt, 2, *options)
+        assert "INCOMPLETE" in result and "PASS" not in result
+    sarif = check(ws, "sarif", 2, *options)
+    validator.validate(sarif)
+    assert sarif["runs"][0]["invocations"][0]["exitCode"] == 2
+    src.write_text("pub fn blocked() {} pub fn run() { blocked(); }")
+    cfg.write_text(policy + "[scenarios.dev]\n")
+    current = check(ws, "json", 2, *options)
+    assert current["findings"] and current["scenarios"]["dev"]["verdict"] == "VIOLATION"
+    saved.write_text(json.dumps(current))
+    subprocess.run([cli, "diff", saved, base], cwd=ws, stdout=subprocess.DEVNULL, check=True)
+    cfg.write_text("invalid = ")
+    failed = check(ws, "json", 3, *options)
+    assert failed["configuration_errors"] and failed["coverage"]["gaps"][0]["code"] == "driver_io_error"
