@@ -35,7 +35,9 @@ pub(super) fn document(r: &Report, markdown_sha256: String, json_sha256: String)
             Severity::Error => "error",
             Severity::Warning => "warning",
         };
-        let mut result = json!({"ruleId":f.rule,"level":level,"message":{"text":format!("{} -> {} ({}). {}",f.source,f.target,f.kind,f.reason)}});
+        let (source, target) = f.display();
+        let mut result = json!({"ruleId":f.rule,"level":level,
+            "message":{"text":format!("{source} -> {target} ({}). {}", f.kind, f.reason)}});
         result["properties"] = json!({"source":f.source,"target":f.target,"kind":f.kind,
             "origin":f.origin,"bindings":f.via,"allowedFrom":f.allowed_from,"cycleHops":f.hops});
         if let Some(name) = &f.scenario {

@@ -1,4 +1,4 @@
-use crate::boundaries::valid_pattern;
+use crate::boundaries::{interface, valid_pattern};
 use crate::judge::Reference;
 use crate::report::{Finding, Severity};
 use serde::Deserialize;
@@ -96,21 +96,19 @@ fn visit<'a>(graph: &Graph<'a>, mut pending: Vec<Node<'a>>) -> BTreeSet<Node<'a>
 pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
     let mut graph = Graph::new();
     let mut labels = BTreeMap::new();
-    let mut exposed = Graph::new();
     let mut entries = BTreeMap::<Node<'_>, BTreeSet<String>>::new();
     let mut exact = BTreeMap::<_, Vec<_>>::new();
-    let mut exports = Vec::new();
     let mut declarations = BTreeMap::new();
     let mut alternatives = Vec::new();
     let selected = refs.iter().filter(|r| rule.include_tests || !r.test_unit);
     let workspace_units: BTreeSet<_> = selected.clone().map(|r| r.unit.as_str()).collect();
-    for r in selected {
+    for r in selected.clone() {
         let target = (r.target_unit.as_str(), r.target_index);
         let source = (r.unit.as_str(), r.source_index);
         if r.usage.is_some()
             || matches!(
                 r.kind.as_str(),
-                "api" | "api_hidden" | "usage_export" | "usage_signature"
+                "api" | "api_hidden" | "usage_export" | "usage_hidden"
             )
         {
             labels.insert(target, r.target.as_str());
@@ -144,9 +142,6 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
             }
             if let Some((unit, name)) = &d.owner_type {
                 graph.entry(target).or_default().insert((unit, *name));
-                if r.categories.1 == "variant" {
-                    exposed.entry(target).or_default().insert((unit, *name));
-                }
             }
             for (unit, index) in &d.generated_by {
                 graph.entry(target).or_default().insert((unit, *index));
@@ -154,20 +149,9 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
             if let Some(method) = &d.derived_in {
                 graph.entry((target.0, *method)).or_default().insert(target);
             }
-            if let Some(name) = &d.exposed_by {
-                exposed.entry((target.0, *name)).or_default().insert(target);
-            }
             if let Some((unit, name)) = &d.trait_member {
                 let member = (unit.as_str(), *name);
                 graph.entry(target).or_default().insert(member);
-                if d.owner_type
-                    .as_ref()
-                    .is_none_or(|(unit, _)| unit != target.0)
-                    && d.exposed_by.is_some()
-                {
-                    // A public trait can expose a result on a primitive or foreign type.
-                    exposed.entry(member).or_default().insert(target);
-                }
                 if member.0 == target.0 {
                     // A trait declared in the implementation's crate can dispatch locally.
                     graph.entry(member).or_default().insert(target);
@@ -183,43 +167,59 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
                         .insert("potential-external-trait-dispatch".into());
                 }
             }
-        } else if r.kind == "usage_export" {
-            let module = (source.0, r.module_index);
-            // A macro may contribute the export itself, even when it
-            // did not generate the declaration being exported.
-            exposed.entry(module).or_default().extend([source, target]);
-            exports.push((module, target, &r.source));
-        } else if matches!(r.kind.as_str(), "api" | "api_hidden" | "usage_signature") {
-            if !r.restricted_trait {
-                exposed.entry(source).or_default().insert(target);
-            }
         } else if (r.is_dependency() && !matches!(r.kind.as_str(), "import" | "reexport"))
             || r.kind == "construct"
         {
             graph.entry(source).or_default().insert(target);
         }
         let caller = if r.usage.is_some() { target } else { source };
-        for &link in &r.route {
-            graph.entry(caller).or_default().insert((source.0, link));
+        if !r.is_export() {
+            for (unit, link) in &r.route {
+                graph.entry(caller).or_default().insert((unit, *link));
+            }
         }
-        alternatives.extend(r.possible_route.iter().map(|&i| (caller, (source.0, i))));
+        alternatives.extend(
+            r.possible_route
+                .iter()
+                .map(|(unit, i)| (caller, (unit.as_str(), *i))),
+        );
     }
     // Only a public route can expose a signature. A workspace-only
     // dependency can still supply a public type through a facade.
     let seeds = entries
         .iter()
-        .filter_map(|(node, reasons)| reasons.contains("publishable-api").then_some(*node))
-        .collect();
-    let visible = visit(&exposed, seeds);
-    for (module, target, name) in exports {
-        if visible.contains(&module) {
+        .filter_map(|(node, reasons)| reasons.contains("publishable-api").then_some(*node));
+    let visible = interface::exposed(selected.clone(), seeds, true);
+    let mut possible_roots = Vec::new();
+    for r in selected.filter(|r| r.is_export()) {
+        if let Some(route) = visible.get(&(r.unit.as_str(), r.module_index)) {
+            // A group or glob can share one owner. Activate only the
+            // selected leaf's upstream producers along each public path.
+            let producers = std::iter::once((r.unit.as_str(), r.source_index))
+                .chain(r.route.iter().map(|(unit, i)| (unit.as_str(), *i)));
+            if route.uncertain {
+                possible_roots.extend(producers);
+                continue;
+            }
+            for producer in producers {
+                entries
+                    .entry(producer)
+                    .or_default()
+                    .insert("public-binding".into());
+            }
             entries
-                .entry(target)
+                .entry((r.target_unit.as_str(), r.target_index))
                 .or_default()
-                .insert(format!("public-reexport: {name}"));
+                .insert(format!("public-reexport: {}", r.source));
         }
     }
-    for node in visible {
+    // An unresolved inherited implementation alone cannot prove use.
+    // Keep independent conservative dispatch edges for local traits.
+    for (node, route) in visible {
+        if route.uncertain {
+            possible_roots.push(node);
+            continue;
+        }
         entries
             .entry(node)
             .or_insert_with(|| BTreeSet::from(["public-signature".into()]));
@@ -233,14 +233,13 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
     }
     // Only declarations whose use depends on the unresolved path
     // lose their absence proof. A dead caller cannot introduce a gap.
-    let mut seeds = Vec::new();
     for (from, to) in alternatives {
         graph.entry(from).or_default().insert(to);
         if reached.contains(&from) {
-            seeds.push(to);
+            possible_roots.push(to);
         }
     }
-    let possible = visit(&graph, seeds);
+    let possible = visit(&graph, possible_roots);
     let mut result = Observation {
         explicit,
         ..Observation::default()
@@ -404,7 +403,7 @@ impl Observation {
             for run in &mut runs {
                 run.candidates.retain(|key, _| !possible.contains(key));
             }
-            gaps.push(format!("{rule}: ambiguous macro imports could affect usage. Qualify the macro call or use an explicit import and recheck."));
+            gaps.push(format!("{rule}: cannot confirm usage. Check ambiguous macro imports or unresolved inherited implementations and retry."));
         }
         for run in runs {
             run.uncertain = !gaps.is_empty();

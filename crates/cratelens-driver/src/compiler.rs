@@ -139,32 +139,6 @@ pub(crate) fn imported<'tcx>(
     index.get(&def).cloned()
 }
 
-// In 2015 a use with no explicit prefix starts at the crate root.
-// An explicit :: resolves there in 2015 but uses the extern prelude
-// in newer editions. Respect the edition of the token, including macros.
-pub(crate) fn path_scope(
-    tcx: TyCtxt<'_>,
-    id: HirId,
-    segments: &mut Vec<&hir::PathSegment<'_>>,
-) -> Option<HirId> {
-    let first = segments.first()?;
-    if first.ident.name == kw::PathRoot {
-        // A 2015 macro in a newer crate can consult the root before
-        // the extern prelude without resolving the :: segment itself.
-        // import_chain still requires the exact selected definition.
-        let local_root = first.ident.span.is_rust_2015();
-        segments.remove(0);
-        return local_root.then_some(hir::CRATE_HIR_ID);
-    }
-    if !first.ident.is_path_segment_keyword()
-        && first.ident.span.is_rust_2015()
-        && tcx.def_kind(id.owner) == DefKind::Use
-    {
-        return Some(hir::CRATE_HIR_ID);
-    }
-    Some(id)
-}
-
 // rustc leaves "super" segments unresolved. Use its enclosing modules
 // to collapse any leading "self::super::..." to one resolved parent.
 pub(crate) fn path_root(
@@ -294,27 +268,51 @@ pub(crate) fn block_bindings<'tcx>(
     Vec::new()
 }
 
-// Macro invocations do not leave a HIR path. On a qualified local
-// path require a module at each prefix and the exact resolved leaf.
+// Match the actual --extern artifact, including renamed dependencies.
+// The macro definition can belong to a different crate than the export.
+fn extern_root(tcx: TyCtxt<'_>, name: &str) -> Option<DefId> {
+    let entry = tcx.sess.opts.externs.get(name).filter(|e| e.add_prelude)?;
+    let mut matches = tcx.crates(()).iter().filter(|&&krate| {
+        let paths = tcx.crate_extern_paths(krate);
+        entry.files().is_some_and(|mut files| {
+            files.any(|p| {
+                paths.contains(&p.original().as_path())
+                    || paths.contains(&p.canonicalized().as_path())
+            })
+        })
+    });
+    let root = matches.next()?.as_def_id();
+    matches.next().is_none().then_some(root)
+}
+
+// Macro invocations leave no HIR path. Require a module at each
+// prefix and the exact resolved macro at the end of the path.
 pub(crate) fn macro_bindings<'tcx>(
     tcx: TyCtxt<'tcx>,
-    mut module: LocalDefId,
+    scope: LocalDefId,
+    root: Option<DefId>,
     path: &str,
     target: DefId,
     call: rustc_span::Span,
 ) -> Option<Vec<&'tcx ModChild>> {
+    let mut module = root.unwrap_or(scope.to_def_id());
     let mut links = Vec::new();
-    let mut parts = path.split("::").peekable();
-    while let Some(name) = parts.next() {
+    let mut parts = path.split("::").enumerate().peekable();
+    while let Some((i, name)) = parts.next() {
         match name {
-            // A wrapper in an upstream crate names its own root.
             "$crate" if !call.ctxt().outer_expn_data().macro_def_id?.is_local() => return None,
-            "crate" | "$crate" => module = hir::def_id::CRATE_DEF_ID,
+            "crate" | "$crate" => module = hir::def_id::CRATE_DEF_ID.to_def_id(),
+            "" if call.is_rust_2015() => module = hir::def_id::CRATE_DEF_ID.to_def_id(),
+            "" => module = extern_root(tcx, parts.next()?.1)?,
             "self" => (),
-            "super" => module = tcx.parent_module_from_def_id(module).to_local_def_id(),
+            "super" => {
+                module = tcx
+                    .parent_module_from_def_id(module.as_local()?)
+                    .to_def_id()
+            }
             _ => {
                 let leaf = parts.peek().is_none();
-                let child = tcx.module_children_local(module).iter().find(|c| {
+                let child = children(tcx, module).iter().find(|c| {
                     c.ident.name.as_str() == name
                         && c.res.opt_def_id().is_some_and(|d| {
                             if leaf {
@@ -323,11 +321,17 @@ pub(crate) fn macro_bindings<'tcx>(
                                 tcx.def_kind(d) == DefKind::Mod
                             }
                         })
-                })?;
-                links.push(child);
-                if !leaf {
-                    module = child.res.opt_def_id()?.as_local()?;
+                });
+                if i == 0 && root.is_none() && !leaf && child.is_none() {
+                    module = extern_root(tcx, name)?;
+                    continue;
                 }
+                let child = child?;
+                if !module.is_local() && !child.vis.is_public() {
+                    return None;
+                }
+                links.push(child);
+                module = child.res.opt_def_id()?;
             }
         }
     }
@@ -406,4 +410,39 @@ pub(crate) fn prelude_bindings(tcx: TyCtxt<'_>) -> HashMap<(Symbol, DefId), Stri
         }
     }
     prelude_bindings
+}
+
+// Use the instantiated clause only when rustc can tie it to this written bound.
+pub(crate) fn written_clause<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner: DefId,
+    trait_id: DefId,
+    position: rustc_span::Span,
+) -> Option<ty::Clause<'tcx>> {
+    let item = tcx.def_kind(owner) == DefKind::AssocTy && tcx.trait_of_assoc(owner).is_some();
+    let clauses = if item {
+        tcx.explicit_item_bounds(owner).skip_binder()
+    } else {
+        tcx.explicit_clauses_of(owner).clauses
+    };
+    let mut matches = clauses.iter().filter_map(|&(clause, span)| {
+        (span == position && clause.as_trait_clause()?.def_id() == trait_id).then_some(clause)
+    });
+    let first = matches.next()?;
+    // A concrete where subject is a separate public position. Substituting
+    // that subject into each predicate would count it again through Self.
+    let subject = first.as_trait_clause()?.skip_binder().self_ty();
+    let declared = item && matches!(subject.kind(), ty::Alias(.., a) if alias_id(a.kind) == owner);
+    ((declared || matches!(subject.kind(), ty::Param(_))) && matches.all(|c| c == first))
+        .then_some(first)
+}
+
+pub(crate) fn trait_target(tcx: TyCtxt<'_>, id: DefId) -> Option<DefId> {
+    let lang = tcx.lang_items();
+    let implicit = [
+        lang.sized_trait(),
+        lang.meta_sized_trait(),
+        lang.pointee_sized_trait(),
+    ];
+    (!implicit.contains(&Some(id))).then_some(id)
 }

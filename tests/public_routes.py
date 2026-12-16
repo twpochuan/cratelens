@@ -308,8 +308,7 @@ pub fn call() {
         for bound in ["impl Child + Iterator<Item=private::Value>", "Box<dyn Iter<Item=private::Value>>",
                       "impl Parent<Box<dyn Hidden>> + Iterator<Item=private::Value>"]:
             body = "vec![private::Value].into_iter()"
-            if bound.startswith("Box"):
-                body = f"Box::new({body})"
+            body = f"Box::new({body})" if bound.startswith("Box") else body
             lib.write_text(inherited + f"pub fn make() -> {bound} {{ {body} }}")
             consumer = subprocess.run(cargo, cwd=top / "client", capture_output=True)
             if bound.startswith("impl Parent"):
@@ -320,10 +319,34 @@ pub fn call() {
                 assert not consumer.returncode, consumer.stderr
                 assert not check(libroot, 0)["findings"]
         client.write_text("pub fn read(mut x:impl demo::Public){x.next().unwrap().inspect();}")
-        for definition in [hidden, hidden.replace("pub trait", "pub(crate) trait")]:
+        for definition in [hidden, restricted]:
             lib.write_text(definition + "pub trait Public:private::Values {}")
             subprocess.run(cargo, cwd=top / "client", check=True)
             assert not check(libroot, 0)["findings"]
+
+        # A public associated type can inherit callable methods even
+        # when a consumer cannot name the restricted intermediate trait.
+        for public in ["pub trait Source {type X: private::Values;}",
+                       "pub trait Source where Self::X: private::Values {type X;}"]:
+            lib.write_text(restricted + public)
+            client.write_text("pub fn call<T:demo::Source>(mut x:T::X){x.next().unwrap().inspect();}")
+            subprocess.run(cargo, cwd=top / "client", check=True)
+            assert not check(libroot, 0)["findings"]
+        lib.write_text(restricted + """pub trait Source {type X: private::Values; fn get(self)->Self::X;}
+struct Actual;
+impl Source for Actual {
+    type X=std::vec::IntoIter<private::Value>;
+    fn get(self)->Self::X {vec![private::Value].into_iter()}
+}
+pub fn make()->impl Source {Actual}""")
+        client.write_text("use demo::Source; pub fn call(){demo::make().get().next().unwrap().inspect();}")
+        subprocess.run(cargo, cwd=top / "client", check=True)
+        assert not check(libroot, 0)["findings"]
+        for declaration in ["pub trait Source<T:private::Values> {}",
+                            "pub fn accept<T:private::Values>(_:T) {}"]:
+            lib.write_text(restricted + declaration)
+            dead, = check(libroot, 1)["findings"]
+            assert dead["paths"]["source"].endswith("::inspect"), dead
 
         policy.write_text('version=1\n[[rules.unreferenced]]\nid="unused"\nseverity="error"\n'
                           'from="demo::private::**"\ninclude_tests=false\n')

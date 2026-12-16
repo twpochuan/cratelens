@@ -1,5 +1,6 @@
 mod bindings;
 mod graph;
+pub(crate) mod interface;
 mod rules;
 
 use crate::judge::{CountChecks, Reference, matches as path_matches};
@@ -37,6 +38,7 @@ fn allowed(patterns: &[String], r: &Reference) -> bool {
 impl BoundaryPolicy {
     pub(crate) fn evaluate(&self, refs: &[Reference]) -> BoundaryResult {
         let mut result = BoundaryResult::default();
+        let mut constructors = None;
         let workspace: BTreeSet<_> = refs
             .iter()
             .filter(|r| r.kind == "module")
@@ -45,7 +47,7 @@ impl BoundaryPolicy {
         let has_owner_rule = self.layers.iter().any(|r| r.scope == Scope::Owner)
             || self.acyclic.iter().any(|r| r.scope == Scope::Owner);
         for r in refs {
-            if r.kind == "definition" {
+            if r.kind == "definition" || r.is_export() {
                 continue;
             }
             if r.kind == "module" {
@@ -60,38 +62,45 @@ impl BoundaryPolicy {
                 continue;
             }
             if matches!(r.kind.as_str(), "api" | "api_hidden") {
-                for rule in &self.public_api_forbid {
-                    if crate_name(&r.source_module) == rule.krate
-                        && (r.kind == "api" || rule.include_doc_hidden)
-                        && let Some(hit) = r.denied(&rule.forbid_types, &rule.id, &rule.reason)
-                    {
-                        if r.uncertain_parameter {
-                            result.count_gaps.insert(format!(
-                                "driver_io_error: {}: cannot match expanded parameters at {}:{}:{} to the public signature. Spell out the parameters and recheck",
-                                rule.id, r.file, r.line, r.column
-                            ));
-                        }
-                        result.record(r, hit);
-                    }
-                }
                 continue;
             }
             if r.kind == "construct" {
                 for rule in &self.construct {
-                    if rule.ty == r.target
-                        && (!allowed(&rule.only_from, r)
-                            || r.impl_trait
-                                .as_ref()
-                                .zip(rule.allowed_traits.as_ref())
-                                .is_some_and(|(t, list)| !list.iter().any(|a| path_matches(a, t))))
-                    {
-                        let mut finding = r.hit(&rule.id, &rule.reason);
-                        finding.allowed_from = rule.only_from.clone();
-                        if let Some(trait_path) = &r.impl_trait {
-                            finding.via.push(trait_path.clone());
-                        }
-                        result.record(r, finding);
+                    if rule.ty != r.target {
+                        continue;
                     }
+                    let route = r.impl_trait.as_ref().and_then(|factory| {
+                        let access = match factory.indirect_method {
+                            None => interface::Route::default(),
+                            Some(method) => *constructors
+                                .get_or_insert_with(|| interface::constructors(refs))
+                                .get(&(r.unit.as_str(), method))?,
+                        };
+                        Some((&factory.path, access.uncertain))
+                    });
+                    if allowed(&rule.only_from, r) {
+                        let Some(((name, uncertain), list)) =
+                            route.zip(rule.allowed_traits.as_ref())
+                        else {
+                            continue;
+                        };
+                        if list.iter().any(|a| path_matches(a, name)) {
+                            continue;
+                        }
+                        if uncertain {
+                            result.count_gaps.insert(format!(
+                                "driver_io_error: {}: cannot confirm the exposed implementation of {name} at {}:{}:{}. Expose a concrete factory and recheck",
+                                rule.id, r.file, r.line, r.column
+                            ));
+                            continue;
+                        }
+                    }
+                    let mut finding = r.hit(&rule.id, &rule.reason);
+                    finding.allowed_from = rule.only_from.clone();
+                    if let Some((name, false)) = route {
+                        finding.via.push(name.clone());
+                    }
+                    result.record(r, finding);
                 }
                 continue;
             }
@@ -124,6 +133,49 @@ impl BoundaryPolicy {
                 }
             }
             self.module_direction(r, &workspace, &mut result);
+        }
+        for rule in &self.public_api_forbid {
+            let roots = refs
+                .iter()
+                .filter(|r| r.kind == "module" && r.target == rule.krate)
+                .map(|r| (r.target_unit.as_str(), r.target_index));
+            let public = interface::exposed(refs.iter(), roots, rule.include_doc_hidden);
+            for r in refs {
+                if (r.kind == "api" || (rule.include_doc_hidden && r.kind == "api_hidden"))
+                    && let Some(route) = public.get(&interface::owner(r))
+                {
+                    if r.unresolved_projection {
+                        result.gaps.push(format!(
+                            "driver_io_error: {}: cannot resolve the public associated type {} at {}:{}:{}. Spell out the concrete type and recheck",
+                            rule.id, r.target, r.file, r.line, r.column
+                        ));
+                    }
+                    let Some(mut hit) = r.denied(&rule.forbid_types, &rule.id, &rule.reason) else {
+                        continue;
+                    };
+                    if route.uncertain {
+                        result.count_gaps.insert(format!(
+                            "driver_io_error: {}: cannot confirm the inherited implementation at {}:{}:{}. Expose a concrete type and recheck",
+                            rule.id, r.file, r.line, r.column
+                        ));
+                        continue;
+                    }
+                    if r.uncertain_parameter {
+                        result.count_gaps.insert(format!(
+                                "driver_io_error: {}: cannot match expanded parameters at {}:{}:{} to the public signature. Spell out the parameters and recheck",
+                                rule.id, r.file, r.line, r.column
+                            ));
+                    }
+                    // Visibility selects builds, not a second exposure at the same position.
+                    hit.kind = "api".into();
+                    if let Some(entry) = route.entry {
+                        let mut loc = entry.location();
+                        loc.message = format!("Public entry through {}", entry.source);
+                        hit.related.push(loc);
+                    }
+                    result.record(r, hit);
+                }
+            }
         }
         for rule in &self.acyclic {
             graph::cycles(

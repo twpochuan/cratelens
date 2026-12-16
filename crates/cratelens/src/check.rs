@@ -230,6 +230,9 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
     // A valid policy can precede a failed workspace or scenario selection.
     // Report it as loaded without inventing a completed execution.
     if let Some(policy) = policy {
+        if !policy.boundaries.public_api_forbid.is_empty() {
+            report.analysis_scope.push_str(" Public API checks follow visible declarations and known public type paths. Downstream inference can make other implementations usable.");
+        }
         report.policy_snapshot = Some(crate::snapshot::capture(&policy));
         report.gating = true;
         report.rule_ids = policy.ids;

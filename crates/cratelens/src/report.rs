@@ -232,7 +232,7 @@ pub(crate) struct ScenarioReport {
 pub(crate) struct Report {
     pub schema_version: u32,
     pub rust_evidence_version: u32,
-    pub analysis_scope: &'static str,
+    pub analysis_scope: String,
     pub analyzer_version: &'static str,
     pub scenarios: BTreeMap<String, ScenarioReport>,
     pub policy_snapshot: Option<Value>,
@@ -253,7 +253,7 @@ impl Default for Report {
         Self {
             schema_version: 2,
             rust_evidence_version: 1,
-            analysis_scope: "Reference checks cover selected builds only. Inactive cfg samples can miss entire regions, including inline statements.",
+            analysis_scope: "Reference checks cover selected builds only. Inactive cfg samples can miss entire regions, including inline statements.".into(),
             analyzer_version: env!("CARGO_PKG_VERSION"),
             scenarios: BTreeMap::new(),
             policy_snapshot: None,

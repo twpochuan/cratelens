@@ -1,5 +1,5 @@
 use super::Collector;
-use super::bounds::{input_types, result_types, signature_types, written};
+use super::bounds::{Exposures, input_types, result_types, signature_types, written};
 use crate::symbols::{api_kind, definition_path};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
@@ -31,23 +31,78 @@ impl<'tcx> Collector<'_, 'tcx> {
         definition_path(tcx, definition.to_def_id())
     }
 
-    fn api_record(&mut self, id: HirId, source: &str, def: DefId, span: Span, kind: &'static str) {
+    fn api_record(
+        &mut self,
+        id: HirId,
+        source: &str,
+        def: DefId,
+        position: (HirId, Span),
+        kind: &'static str,
+    ) {
         let len = self.references.len();
-        self.record(id, def, span, kind, Vec::new());
+        self.record_at(id, def, position, kind, Vec::new());
         if let Some(hit) = self.references.get_mut(len) {
             // Keep source_index bound to the actual declaration.
             hit.source = source.to_owned();
             hit.uncertain_parameter = self.parameters.get(&id) == Some(&None);
             // A restricted trait in a return signature is not callable
             // downstream. Its bounds can still flow through a subtrait.
-            hit.restricted_trait = self.tcx.def_kind(def) == DefKind::Trait
-                && !self.tcx.visibility(def).is_public()
-                && self.tcx.def_kind(id.owner) != DefKind::Trait;
+            hit.restricted_trait =
+                self.tcx.def_kind(def) == DefKind::Trait && !self.tcx.visibility(def).is_public();
             // An exported name already identifies the selected binding.
             // An associated item's display name, in contrast, omits impl arguments.
             if self.tcx.def_kind(id.owner) == DefKind::Use {
                 hit.source_key = crate::identity::Identity::Plain;
             }
+        }
+    }
+
+    fn signature(
+        &mut self,
+        id: HirId,
+        source: &str,
+        position: (HirId, Span),
+        kind: &'static str,
+        types: Exposures<'tcx>,
+    ) {
+        let receiver = self.tcx.impl_of_assoc(id.owner.to_def_id()).map(|owner| {
+            self.tcx
+                .type_of(owner)
+                .instantiate_identity()
+                .skip_norm_wip()
+        });
+        let tcx = self.tcx;
+        let def = id.owner.to_def_id();
+        for (target, parts) in types.definitions {
+            let len = self.references.len();
+            self.api_record(id, source, target, position, kind);
+            let Some(hit) = self.references.get_mut(len) else {
+                continue;
+            };
+            hit.restricted_trait |= types.restricted;
+            hit.returned_object = types.returned_objects.contains(&target);
+            hit.unresolved_projection = types.unresolved.contains(&target);
+            if parts.is_empty() {
+                continue;
+            }
+            // Anonymous imports follow implementations in the loaded units.
+            if tcx.def_kind(def) == DefKind::Trait
+                && let hir::Node::GenericParam(param) = tcx.hir_node(id)
+                && tcx
+                    .type_of(param.def_id)
+                    .instantiate_identity()
+                    .skip_norm_wip()
+                    .ty_adt_def()
+                    .is_some_and(|adt| adt.did() == target)
+            {
+                hit.trait_default = Some(param.def_id.local_def_index.as_u32());
+            }
+            // Returning Self does not open new specializations.
+            hit.api_instances = parts
+                .into_iter()
+                .filter(|&part| !target.is_local() || Some(part) != receiver)
+                .map(|ty| crate::receivers::instance(tcx, ty))
+                .collect();
         }
     }
 
@@ -63,24 +118,27 @@ impl<'tcx> Collector<'_, 'tcx> {
             .tcx
             .fn_sig(definition)
             .instantiate_identity()
-            .skip_norm_wip()
-            .skip_binder();
+            .skip_norm_wip();
+        // Instantiate only this signature's lifetimes. Nested binders
+        // can still prevent normalization of an associated type.
+        let signature = self.tcx.instantiate_bound_regions_with_erased(signature);
         for (ty, parameter) in signature.inputs().iter().zip(sig.decl.inputs) {
-            for target in input_types(self.tcx, definition, *ty) {
-                self.api_record(parameter.hir_id, &source, target, parameter.span, kind);
-            }
+            self.signature(
+                parameter.hir_id,
+                &source,
+                (parameter.hir_id, parameter.span),
+                kind,
+                input_types(self.tcx, definition, *ty),
+            );
         }
         if let hir::FnRetTy::Return(output) = sig.decl.output {
-            let (symbols, restricted) = result_types(self.tcx, signature.output());
-            let start = self.references.len();
-            for target in symbols {
-                self.api_record(id, &source, target, output.span, kind);
-            }
-            if restricted {
-                for hit in &mut self.references[start..] {
-                    hit.restricted_trait = true;
-                }
-            }
+            self.signature(
+                id,
+                &source,
+                (id, output.span),
+                kind,
+                result_types(self.tcx, definition.to_def_id(), signature.output()),
+            );
         }
     }
 
@@ -91,9 +149,20 @@ impl<'tcx> Collector<'_, 'tcx> {
             .instantiate_identity()
             .skip_norm_wip();
         let source = self.public_name(definition);
-        for target in signature_types(self.tcx, ty) {
-            self.api_record(id, &source, target, span, kind);
-        }
+        self.signature(
+            id,
+            &source,
+            (id, span),
+            kind,
+            if matches!(
+                self.tcx.def_kind(definition),
+                DefKind::Field | DefKind::Static { .. } | DefKind::Const | DefKind::AssocConst
+            ) {
+                result_types(self.tcx, definition.to_def_id(), ty)
+            } else {
+                signature_types(self.tcx, definition.to_def_id(), ty)
+            },
+        );
     }
 
     fn api_bounds(&mut self, id: HirId, kind: &'static str) {
@@ -110,15 +179,30 @@ impl<'tcx> Collector<'_, 'tcx> {
                         .type_of(param.def_id)
                         .instantiate_identity()
                         .skip_norm_wip();
-                    for target in signature_types(self.tcx, ty_ref) {
-                        self.api_record(param.hir_id, &source, target, ty.span, kind);
-                    }
+                    self.signature(
+                        param.hir_id,
+                        &source,
+                        (param.hir_id, ty.span),
+                        kind,
+                        signature_types(self.tcx, def.to_def_id(), ty_ref),
+                    );
                 }
             }
         }
-        for (bound, span, targets) in written(self.tcx, def) {
-            for target in targets {
-                self.api_record(bound, &source, target, span, kind);
+        let mut bounds = written(self.tcx, def);
+        // Inherent predicates constrain each available member.
+        if let Some(parent) = self.tcx.impl_of_assoc(def.to_def_id())
+            && !self.tcx.impl_is_of_trait(parent)
+        {
+            bounds.extend(written(self.tcx, parent.expect_local()));
+        }
+        for (position, targets, inherited) in bounds {
+            let start = self.references.len();
+            self.signature(id, &source, position, kind, targets);
+            if inherited {
+                for hit in &mut self.references[start..] {
+                    hit.restricted_trait = false;
+                }
             }
         }
     }
@@ -129,7 +213,12 @@ impl<'tcx> Collector<'_, 'tcx> {
             // A public subtrait can inherit an associated type through
             // a private supertrait. Only a reachable trait enables this edge.
             if self.tcx.def_kind(def) == DefKind::Trait {
-                self.api_bounds(item.hir_id(), "usage_signature");
+                let kind = if self.tcx.is_doc_hidden(def.to_def_id()) {
+                    "api_hidden"
+                } else {
+                    "api"
+                };
+                self.api_bounds(item.hir_id(), kind);
             }
             return;
         };
@@ -154,11 +243,26 @@ impl<'tcx> Collector<'_, 'tcx> {
         }
     }
 
+    pub(super) fn api_foreign(&mut self, item: &'tcx hir::ForeignItem<'tcx>) {
+        let def = item.owner_id.def_id;
+        let Some(kind) = api_kind(self.tcx, def) else {
+            return;
+        };
+        match item.kind {
+            hir::ForeignItemKind::Fn(sig, ..) => self.api_fn(def, item.hir_id(), sig, kind),
+            hir::ForeignItemKind::Static(ty, ..) => {
+                self.api_value(def, item.hir_id(), ty.span, kind)
+            }
+            hir::ForeignItemKind::Type => {}
+        }
+    }
+
     pub(super) fn api_import(
         &mut self,
         import: &crate::compiler::Import<'tcx>,
         target: DefId,
         route: &HashSet<LocalDefId>,
+        upstream: &[(String, String)],
     ) {
         let &crate::compiler::Import {
             id,
@@ -180,11 +284,11 @@ impl<'tcx> Collector<'_, 'tcx> {
         match alias {
             Some(name) => self.api_reexport(
                 id,
-                format!("{module}::{}", name.name),
+                (format!("{module}::{}", name.name), name.span),
                 target,
-                name.span,
                 kind,
                 route.iter().copied(),
+                upstream.to_vec(),
             ),
             None if matches!(self.tcx.def_kind(target), DefKind::Mod | DefKind::Enum) => {
                 for child in self.tcx.module_children_local(destination) {
@@ -198,11 +302,15 @@ impl<'tcx> Collector<'_, 'tcx> {
                         let links = self.glob_route(child, member);
                         self.api_reexport(
                             id,
-                            format!("{module}::{}", child.ident.name),
+                            (format!("{module}::{}", child.ident.name), path.span),
                             member,
-                            path.span,
                             kind,
                             route.iter().copied().chain(links),
+                            upstream
+                                .iter()
+                                .cloned()
+                                .chain(self.upstream_bindings(child, ""))
+                                .collect(),
                         );
                     }
                 }
@@ -211,14 +319,14 @@ impl<'tcx> Collector<'_, 'tcx> {
         }
     }
 
-    fn api_reexport(
+    pub(super) fn api_reexport(
         &mut self,
         id: HirId,
-        source: String,
+        (source, span): (String, Span),
         target: DefId,
-        span: Span,
         kind: &'static str,
         route: impl Iterator<Item = LocalDefId>,
+        upstream: Vec<(String, String)>,
     ) {
         // An anonymous trait can still bring extension methods into scope.
         if source.ends_with("::_")
@@ -229,9 +337,15 @@ impl<'tcx> Collector<'_, 'tcx> {
         {
             return;
         }
+        let edge = if kind == "api_hidden" {
+            "usage_hidden"
+        } else {
+            "usage_export"
+        };
         let index = self.references.len();
-        self.api_record(id, &source, target, span, "usage_export");
+        self.api_record(id, &source, target, (id, span), edge);
         if let Some(hit) = self.references.get_mut(index) {
+            hit.upstream = upstream;
             hit.import_route(self.tcx, route);
         }
         match self.tcx.def_kind(target) {
@@ -239,34 +353,34 @@ impl<'tcx> Collector<'_, 'tcx> {
             | DefKind::Union
             | DefKind::Enum
             | DefKind::Trait
-            | DefKind::ForeignTy => self.api_record(id, &source, target, span, kind),
+            | DefKind::ForeignTy => self.api_record(id, &source, target, (id, span), kind),
             DefKind::TyAlias => {
                 let ty = self
                     .tcx
                     .type_of(target)
                     .instantiate_identity()
                     .skip_norm_wip();
-                for symbol in signature_types(self.tcx, ty) {
-                    self.api_record(id, &source, symbol, span, kind);
-                }
+                self.signature(
+                    id,
+                    &source,
+                    (id, span),
+                    kind,
+                    signature_types(self.tcx, target, ty),
+                );
             }
             _ => {}
         }
     }
 
     pub(super) fn api_field(&mut self, field: &'tcx hir::FieldDef<'tcx>) {
-        let kind = api_kind(self.tcx, field.def_id).or_else(|| {
-            // A returned type can expose a public field without a public
-            // name. This edge is conditional on reaching the parent type.
-            (self
-                .tcx
-                .effective_visibilities(())
-                .is_reachable(field.def_id)
-                && self.tcx.visibility(field.def_id).is_public())
-            .then_some("usage_signature")
-        });
-        if let Some(kind) = kind {
+        if let Some(kind) = api_kind(self.tcx, field.def_id) {
+            let start = self.references.len();
             self.api_value(field.def_id, field.hir_id, field.ty.span, kind);
+            // The HIR owner is the enum, but only the selected variant
+            // necessarily exports this field.
+            for hit in &mut self.references[start..] {
+                hit.source_index = field.def_id.local_def_index.as_u32();
+            }
         }
         if field.safety.is_unsafe() {
             self.marker(field.hir_id, field.span, "unsafe");

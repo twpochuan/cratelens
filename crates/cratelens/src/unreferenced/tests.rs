@@ -223,8 +223,8 @@ fn a_possible_import_only_matters_when_it_can_change_a_selected_absence() {
         call("app", "alias", "app", "macro"),
         call("app", "leaf", "app", target),
     ];
-    chain[2].possible_route = vec![index("alias")];
-    chain[3].possible_route = vec![index("leaf")];
+    chain[2].possible_route = vec![("app".into(), index("alias"))];
+    chain[3].possible_route = vec![("app".into(), index("leaf"))];
     let mut unknown = observe(&rule, &chain);
     assert!(!unknown.reached.contains(&item_key(&chain[1])));
     let gaps = Observation::reconcile([&mut unknown].into_iter(), &rule.id, &BTreeSet::new());
@@ -260,5 +260,52 @@ fn a_possible_import_only_matters_when_it_can_change_a_selected_absence() {
             runs.iter()
                 .all(|run| !run.uncertain && run.findings(&rule, &global).is_empty())
         );
+    }
+}
+
+#[test]
+fn an_uncertain_inherited_route_cannot_prove_use_or_absence() {
+    let rule = Rule::default();
+    let mut child = declaration("lib", "lib::Child", false);
+    child.publishable_api = true;
+    child
+        .usage
+        .as_mut()
+        .unwrap()
+        .roots
+        .push("publishable-api".into());
+    let mut implementation = declaration("lib", "lib::get", false);
+    let item = implementation.usage.as_mut().unwrap();
+    item.trait_member = Some(("lib".into(), index("lib::Parent::get")));
+    item.exposed_by = Some(index("lib::Parent::get"));
+    let mut root = declaration("lib", "lib", false);
+    root.kind = "module".into();
+    let d = root.usage.as_mut().unwrap();
+    d.candidate = false;
+    d.parents.push(crate::judge::Parent {
+        child: ("lib".into(), child.target_index),
+        member: ("lib".into(), implementation.target_index),
+        proven: false,
+    });
+    // Isolate the inherited edge. An ordinary local dispatch route
+    // or an explicit call can independently prove the same use.
+    let mut refs = vec![
+        root,
+        child,
+        implementation,
+        call("lib", "lib::get", "lib", "lib::helper"),
+        declaration("lib", "lib::helper", false),
+        declaration("lib", "lib::unused", false),
+    ];
+    for uncertain in [true, false] {
+        let mut run = observe(&rule, &refs);
+        let reached = run.reached.clone();
+        let gaps = Observation::reconcile([&mut run].into_iter(), &rule.id, &reached);
+        assert_eq!(run.uncertain, uncertain);
+        assert_eq!(gaps.len(), usize::from(uncertain));
+        let dead = run.findings(&rule, &reached);
+        assert_eq!(dead.len(), 1);
+        assert_eq!(dead[0].target, "lib::unused");
+        refs.push(call("lib", "lib::Child", "lib", "lib::get"));
     }
 }

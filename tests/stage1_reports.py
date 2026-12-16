@@ -88,6 +88,9 @@ def portable(workspace, newline, validator):
     assert version == "cratelens " + report.pop("analyzer_version") == "cratelens " + run["tool"]["driver"]["version"]
     issue, = run["results"]
     assert run["properties"]["verdict"] == "VIOLATION" and issue["ruleId"] == "path-check"
+    assert issue["message"]["text"].startswith("portable::logic::caller -> portable::logic::blocked (")
+    assert issue["properties"]["source"] == site["source"]
+    assert issue["properties"]["target"] == site["target"]
     assert run["columnKind"] == "unicodeCodePoints"
     loc = issue["locations"][0]["physicalLocation"]
     assert loc["artifactLocation"]["uri"] == "src/odd%20file.rs"

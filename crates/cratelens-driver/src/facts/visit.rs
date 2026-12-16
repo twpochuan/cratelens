@@ -1,14 +1,11 @@
-use super::{Collector, Export, source_site};
-use crate::compiler;
+use super::{Collector, source_site};
 use crate::symbols::definition_path;
-use rustc_hir::def::{DefKind, Namespace, Res};
-use rustc_hir::def_id::DefId;
+use rustc_hir::def::DefKind;
 use rustc_hir::intravisit::{self, Visitor};
 use rustc_hir::{self as hir, ExprKind, HirId, ItemKind, Node, PatKind, QPath};
 use rustc_middle::hir::nested_filter;
 use rustc_middle::ty;
-use rustc_span::{Span, kw};
-use std::collections::HashSet;
+use rustc_span::Span;
 
 impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
     type NestedFilter = nested_filter::All;
@@ -36,7 +33,7 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
         }
         while expansion != rustc_span::ExpnId::root() && !self.macros_seen.contains_key(&expansion)
         {
-            let mut leaves = Default::default();
+            let mut marker = None;
             let data = expansion.expn_data();
             if let Some(target) = data.macro_def_id {
                 let index = self.references.len();
@@ -46,38 +43,40 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
                     && !self.tcx.sess.source_map().is_imported(data.call_site)
                     && self.references.len() > index
                 {
-                    leaves = self.macro_route(id, path, target, data.call_site, index);
+                    self.macro_route(id, path, target, data.call_site, index);
+                    marker = Some(index);
                 }
             }
-            self.macros_seen.insert(expansion, leaves);
+            self.macros_seen.insert(expansion, marker);
             expansion = data.call_site.ctxt().outer_expn();
         }
     }
 
     fn visit_item(&mut self, item: &'tcx hir::Item<'tcx>) {
-        if let Some(ident) = item.kind.ident() {
-            self.marker(item.hir_id(), ident.span, "definition");
-        } else if matches!(item.kind, ItemKind::Use(..)) {
-            // A glob or group supplied to a generated module can
-            // have neither an identifier nor its own expansion.
-            self.marker(item.hir_id(), item.span, "definition");
-        }
+        let id = item.hir_id();
+        let ident = item.kind.ident();
         if matches!(item.kind, ItemKind::Use(..)) {
-            self.visit_id(item.hir_id());
+            // A glob or group can have no identifier or expansion of its own.
+            let site = ident.map_or(item.span, |i| i.span);
+            self.marker(id, site, "definition");
+            self.visit_id(id);
             for import in crate::compiler::imports(item) {
                 self.import(import);
             }
             return;
         }
+        if let Some(ident) = ident {
+            self.marker(id, ident.span, "definition");
+        }
         self.api_item(item);
         match item.kind {
-            ItemKind::Mod(name, _) => self.marker(item.hir_id(), name.span, "module"),
-            ItemKind::ForeignMod { .. } => self.marker(item.hir_id(), item.span, "ffi"),
+            ItemKind::Mod(name, _) => self.marker(id, name.span, "module"),
+            ItemKind::ForeignMod { .. } => self.marker(id, item.span, "ffi"),
             ItemKind::Fn { sig, .. } if sig.header.is_unsafe() => {
-                self.marker(item.hir_id(), sig.span, "unsafe")
+                self.marker(id, sig.span, "unsafe")
             }
             ItemKind::Trait { safety, .. } if safety.is_unsafe() => {
-                self.marker(item.hir_id(), item.span, "unsafe")
+                self.marker(id, item.span, "unsafe")
             }
             ItemKind::Impl(implementation)
                 if implementation
@@ -85,14 +84,14 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
                     .is_some_and(|h| h.safety.is_unsafe()) =>
             {
                 // The built-in Clone derive emits a hidden unsafe TrivialClone impl for copies.
-                let id = item.owner_id.to_def_id();
-                let derived_trivial_clone = self.tcx.is_builtin_derived(id)
+                let def = item.owner_id.to_def_id();
+                let derived_trivial_clone = self.tcx.is_builtin_derived(def)
                     && self.tcx.is_lang_item(
-                        self.tcx.impl_trait_id(id),
+                        self.tcx.impl_trait_id(def),
                         crate::compiler::LangItem::TrivialClone,
                     );
                 if !derived_trivial_clone {
-                    self.marker(item.hir_id(), item.span, "unsafe")
+                    self.marker(id, item.span, "unsafe")
                 }
             }
             _ => {}
@@ -100,13 +99,7 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
         if let ItemKind::ExternCrate(_, name) = item.kind
             && let Some(krate) = self.tcx.extern_mod_stmt_cnum(item.owner_id.def_id)
         {
-            self.record(
-                item.hir_id(),
-                krate.as_def_id(),
-                name.span,
-                "import",
-                Vec::new(),
-            );
+            self.extern_crate(id, name, krate.as_def_id());
         }
         intravisit::walk_item(self, item);
     }
@@ -125,6 +118,12 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
             self.parameters.insert(ty.hir_id, Some(p.span));
         }
         intravisit::walk_generic_param(self, p);
+    }
+
+    fn visit_foreign_item(&mut self, item: &'tcx hir::ForeignItem<'tcx>) {
+        self.marker(item.hir_id(), item.ident.span, "definition");
+        self.api_foreign(item);
+        intravisit::walk_foreign_item(self, item);
     }
 
     fn visit_field_def(&mut self, field: &'tcx hir::FieldDef<'tcx>) {
@@ -289,160 +288,5 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
             }
         }
         intravisit::walk_pat(self, pat);
-    }
-}
-
-impl<'tcx> Collector<'_, 'tcx> {
-    fn record_resolved(
-        &mut self,
-        id: HirId,
-        mut target: DefId,
-        span: Span,
-        mut kind: &'static str,
-        mut via: Vec<String>,
-    ) {
-        if let Node::Expr(expr) = self.tcx.hir_node(id)
-            && let Node::Expr(parent) = self.tcx.parent_hir_node(id)
-            && let ExprKind::Call(callee, _) = parent.kind
-            && callee.hir_id == id
-            && let Some(types) = self.types(id)
-            && let Some((declared, args)) = crate::compiler::function(types.expr_ty(expr))
-        {
-            kind = "call";
-            via.push(definition_path(self.tcx, self.nominal(target)));
-            via.push(definition_path(self.tcx, self.nominal(declared)));
-            target = args.map_or(declared, |args| self.dispatch(id, declared, args));
-        }
-        self.record(id, target, span, kind, via);
-    }
-
-    // Method syntax has no written trait path. rustc retains the
-    // transitive import IDs for each candidate at this expression.
-    fn trait_route(&mut self, id: HirId, declared: DefId, prior: usize) {
-        if let Some(owner) = self.tcx.trait_of_assoc(declared)
-            && let Some(traits) = self.tcx.in_scope_traits(id)
-            && let Some(selected) = traits.iter().find(|t| t.def_id == owner)
-            && let Some(types) = self.types(id)
-            && let Some(hit) = self.references.get_mut(prior)
-        {
-            let used = selected
-                .import_ids
-                .iter()
-                .copied()
-                .filter(|i| types.used_trait_imports.contains(i));
-            hit.import_route(self.tcx, used);
-        }
-    }
-
-    fn referred_path(
-        &mut self,
-        path: &hir::Path<'tcx>,
-        id: HirId,
-        import: Option<(&'static str, &compiler::Import<'tcx>)>,
-    ) {
-        let Some((target, span, inferred_kind)) = self.path_target(path, id) else {
-            return;
-        };
-        let kind = import.map(|(kind, _)| kind);
-        let leaf = import.map(|(_, leaf)| leaf);
-        let prefix = leaf.map_or(&[][..], |i| i.prefix.as_slice());
-        let public = leaf.filter(|i| self.tcx.visibility(i.def).is_public());
-        let mut exports = public.map_or_else(Vec::new, |i| self.glob_members(i, target));
-        // The type and its constructor count as one nominal import, but
-        // they can reach the leaf through different globs. Store each
-        // export's own route before combining paths on the import itself.
-        let constructor = leaf.and_then(|i| i.path.res.value_ns).filter(|res| {
-            path.res.ns() == Some(Namespace::TypeNS)
-                && matches!(res, Res::Def(DefKind::Ctor(..), ctor) if self.tcx.parent(*ctor) == target)
-        });
-        let mut via = Vec::new();
-        let mut upstream = Vec::new();
-        let mut used = HashSet::new();
-        for res in std::iter::once(path.res).chain(constructor) {
-            let selected = hir::Path {
-                span: path.span,
-                res,
-                segments: path.segments,
-            };
-            let mut links = Vec::new();
-            let mut route = HashSet::new();
-            let paths = self.provenance(&selected, prefix, id, &mut route, &mut links);
-            if let Some(public) = public {
-                self.api_import(public, res.opt_def_id().unwrap_or(target), &route);
-                let module = definition_path(self.tcx, self.tcx.parent_module(id).to_def_id());
-                let alias = match public.alias {
-                    Some(a) if a.name == kw::Underscore => None,
-                    Some(a) => Some(format!("{module}::{}", a.name)),
-                    None => Some(module), // The consumer appends the selected glob member.
-                };
-                exports.push(Export {
-                    key: self.binding_key(public.def.to_def_id(), res.ns()),
-                    paths: paths
-                        .iter()
-                        .cloned()
-                        .chain(alias)
-                        .chain([definition_path(self.tcx, self.nominal(target))])
-                        .collect(),
-                    upstream: links.clone(),
-                });
-            }
-            if leaf.is_none() {
-                used = route;
-            }
-            if res == path.res {
-                via = paths;
-                upstream = links;
-            } else {
-                via.extend(paths);
-                upstream.extend(links);
-            }
-        }
-        let prior = self.references.len();
-        self.record_resolved(id, target, span, kind.unwrap_or(inferred_kind), via);
-        if let Some(reference) = self.references.get_mut(prior) {
-            upstream.sort();
-            upstream.dedup();
-            reference.upstream = upstream;
-            reference.import_route(self.tcx, used.into_iter());
-            if let Some(leaf) = leaf {
-                let label = leaf.label(path.res.ns());
-                reference.source_key = reference.source_key.imported(&reference.source, &label);
-                let inputs: Vec<_> = leaf
-                    .inputs()
-                    .filter(|s| !s.is_dummy())
-                    .filter_map(|s| self.paths.location(self.tcx.sess.source_map(), s))
-                    .collect();
-                reference.import_leaf = Some(format!("{label} {inputs:?}"));
-            }
-            reference.exports = exports;
-        }
-    }
-
-    fn import(&mut self, import: crate::compiler::Import<'tcx>) {
-        let crate::compiler::Import { id, def, path, .. } = import;
-        let kind = if self.tcx.visibility(def).is_public() {
-            "reexport"
-        } else {
-            "import"
-        };
-        let mut seen = HashSet::new();
-        // A type and its constructor share one nominal import. Keep the
-        // type canonical regardless of rustc's namespace iteration order.
-        let resolutions = [path.res.type_ns, path.res.value_ns, path.res.macro_ns];
-        for res in resolutions.into_iter().flatten() {
-            if let Some(target) = res.opt_def_id()
-                && seen.insert(self.nominal(target))
-            {
-                self.referred_path(
-                    &hir::Path {
-                        span: path.span,
-                        res,
-                        segments: path.segments,
-                    },
-                    id,
-                    Some((kind, &import)),
-                );
-            }
-        }
     }
 }
