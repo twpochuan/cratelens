@@ -204,12 +204,22 @@ pub mod calls {
     policy.write_text("version=1\n" + direct.replace("infra::write", "calls::First::write"), encoding="utf-8")
     policy.write_text(reviewed(run([cli, "init"], ws)), encoding="utf-8")
     assert json.loads(run(checks, ws))["verdict"] == "PASS"
-    source.write_text(swap.replace("First,Other);", "First,Other;any()=>Other,First);"), encoding="utf-8")
-    report = json.loads(run(checks, ws, 2))
-    assert {c["rule"]: (c["observed"], c["allowed"]) for c in report["waiver_counts"]} == {
-        "direct": (1, 1), "gate": (1, 1)
-    }, report
-    assert not run([cli, "init"], ws, 2)
+    original = "cfg_attr($skip, cfg(any()))"
+    for guard, arg in [
+        (original, "any()"),
+        ("cfg($skip)", "all()"),
+        ("cfg_attr(all(), cfg(all($skip)))", "all()"),
+    ]:
+        code = swap.replace(original, guard).replace("any()=>", arg + "=>")
+        stable = code.replace("First,Other);", f"First,First;{arg}=>Other,Other);")
+        source.write_text(stable, encoding="utf-8")
+        assert json.loads(run(checks, ws))["verdict"] == "PASS"
+        source.write_text(code.replace("First,Other);", f"First,Other;{arg}=>Other,First);"), encoding="utf-8")
+        report = json.loads(run(checks, ws, 2))
+        assert {c["rule"]: (c["observed"], c["allowed"]) for c in report["waiver_counts"]} == {
+            "direct": (1, 1), "gate": (1, 1)
+        }, report
+        assert not run([cli, "init"], ws, 2)
 
 
 def declarations(ws, cli, run, checks):
@@ -364,8 +374,14 @@ pub mod calls {
     shared = source.read_text(encoding="utf-8").replace("cfg_attr(all(),cfg($g))", "cfg($g)")
     source.write_text(shared, encoding="utf-8")
     assert json.loads(run(checks, ws))["verdict"] == "PASS"
-    for guarded in [shared, shared.replace("{ crate::infra::mark(); $target; }", "$target;")]:
-        source.write_text(guarded.replace("write(); all()", "write(); test,not(test)"), encoding="utf-8")
+    # The same expression can also appear in two explicit template blocks.
+    split = shared.replace("write(); all()", "write(); test,not(test)")
+    blocks = shared.replace("$( #[cfg($g)] { crate::infra::mark(); $target; } )+",
+                            "#[cfg(test)] { $target; } #[cfg(not(test))] { $target; }")
+    for guarded in [split, split.replace("{ crate::infra::mark(); $target; }", "$target;"), blocks,
+                    blocks.replace("{ $target; }", "$target;"),
+                    blocks.replace("cfg(test)", "cfg_attr(not(test), cfg(any()))")]:
+        source.write_text(guarded, encoding="utf-8")
         result = json.loads(run(checks, ws, 1))
         assert not result["coverage"]["gaps"]
         assert {f["rule"] for f in result["findings"]} == {"direct", "gate"}
@@ -416,3 +432,18 @@ macro_rules! custom { ($flag:expr) => {{
     result = json.loads(run(checks, ws, 1))
     assert not result["coverage"]["gaps"]
     assert [c["observed"] for c in result["waiver_counts"]] == [1, 1]
+
+    # The constant inner condition must not hide an enclosing input.
+    nested = """pub mod infra { pub fn write() {} }
+macro_rules! custom { ($flag:expr) => {{
+    if !$flag { if true { crate::infra::write() } }
+}} }
+"""
+    code = nested + template.replace("ACTION", "custom")
+    source.write_text(code.replace("ROWS", "any()=>a"), encoding="utf-8")
+    policy.write_text(reviewed(run([cli, "init"], ws)), encoding="utf-8")
+    assert json.loads(run(checks, ws))["verdict"] == "PASS"
+    source.write_text(code.replace("ROWS", "test=>a,not(test)=>b"), encoding="utf-8")
+    report = json.loads(run(checks, ws, 2))
+    assert {c["rule"] for c in report["waiver_counts"]} == {"direct", "gate"}
+    assert not run([cli, "init"], ws, 2)

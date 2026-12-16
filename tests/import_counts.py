@@ -64,6 +64,22 @@ to=["std::mem::drop"]
         assert any(f["rule"] == rule and f["kind"] == "call" for f in changed["findings"]), changed
 
     selected_alias(ws, cli, run, command)
+    mixed_inputs(ws, cli, run, command)
+    block_routes(ws, cli, run, command)
+    receiving_sites(ws, cli, run, command)
+    route_cycle(ws, cli, run, command)
+
+
+MATCH_Z = """version=1
+[[rules.forbid]]
+id="direct"
+from="app::nested::run"
+to=["app::api::z"]
+[[rules.gateway]]
+id="gate"
+targets=["app::api::z"]
+only_from=[]
+"""
 
 
 def selected_alias(ws, cli, run, command):
@@ -80,16 +96,7 @@ pub mod nested {
     pub fn run() { batch!(any()=>z, test=>a); }
 }
 """
-    policy.write_text("""version=1
-[[rules.forbid]]
-id="direct"
-from="app::nested::run"
-to=["app::api::z"]
-[[rules.gateway]]
-id="gate"
-targets=["app::api::z"]
-only_from=[]
-[[rules.forbid]]
+    policy.write_text(MATCH_Z + """[[rules.forbid]]
 id="both"
 from="app::nested::run"
 to=["app::api::a","app::api::z"]
@@ -107,6 +114,164 @@ to=["app::api::a","app::api::z"]
     assert not extra["coverage"]["gaps"]
     assert {c["rule"]: (c["observed"], c["allowed"], c["open"]) for c in extra["waiver_counts"]
             if c["key"]["kind"] == "call"} == {"direct": (2, 1, 1), "gate": (2, 1, 1), "both": (4, 2, 2)}
+
+
+def block_routes(ws, cli, run, command):
+    # Each dispatch resolves to z once, in different blocks and builds.
+    # A fixed dispatch still counts once even if the other binding changes.
+    source = ws / "src/lib.rs"
+    policy = ws / "cratelens.toml"
+    code = """pub mod api { pub fn send() {} pub fn other() {} pub use send as a; pub use send as z; }
+pub mod nested {
+    macro_rules! batch { ($($l:ident => $r:ident),+) => {{
+        #[cfg(test)] { let _ = 1; }
+        $({
+            #[cfg(test)] use crate::api::$l as dispatch;
+            #[cfg(not(test))] use crate::api::$r as dispatch;
+            dispatch();
+        })+
+    }} }
+    pub fn run() { batch!(ROWS); }
+}
+"""
+    policy.write_text(MATCH_Z)
+    source.write_text(code.replace("ROWS", "z=>z"))
+    policy.write_text(reviewed(run([cli, "init"], ws)))
+    # An earlier block can disappear without moving the selected site.
+    removable = code.replace("$l:ident", "$g:meta, $l:ident").replace("$({", "$(#[cfg($g)] {")
+    for variant, rows, status in [
+        (code, "z=>z,a=>other", 0),
+        (removable, "test,a=>a,all(),z=>z,all(),a=>a", 0),
+        (code, "z=>other,a=>z", 2),
+        (code.replace("})+", "};)+"), "a=>z,z=>other", 2),
+        (code.replace("$({", "$(#[cfg_attr(test, allow(unused))] {"), "z=>other,a=>z", 2),
+        (code, "z=>z,z=>z", 1),
+    ]:
+        source.write_text(variant.replace("ROWS", rows))
+        report = json.loads(run(command, ws, status))
+        counts = {(c["rule"], c["key"]["kind"]): (c["observed"], c["allowed"], c["open"])
+                  for c in report["waiver_counts"]}
+        calls = (2, 1, 1) if status == 1 else (1, 1, 0)
+        imports = (4, 2, 2) if status == 1 else (2, 2, 0)
+        assert counts == {(r, k): row for r in ("direct", "gate")
+                          for k, row in [("call", calls), ("import", imports)]}, counts
+        if status == 2:
+            assert not run([cli, "init"], ws, 2)
+
+    # Forwarding an entire function through alternative guards preserves its call.
+    source.write_text("""pub mod api { pub fn z() {} }
+pub mod nested {
+    macro_rules! keep { ($item:item) => { #[cfg(test)] $item #[cfg(not(test))] $item } }
+    keep!(pub fn run() { crate::api::z(); });
+}
+""")
+    policy.write_text(MATCH_Z)
+    shared = json.loads(run(command, ws, 1))
+    assert [c["observed"] for c in shared["waiver_counts"]] == [1, 1]
+
+    # Both aliases are selected. A switch does not erase either call.
+    source.write_text(code.replace("ROWS", "a=>z,z=>a"))
+    policy.write_text(MATCH_Z.replace('"app::api::z"', '"app::api::a","app::api::z"'))
+    complete = json.loads(run(command, ws, 1))
+    assert not complete["coverage"]["gaps"]
+    assert [c["observed"] for c in complete["waiver_counts"] if c["key"]["kind"] == "call"] == [2, 2]
+
+
+def receiving_sites(ws, cli, run, command):
+    # A whole function keeps its one write. Two generated functions
+    # each receive the same inner invocation at a different site.
+    source = ws / "src/lib.rs"
+    policy = ws / "cratelens.toml"
+    code = """pub mod api { pub fn z() {} }
+pub mod nested {
+    macro_rules! send { () => { crate::api::z() } }
+    macro_rules! make { ($i:item) => { BODY } }
+    make!(pub fn run() { send!(); });
+}
+"""
+    policy.write_text(MATCH_Z)
+    source.write_text(code.replace("BODY", "$i"))
+    policy.write_text(reviewed(run([cli, "init"], ws)))
+    forwarded = code.replace("BODY", "#[cfg(test)] $i #[cfg(not(test))] $i")
+    expr = code.replace("$i:item", "$i:expr").replace("make!(pub fn run() { send!(); });", "make!(send!());")
+    pair = "#[cfg_attr(test, cfg(any()))] BODY #[cfg_attr(not(test), cfg(any()))] BODY"
+    for variant, n in [
+        (forwarded, 1),
+        (forwarded.replace("send!();", "send!(); send!();"), 2),
+        (expr.replace("BODY", "#[cfg_attr(test, cfg(all()))] pub fn run() { $i; }"), 1),
+        (expr.replace("BODY", pair.replace("BODY", "pub fn run() { $i; }")), 2),
+        (expr.replace("BODY", "pub fn run() { " + pair.replace("BODY", "{ $i; }") + " }"), 2),
+    ]:
+        source.write_text(variant)
+        result = json.loads(run(command, ws, n - 1))
+        assert not result["coverage"]["gaps"]
+        assert {c["rule"]: (c["observed"], c["allowed"], c["open"]) for c in result["waiver_counts"]} == {
+            "direct": (n, 1, n - 1), "gate": (n, 1, n - 1)
+        }, result
+
+
+def route_cycle(ws, cli, run, command):
+    # Only one build at a time selects each call along the cyclic edge.
+    code = """pub mod api { pub struct A; impl A { pub fn send() { crate::nested::back(); } } }
+pub mod other { pub struct B; impl B { pub fn send() {} } }
+pub mod nested {
+    pub fn back() {}
+    macro_rules! batch { ($($g:meta => $l:ty,$r:ty);+) => {{ $({
+        #[cfg(test)] type Route = $l;
+        #[cfg(not(test))] type Route = $r;
+        #[cfg($g)] Route::send();
+    })+ }} }
+    pub fn run() { batch!(all()=>crate::api::A,LEFT;all()=>crate::other::B,RIGHT); }
+}
+"""
+    source = ws / "src/lib.rs"
+    policy = ws / "cratelens.toml"
+    policy.unlink()
+    source.write_text(code.replace("LEFT", "crate::api::A").replace("RIGHT", "crate::other::B"))
+    policy.write_text(reviewed(run([cli, "init"], ws)))
+    assert json.loads(run(command, ws))["verdict"] == "PASS"
+    source.write_text(code.replace("RIGHT", "crate::api::A").replace("LEFT", "crate::other::B"))
+    report = json.loads(run(command, ws, 2))
+    edge, = [c for c in report["waiver_counts"] if c["key"]["source"].endswith("::nested")]
+    assert (edge["observed"], edge["allowed"], edge["open"]) == (3, 3, 0)
+    policy.unlink()
+    assert not run([cli, "init"], ws, 2)
+
+
+def mixed_inputs(ws, cli, run, command):
+    # Ignore a lost argument on an unselected route. A shared predicate
+    # alone cannot distinguish the selected calls across builds.
+    source = ws / "src/lib.rs"
+    policy = ws / "cratelens.toml"
+    code = """pub mod api { pub fn send(_: u8) {} pub use send as a; pub use send as z; }
+pub mod nested {
+    macro_rules! value { (keep $n:expr) => { $n + 0 }; (drop $n:expr) => { 0 }; }
+    macro_rules! batch { ($skip:meta; $($mode:ident $n:literal => $l:ident,$r:ident);+) => {{ $({
+        #[cfg(test)] use crate::api::$l as dispatch;
+        #[cfg(not(test))] use crate::api::$r as dispatch;
+        #[cfg_attr($skip, cfg(any()))] dispatch(value!($mode $n));
+    })+ }} }
+    pub fn run() { batch!(any(); ROWS); }
+}
+"""
+    policy.write_text(MATCH_Z)
+    steady = "keep 1=>z,z;keep 2=>a,a"
+    source.write_text(code.replace("ROWS", steady))
+    policy.write_text(reviewed(run([cli, "init"], ws)))
+    for rows, status in [
+        (steady, 0),
+        (steady + ";keep 4=>z,z", 1),
+        ("keep 1=>z,a;keep 2=>a,z", 2),
+        ("keep 1=>z,a;drop 2=>a,z", 2),
+    ]:
+        source.write_text(code.replace("ROWS", rows + ";drop 3=>a,a"))
+        result = json.loads(run(command, ws, status))
+        calls = [c for c in result["waiver_counts"] if c["key"]["kind"] == "call"]
+        assert {c["rule"] for c in calls} == {"direct", "gate"}, result
+        for c in calls:
+            assert (c["observed"], c["allowed"], c["open"]) == ((2, 1, 1) if status == 1 else (1, 1, 0)), c
+        if status == 2:
+            assert not run([cli, "init"], ws, 2)
 
 
 def repeated_imports(ws, cli, run):

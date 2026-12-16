@@ -9,6 +9,9 @@ pub(crate) struct Conditional {
     pub unit: usize,
     pub label: Rc<str>,
     pub unresolved: bool,
+    // Private evidence kinds: emitted cfg (0), projection (1), nested
+    // expansion (2), forwarded path (3), outer and nested predicates
+    // (4, 5), resolved substitution (6) and repeated block position (7).
     pub inputs: Vec<((u8, u64), u64)>,
 }
 

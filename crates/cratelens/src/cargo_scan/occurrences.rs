@@ -94,8 +94,9 @@ pub(super) fn reconcile(
                 .map(|(kind, value)| ((kind, 0), value))
                 .collect::<Vec<_>>();
             let mut forwarded = std::mem::take(&mut r.forwarded);
-            let unresolved = ambiguous.contains(&template);
-            if !unresolved && let Some(instance) = instance {
+            let mixed = ambiguous.contains(&template);
+            let unresolved = mixed && instance.is_none();
+            if let Some(instance) = instance {
                 // A constant arm can erase the common path of two other
                 // observations. Retain their evidence for conflict checks.
                 forwarded.retain(|&(path, value)| {
@@ -108,7 +109,13 @@ pub(super) fn reconcile(
                 });
                 let mut hash = DefaultHasher::new();
                 (instance, forwarded).hash(&mut hash);
-                r.occurrence.0 = hash.finish();
+                if mixed {
+                    // An unmatched sibling needs the shared count. A rule
+                    // selecting only resolved copies can still compare them.
+                    evidence.push(((6, 0), hash.finish()));
+                } else {
+                    r.occurrence.0 = hash.finish();
+                }
             }
             // A macro can use one argument for several aliases. Keep
             // effective leaf names, never rustc's per-unit binding IDs.

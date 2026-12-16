@@ -6,6 +6,7 @@ mod templates;
 use crate::workspace_paths::WorkspacePaths;
 pub(crate) use occurrences::Expansions;
 use occurrences::emitted_by;
+use rustc_ast::attr::data_structures::CfgEntry;
 use rustc_hir::{self as hir, HirId, def_id::DefId};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::hygiene::{ExpnData, MacroKind};
@@ -188,6 +189,33 @@ pub(crate) fn occurrence_site(
     }
 }
 
+// Use the outer guard on the nearest receiving node. A nested cfg_attr
+// may be present in only one build. The call cannot receive itself.
+fn receiver(
+    tcx: TyCtxt<'_>,
+    sites: &mut Expansions,
+    attrs: &[hir::Attribute],
+    site: Span,
+) -> Option<Span> {
+    let wrappers = hir::find_attr!(attrs, CfgAttrTrace(t) => t);
+    let direct = hir::find_attr!(attrs, CfgTrace(t) => t);
+    wrappers
+        .into_iter()
+        .chain(direct)
+        .flatten()
+        .map(|(_, attr)| *attr)
+        .filter(|a| {
+            a.from_expansion()
+                && a.source_callsite().contains(site)
+                && !a.source_callsite().source_equal(site)
+                && sites
+                    .templates
+                    .at(tcx, *a)
+                    .is_some_and(|t| t.can_remove(*a))
+        })
+        .max_by_key(|a| a.hi() - a.lo())
+}
+
 // A whole expression supplied by the caller can retain source hygiene
 // inside a guarded block. Only use the enclosing expansion for matching.
 // The original call still determines its location and origin.
@@ -202,25 +230,12 @@ pub(crate) fn template_site(
     }
     std::iter::once(id)
         .chain(tcx.hir_parent_id_iter(id))
-        .take_while(|p| p.owner == id.owner)
-        .find_map(|node| {
-            let attrs = tcx.hir_attrs(node);
-            let wrappers = hir::find_attr!(attrs, CfgAttrTrace(t) => t);
-            let direct = hir::find_attr!(attrs, CfgTrace(t) => t);
-            // Prefer the outer attribute. A nested cfg_attr may be
-            // present in just one build of a shared expression.
-            wrappers
-                .into_iter()
-                .chain(direct)
-                .flatten()
-                .map(|(_, attr)| *attr)
-                .filter(|a| {
-                    a.from_expansion()
-                        && a.source_callsite().contains(site)
-                        && sites.can_remove(tcx, *a)
-                })
-                .max_by_key(|a| a.hi() - a.lo())
+        // A whole source item can be forwarded through either arm.
+        // Its own guard does not duplicate the calls inside its body.
+        .take_while(|p| {
+            p.owner == id.owner && (!p.is_owner() || tcx.hir_span_with_body(*p).from_expansion())
         })
+        .find_map(|node| receiver(tcx, sites, tcx.hir_attrs(node), site))
 }
 
 // Distinct cfg branches can share an outer call site. Identify the template
@@ -269,62 +284,84 @@ pub(crate) fn template(
         hash_site(tcx, paths, span, &mut hash);
         span = span.ctxt().outer_expn_data().call_site;
     }
-    let mut optional = None;
-    let mut predicates = [BTreeSet::new(), BTreeSet::new()];
-    // Repetitions can substitute different cfg predicates at the same span.
-    // Hash rustc's spelling, not its session-local spans and symbol IDs.
-    // Optional cfg_attr output can vary even when the same call survives.
+    let mut guards = BTreeSet::new();
+    let mut nested_guards = BTreeSet::new();
+    let mut emitted = BTreeSet::new();
+    // Equal predicates can come from different arguments of a repetition.
+    // Compare their sources without treating each observation as another call.
+    let predicate = |paths: &mut WorkspacePaths, cfg: &CfgEntry, attr: Span| {
+        let mut witness = DefaultHasher::new();
+        hash_site(tcx, paths, attr, &mut witness);
+        cfg.to_string().hash(&mut witness);
+        conditions::predicate_sources(cfg, &mut |input| {
+            if span.contains(input) {
+                (input.lo() - span.lo()).hash(&mut witness);
+            }
+        });
+        witness.finish()
+    };
+    let mut block = None;
+    let mut received = false;
     for node in std::iter::once(id).chain(tcx.hir_parent_id_iter(id)) {
+        if block.is_none() && node.owner == id.owner {
+            block = sites.templates.block_position(tcx, node);
+        }
         let attrs = tcx.hir_attrs(node);
+        if attrs.is_empty() {
+            continue;
+        }
+        let skip = |attr: Span| {
+            output.is_some_and(|expn| emitted_by(attr, expn))
+                || (node.is_owner() && attr.from_expansion() && {
+                    let item = tcx.hir_span_with_body(node);
+                    !item.from_expansion() && attr.source_callsite().contains(item)
+                })
+        };
+        // A caller may supply a macro invocation instead of a plain
+        // expression. Keep the inner expansion and its receiving site.
+        if !received
+            && let Some(guard) = receiver(tcx, sites, attrs, span)
+            && !skip(guard)
+        {
+            hash_site(tcx, paths, guard, &mut hash);
+            received = true;
+        }
         if let Some(trace) = hir::find_attr!(attrs, CfgAttrTrace(t) => t) {
             for (cfg, attr) in trace {
-                if attr.from_expansion()
-                    && !output.is_some_and(|expn| emitted_by(*attr, expn))
-                    && sites.can_remove(tcx, *attr)
-                {
-                    // A wrapper or a substituted literal can retain the
-                    // predicate value without a caller-relative position.
-                    let mut witness = DefaultHasher::new();
-                    hash_site(tcx, paths, *attr, &mut witness);
-                    cfg.to_string().hash(&mut witness);
-                    conditions::predicate_sources(cfg, &mut |input| {
-                        if span.contains(input) {
-                            (input.lo() - span.lo()).hash(&mut witness);
-                        }
-                    });
+                if !skip(*attr) && sites.templates.repeated_guard(tcx, *attr) {
                     // An optional inner trace may be absent in one unit.
                     // Keep it separate from the enclosing predicate.
                     let nested = trace
                         .iter()
                         .any(|(_, outer)| outer.contains(*attr) && !outer.source_equal(*attr));
-                    predicates[usize::from(nested)].insert(witness.finish());
+                    let group = if nested {
+                        &mut nested_guards
+                    } else {
+                        &mut guards
+                    };
+                    group.insert(predicate(paths, cfg, *attr));
                 }
             }
         }
         if let Some(trace) = hir::find_attr!(attrs, CfgTrace(t) => t) {
             for (cfg, attr) in trace {
-                if output.is_some_and(|expn| emitted_by(*attr, expn)) {
+                if skip(*attr) {
                     continue;
                 }
                 // A direct cfg spans the entire #[...] attribute. A cfg
                 // emitted by cfg_attr spans just its inner meta item.
-                if crate::compiler::cfg_attr(attrs)
+                let optional = crate::compiler::cfg_attr(attrs)
                     && map
                         .span_to_snippet(*attr)
-                        .is_ok_and(|text| !text.starts_with('#'))
-                {
-                    // An optional predicate may be absent in another unit.
-                    // Preserve positive evidence separately so conflicting
-                    // substitutions cannot be silently treated as one.
+                        .is_ok_and(|text| !text.starts_with('#'));
+                if optional {
                     if attr.from_expansion() {
-                        let witness = optional.get_or_insert_with(DefaultHasher::new);
-                        let loc = map.lookup_byte_offset(attr.lo());
-                        (loc.pos, cfg.to_string()).hash(witness);
-                        if span.contains(cfg.span()) {
-                            (cfg.span().lo() - span.lo()).hash(witness);
-                        }
+                        emitted.insert(predicate(paths, cfg, *attr));
                     }
                     continue;
+                }
+                if sites.templates.repeated_guard(tcx, *attr) {
+                    guards.insert(predicate(paths, cfg, *attr));
                 }
                 cfg.to_string().hash(&mut hash);
             }
@@ -339,13 +376,13 @@ pub(crate) fn template(
     let mut conditional = Vec::new();
     // A condition can survive even when cfg_attr did not emit a cfg.
     // Conflicting predicates disprove a match without granting a new site.
-    for (kind, values) in [4, 5].into_iter().zip(&predicates) {
+    for (kind, values) in [(4, &guards), (5, &nested_guards), (0, &emitted)] {
         if !values.is_empty() {
             conditional.push((kind, fingerprint(values)));
         }
     }
-    if let Some(optional) = optional {
-        conditional.push((0, optional.finish()));
+    if let Some(position) = block {
+        conditional.push((7, position));
     }
     let mut emitter = output;
     if let Some((inputs, enclosing)) = projection {

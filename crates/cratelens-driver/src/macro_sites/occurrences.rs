@@ -18,7 +18,7 @@ pub(crate) struct Expansions {
     conditions: HashMap<HirId, Option<u64>>,
     markers: HashMap<ExpnId, Option<u64>>,
     branches: HashMap<HirId, u64>,
-    templates: Templates,
+    pub(super) templates: Templates,
     parameters: HashMap<LocalDefId, Vec<Parameter<LocalDefId>>>,
 }
 
@@ -127,12 +127,6 @@ impl Expansions {
         } else {
             self.nested.entry(span.ctxt()).or_default().push(span);
         }
-    }
-
-    pub(super) fn can_remove(&mut self, tcx: TyCtxt<'_>, attr: Span) -> bool {
-        self.templates
-            .at(tcx, attr)
-            .is_some_and(|t| t.can_remove(attr))
     }
 
     // A surrounding invocation such as select!(arm, call!()) can also
@@ -291,6 +285,7 @@ impl Expansions {
     // A call with constant arguments can be inside an input-dependent
     // branch. Never use a sibling branch to identify that call.
     fn branch_input(&mut self, tcx: TyCtxt<'_>, call: HirId, expn: ExpnId) -> Option<u64> {
+        let mut inputs = BTreeSet::new();
         let mut child = call;
         for (id, node) in tcx
             .hir_parent_iter(call)
@@ -300,20 +295,21 @@ impl Expansions {
                 && let hir::ExprKind::If(cond, ..) = expr.kind
             {
                 if child == cond.hir_id || !emitted_by(expr.span, expn) {
-                    return None;
+                    break;
                 }
                 if let Some(witness) = self.conditions.get(&cond.hir_id) {
-                    return *witness;
+                    inputs.extend(*witness);
+                } else {
+                    let invocation = expr.span.source_callsite();
+                    let direct = self.substitutions(tcx, invocation, cond.hir_id).direct;
+                    let witness = (!direct.is_empty()).then(|| fingerprint(&direct));
+                    self.conditions.insert(cond.hir_id, witness);
+                    inputs.extend(witness);
                 }
-                let invocation = expr.span.source_callsite();
-                let direct = self.substitutions(tcx, invocation, cond.hir_id).direct;
-                let witness = (!direct.is_empty()).then(|| fingerprint(&direct));
-                self.conditions.insert(cond.hir_id, witness);
-                return witness;
             }
             child = id;
         }
-        None
+        (!inputs.is_empty()).then(|| fingerprint(&inputs))
     }
 
     pub(super) fn identify(
