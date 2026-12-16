@@ -176,6 +176,34 @@ pub mod c { pub fn forward() { crate::a::back(); } }
     assert open_site["scenario"] == "dev" and open_site["observed"] == open_site["open"] == 1
     assert sorted((f["scenario"], len(f["hops"])) for f in report["findings"]) == [("dev", 2), ("dev", 3)]
 
+    # Substituting the same type at different parameter sites also adds
+    # direct references. A shared parameter can move past a conditional one.
+    params = """pub mod b { pub struct Row; pub fn back() { crate::a::check(); } }
+pub mod a {
+    pub fn check() {}
+    use crate::b::Row;
+    macro_rules! m { ($t:ty) => { pub fn run(_: $t) {} } }
+    m!(Row);
+}
+"""
+    source.write_text(params)
+    policy.write_text('version=1\n[[rules.acyclic]]\nid="cycle"\nscope="module"\n'
+                      '[[rules.forbid]]\nid="direct"\nfrom="loops::a::run"\nto=["loops::b::Row"]\n'
+                      '[[rules.gateway]]\nid="gate"\ntargets=["loops::b::Row"]\nonly_from=[]\n')
+    policy.write_text(draft())
+    assert not check_sites(0, "--report-dir", base)["findings"]
+    source.write_text(params.replace("_: $t", "#[cfg(test)] _: u8, _: $t"))
+    assert not check_sites(0)["findings"]
+    for args in ["#[cfg(test)] _: $t, #[cfg(not(test))] _: $t", "_: $t, _: $t"]:
+        source.write_text(params.replace("_: $t", args))
+        report = check_sites(1, "--base", base / "cratelens.json", "--report-dir", head)
+        changed = sorted((r["rule"], r["observed"], r["allowed"], r["open"])
+                         for r in report["waiver_counts"] if r["open"])
+        assert changed == [("cycle", 3, 2, 1), ("direct", 2, 1, 1), ("gate", 2, 1, 1)], changed
+        offline = subprocess.check_output([cli, "diff", base / "cratelens.json", head / "cratelens.json",
+                                           "--format", "json"], cwd=ws)
+        assert json.loads(offline) == report["comparison"] and len(report["comparison"]["counts"]) == 3
+
     # An exported macro is non-local in its consumer, even inside one workspace.
     (ws / "producer/src").mkdir(parents=True)
     (ws / "producer/Cargo.toml").write_text('[package]\nname="producer"\nversion="0.1.0"\nedition="2024"\n')

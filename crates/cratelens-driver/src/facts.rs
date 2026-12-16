@@ -269,14 +269,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         sites.outputs(self.tcx, ids);
         for (index, id, site) in self.templates.drain(..) {
             let r = &mut self.references[index];
-            let key = crate::macro_sites::template(
-                self.tcx,
-                id,
-                site,
-                r.kind == "macro",
-                sites,
-                self.paths,
-            );
+            let key = crate::macro_sites::template(self.tcx, id, site, r.kind, sites, self.paths);
             r.occurrence.0 = key.template;
             r.substitution = key.direct;
             r.forwarded = key.forwarded;
@@ -417,6 +410,10 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             definition = self.tcx.opt_parent(definition)?;
         }
         None
+    }
+
+    fn member(&mut self, id: HirId, def: LocalDefId, span: Span) {
+        self.record(id, def.to_def_id(), span, "definition", Vec::new());
     }
 
     fn marker(&mut self, id: HirId, span: Span, kind: &'static str) {

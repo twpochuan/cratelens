@@ -46,7 +46,7 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
                     && !self.tcx.sess.source_map().is_imported(data.call_site)
                     && self.references.len() > index
                 {
-                    leaves = self.macro_route(id, path, target, index);
+                    leaves = self.macro_route(id, path, target, data.call_site, index);
                 }
             }
             self.macros_seen.insert(expansion, leaves);
@@ -116,26 +116,25 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
         intravisit::walk_path(self, path);
     }
 
+    fn visit_generic_param(&mut self, p: &'tcx hir::GenericParam<'tcx>) {
+        if let hir::GenericParamKind::Type {
+            default: Some(ty), ..
+        } = p.kind
+            && p.span.from_expansion()
+        {
+            self.parameters.insert(ty.hir_id, Some(p.span));
+        }
+        intravisit::walk_generic_param(self, p);
+    }
+
     fn visit_field_def(&mut self, field: &'tcx hir::FieldDef<'tcx>) {
-        self.record(
-            field.hir_id,
-            field.def_id.to_def_id(),
-            field.ident.span,
-            "definition",
-            Vec::new(),
-        );
+        self.member(field.hir_id, field.def_id, field.ident.span);
         self.api_field(field);
         intravisit::walk_field_def(self, field);
     }
 
     fn visit_variant(&mut self, variant: &'tcx hir::Variant<'tcx>) {
-        self.record(
-            variant.hir_id,
-            variant.def_id.to_def_id(),
-            variant.ident.span,
-            "definition",
-            Vec::new(),
-        );
+        self.member(variant.hir_id, variant.def_id, variant.ident.span);
         intravisit::walk_variant(self, variant);
     }
 

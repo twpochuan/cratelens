@@ -16,6 +16,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 pub(super) struct Templates {
     definitions: HashMap<DefId, Template>,
     pub(super) parameters: Vec<(ast::NodeId, Vec<Span>)>,
+    pub(super) pointers: HashMap<Span, Vec<(Span, Span)>>,
     pub(super) groups: HashMap<Span, Groups>,
     pub(super) annotated: HashMap<BytePos, Span>,
 }
@@ -277,19 +278,45 @@ pub(super) fn fingerprint(inputs: &BTreeSet<BytePos>) -> u64 {
     hash.finish()
 }
 
+// HIR represents the trailing C variadic marker as a flag.
+fn fixed_inputs(decl: &ast::FnDecl) -> &[ast::Param] {
+    &decl.inputs[..decl.inputs.len() - usize::from(decl.c_variadic())]
+}
+
 // An attributed expression can keep both inputs of pick!($a, $b) even
 // when lowering retains just one. Record positions, never token values.
 impl<'a> visit::Visitor<'a> for Templates {
     fn visit_fn(&mut self, fk: visit::FnKind<'a>, _: &ast::AttrVec, _: Span, id: ast::NodeId) {
         if let visit::FnKind::Fn(_, _, func) = &fk {
-            let decl = &func.sig.decl;
-            let inputs = &decl.inputs[..decl.inputs.len() - usize::from(decl.c_variadic())];
+            let inputs = fixed_inputs(&func.sig.decl);
             if inputs.iter().any(|p| p.span.from_expansion()) {
                 self.parameters
                     .push((id, inputs.iter().map(|p| p.span).collect()));
             }
         }
         visit::walk_fn(self, fk);
+    }
+
+    fn visit_ty(&mut self, ty: &'a ast::Ty) {
+        if let ast::TyKind::FnPtr(ptr) = &ty.kind
+            && ty.span.from_expansion()
+        {
+            // Keep the expansion context. Conflicting copies at the same
+            // site cannot establish a unique input template.
+            let spans: Vec<_> = fixed_inputs(&ptr.decl)
+                .iter()
+                .map(|p| (p.ty.span.with_parent(None), p.span))
+                .collect();
+            self.pointers
+                .entry(ty.span.with_parent(None))
+                .and_modify(|saved| {
+                    if saved != &spans {
+                        saved.clear();
+                    }
+                })
+                .or_insert(spans);
+        }
+        visit::walk_ty(self, ty);
     }
 
     fn visit_local(&mut self, local: &'a ast::Local) {

@@ -15,6 +15,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         id: HirId,
         path: Symbol,
         target: DefId,
+        call: rustc_span::Span,
         index: usize,
     ) -> (Vec<u32>, Vec<u32>) {
         let module = self.tcx.parent_module(id).to_local_def_id();
@@ -25,7 +26,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         if tail.is_none() && compiler::textual_macro(self.tcx, id, name, target) {
             return Default::default();
         }
-        let mut roots = if matches!(name, kw::Crate | kw::SelfLower | kw::Super) {
+        let mut roots = if name.is_path_segment_keyword() {
             Vec::new()
         } else {
             compiler::block_bindings(
@@ -58,7 +59,8 @@ impl<'tcx> Collector<'_, 'tcx> {
                 }
                 None => (module, path.as_str()),
             };
-            let Some(bindings) = compiler::macro_bindings(self.tcx, start, suffix, target) else {
+            let Some(bindings) = compiler::macro_bindings(self.tcx, start, suffix, target, call)
+            else {
                 return Default::default();
             };
             for binding in bindings {

@@ -49,6 +49,29 @@ impl Expansions {
         result
     }
 
+    pub(super) fn pointer_input(&self, tcx: TyCtxt<'_>, mut id: HirId) -> Option<Span> {
+        if self.templates.pointers.is_empty() {
+            return None;
+        }
+        let owner = id.owner;
+        for (parent, node) in tcx
+            .hir_parent_iter(id)
+            .take_while(|(p, _)| p.owner == owner)
+        {
+            if let hir::Node::Ty(ty) = node
+                && let hir::TyKind::FnPtr(ptr) = ty.kind
+                && let Some(spans) = self.templates.pointers.get(&ty.span.with_parent(None))
+                && spans.len() == ptr.decl.inputs.len()
+                && let Some(i) = ptr.decl.inputs.iter().position(|input| input.hir_id == id)
+                && ptr.decl.inputs[i].span.with_parent(None) == spans[i].0
+            {
+                return Some(spans[i].1);
+            }
+            id = parent;
+        }
+        None
+    }
+
     pub(crate) fn guards(&mut self, spans: HashMap<BytePos, Span>) {
         self.templates.annotated = spans;
     }

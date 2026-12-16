@@ -115,15 +115,19 @@ pub(crate) fn occurrence_site(
     span: Span,
     parameters: &HashMap<HirId, Option<Span>>,
 ) -> Span {
-    if matches!(kind, "api" | "api_hidden" | "usage_signature") {
-        // An interpolated type can retain the caller's hygiene.
-        let owner = tcx.local_def_id_to_hir_id(id.owner.def_id);
-        let node = parameters
-            .get(&id)
-            .copied()
-            .flatten()
-            .unwrap_or_else(|| tcx.hir_span_with_body(id));
-        for site in [node, tcx.hir_span_with_body(owner)] {
+    let exposure = matches!(kind, "api" | "api_hidden" | "usage_signature");
+    if exposure || (matches!(kind, "type" | "trait") && !span.from_expansion()) {
+        // An interpolated type can retain the caller's hygiene. Find
+        // the nearest parameter, bound or item that supplied the type.
+        for node in std::iter::once(id)
+            .chain(tcx.hir_parent_id_iter(id))
+            .take_while(|p| p.owner == id.owner)
+        {
+            let site = parameters
+                .get(&node)
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| tcx.hir_span_with_body(node));
             if call_chain(site)
                 .skip(1)
                 .any(|s| s.ctxt() == span.ctxt() && s.contains(span))
@@ -131,7 +135,9 @@ pub(crate) fn occurrence_site(
                 return site;
             }
         }
-        return span;
+        if exposure {
+            return span;
+        }
     }
     if !span.ctxt().is_root() {
         return span;
@@ -172,12 +178,12 @@ pub(crate) fn template(
     tcx: TyCtxt<'_>,
     id: HirId,
     mut span: Span,
-    is_macro: bool,
+    kind: &str,
     sites: &mut Expansions,
     paths: &mut WorkspacePaths,
 ) -> Identity {
     let template_span = span;
-    let output = if is_macro {
+    let output = if kind == "macro" {
         call_chain(tcx.hir_span_with_body(id))
             .find(|s| s.from_expansion() && s.ctxt().outer_expn_data().call_site == span)
             .map(|s| s.ctxt().outer_expn())
@@ -186,6 +192,13 @@ pub(crate) fn template(
     };
     let mut hash = DefaultHasher::new();
     let map = tcx.sess.source_map();
+    // Direct references inside a function pointer retain their own
+    // parameter sites. The public signature still counts the outer slot.
+    if matches!(kind, "type" | "trait")
+        && let Some(input) = sites.pointer_input(tcx, id)
+    {
+        hash_site(tcx, paths, input, &mut hash);
+    }
     while !span.ctxt().is_root() {
         hash_site(tcx, paths, span, &mut hash);
         span = span.ctxt().outer_expn_data().call_site;

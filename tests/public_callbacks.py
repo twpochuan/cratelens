@@ -11,6 +11,7 @@ def verify(ws, cli, check):
     inherited_defaults(ws / "projections", cli, check)
     private_bounds(ws / "private", check)
     fixed_output(ws / "fixed", check)
+    direct_inputs(ws / "direct", cli, check)
     code = library(ws, "demo")
     caller = library(ws, "client", '[dependencies]\ndemo={path="../demo"}\n')
     root = code.parents[1]
@@ -224,6 +225,12 @@ pub trait View {}
 impl View for Blocked {}
 pub trait Independent where Blocked: View {}
 impl Independent for () {}
+pub trait Parent { type Entry: Into<Blocked> where Self: Sized; fn take(self) -> Self::Entry where Self: Sized; }
+impl Parent for () { type Entry = Blocked; fn take(self) -> Blocked { Blocked } }
+pub trait Child: Parent {}
+impl Child for () {}
+pub trait Holder { type Value: Parent; fn get(&self) -> Self::Value; }
+impl Holder for () { type Value = (); fn get(&self) {} }
 """)
     dep = '[dependencies]\npeer={path="../peer"}\n'
     source = library(ws, "demo", dep)
@@ -234,12 +241,17 @@ impl Independent for () {}
         'forbid_types=["peer::Blocked"]\ninclude_doc_hidden=true\n')
     hidden = """pub fn hidden() -> impl peer::View { peer::Blocked }
 pub fn independent() -> impl peer::Independent { () }
+pub fn erased() -> &'static dyn peer::Child { &() }
 """
     source.write_text(hidden)
     assert not check(root, 0)["coverage"]["gaps"]
     source.write_text(hidden + """pub fn rows() -> impl peer::Rows { [peer::Blocked].into_iter() }
 pub async fn later() -> impl peer::Rows { rows() }
 pub fn values() -> impl peer::Values { rows() }
+pub fn parent() -> impl peer::Child {}
+pub fn mixed() -> (&'static dyn peer::Child, impl peer::Child) { (erased(), ()) }
+pub fn reversed() -> (impl peer::Child, &'static dyn peer::Child) { ((), erased()) }
+pub fn holder() -> &'static dyn peer::Holder<Value=()> { &() }
 pub fn take(_: impl peer::Values) {}
 pub fn nested() -> impl Iterator<Item=impl peer::Rows> { [rows()].into_iter() }
 pub fn object(_: &mut dyn peer::Rows) {}
@@ -252,6 +264,10 @@ impl Source for () { fn get(&self) -> impl peer::Rows { rows() } }
 pub async fn use_rows() {
     let _: peer::Blocked = rows().next().unwrap();
     let _: peer::Blocked = values().next().unwrap().into();
+    let _: peer::Blocked = peer::Parent::take(parent()).into();
+    let _: peer::Blocked = peer::Parent::take(mixed().1).into();
+    let _: peer::Blocked = peer::Parent::take(reversed().0).into();
+    let _: peer::Blocked = peer::Parent::take(holder().get()).into();
     take(rows());
     let _: peer::Blocked = later().await.next().unwrap();
     let _: peer::Blocked = nested().next().unwrap().next().unwrap();
@@ -263,4 +279,44 @@ pub async fn use_rows() {
     report = check(root, 1)
     assert not report["coverage"]["gaps"]
     hits = [r["paths"]["source"].split("::")[-1] for r in report["findings"]]
-    assert sorted(hits) == "argument generic get get later nested object rows take values".split(), hits
+    assert sorted(hits) == "argument generic get get holder later mixed nested object parent reversed rows take values".split(), hits
+
+
+def direct_inputs(ws, cli, check):
+    """One exposed callback can contain two independent type references."""
+    source = library(ws, "demo")
+    root = source.parents[1]
+    policy = root / "cratelens.toml"
+    policy.write_text('version=1\n[[rules.public_api_forbid]]\nid="api"\ncrate="demo"\n'
+                      'forbid_types=["demo::Input"]\ninclude_doc_hidden=true\n'
+                      '[[rules.forbid]]\nid="direct"\nfrom="demo::**"\nto=["demo::Input"]\n')
+    initial = """pub struct Input;
+pub trait Tag<T> {}
+macro_rules! declare { ($t:ty) => {
+    pub fn read(_: fn($t)) {}
+    pub type Callback = unsafe extern "C" fn($t, ...);
+    pub fn same(_: fn($t)) {}
+    pub struct Wrapper<T=$t>(T);
+    pub fn bounded<T:Tag<$t>>() {}
+}}
+declare!(Input);
+"""
+    source.write_text(initial)
+    policy.write_text(reviewed(subprocess.check_output([cli, "init"], cwd=root).decode()))
+    before = check(root, 0, "--strict-waivers")
+    assert len(before["waiver_counts"]) == 10
+    baseline = root / "baseline.json"
+    baseline.write_text(json.dumps(before))
+    for inputs in ["$t, $t", "#[cfg(test)] $t, #[cfg(not(test))] $t"]:
+        source.write_text(initial.replace("fn($t", f"fn({inputs}", 2)
+                          .replace("same(_: fn($t)", "same(_: fn(#[cfg(test)] u8, $t)")
+                          .replace("T=$t", "#[cfg(test)] T=$t, #[cfg(not(test))] T=$t")
+                          .replace("T:Tag<$t>", "#[cfg(test)] T:Tag<$t>, #[cfg(not(test))] T:Tag<$t>"))
+        after = check(root, 1, "--strict-waivers", "--base", baseline)
+        counts = {(r["rule"], r["key"]["source"].split("::")[-1]):
+                  (r["observed"], r["allowed"], r["open"]) for r in after["waiver_counts"]}
+        expected = {(rule, name): (2, 1, 1) if name in ("bounded", "Wrapper") or
+                    (rule == "direct" and name != "same") else (1, 1, 0)
+                    for rule in ["api", "direct"] for name in ["Callback", "read", "same", "Wrapper", "bounded"]}
+        assert len(after["waiver_counts"]) == len(counts) and counts == expected, counts
+        assert len(after["comparison"]["counts"]) == 6

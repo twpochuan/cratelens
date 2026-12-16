@@ -226,9 +226,7 @@ pub(crate) fn path_root(
     Some(module.to_def_id())
 }
 
-// A bare macro_rules name in textual scope takes precedence over
-// an import of the same macro. Compare the definition with the item
-// that enters its module, even when the call lives in another file.
+// A textual macro_rules definition precedes a same-name import.
 pub(crate) fn textual_macro(tcx: TyCtxt<'_>, id: HirId, name: Symbol, target: DefId) -> bool {
     if !target.is_local() || tcx.opt_item_name(target) != Some(name) {
         return false;
@@ -238,6 +236,20 @@ pub(crate) fn textual_macro(tcx: TyCtxt<'_>, id: HirId, name: Symbol, target: De
         let mut child = id.owner.to_def_id();
         while let Some(scope) = tcx.opt_parent(child) {
             if scope == parent {
+                // Siblings from the same expansion can share a call site.
+                // HIR keeps their expanded order, including forwarded items.
+                if tcx.def_kind(parent) == DefKind::Mod
+                    && [anchor, child]
+                        .iter()
+                        .any(|&d| tcx.expn_that_defined(d) != rustc_span::ExpnId::root())
+                {
+                    let module = tcx.parent_module_from_def_id(anchor.expect_local());
+                    let items = tcx.hir_get_module(module).0.item_ids;
+                    let index = |id| items.iter().position(|i| i.owner_id.to_def_id() == id);
+                    if let (Some(a), Some(b)) = (index(anchor), index(child)) {
+                        return a < b;
+                    }
+                }
                 return tcx.def_span(anchor).source_callsite().lo()
                     < tcx.def_span(child).source_callsite().lo();
             }
@@ -326,12 +338,15 @@ pub(crate) fn macro_bindings<'tcx>(
     mut module: LocalDefId,
     path: &str,
     target: DefId,
+    call: rustc_span::Span,
 ) -> Option<Vec<&'tcx ModChild>> {
     let mut links = Vec::new();
     let mut parts = path.split("::").peekable();
     while let Some(name) = parts.next() {
         match name {
-            "crate" => module = hir::def_id::CRATE_DEF_ID,
+            // A wrapper in an upstream crate names its own root.
+            "$crate" if !call.ctxt().outer_expn_data().macro_def_id?.is_local() => return None,
+            "crate" | "$crate" => module = hir::def_id::CRATE_DEF_ID,
             "self" => (),
             "super" => module = tcx.parent_module_from_def_id(module).to_local_def_id(),
             _ => {

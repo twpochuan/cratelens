@@ -24,10 +24,28 @@ fn clauses<'tcx>(
     symbols: &mut HashSet<DefId>,
     pending: &mut Vec<Ty<'tcx>>,
 ) {
-    for clause in ty::elaborate::elaborate(tcx, bounds) {
+    let mut inspected = HashSet::new();
+    let mut work: Vec<_> = ty::elaborate::elaborate(tcx, bounds).collect();
+    while let Some(clause) = work.pop() {
         let subject = match clause.kind().skip_binder() {
             ty::ClauseKind::Trait(t) => {
-                symbols.extend(trait_target(tcx, t.trait_ref.def_id));
+                // A caller of `impl Parent` can rely on `type Entry: Into<T>`.
+                // A trait object cannot use an item that requires Self: Sized.
+                // Keep this distinction even within a single tuple position.
+                let object = matches!(t.self_ty().kind(), ty::Dynamic(..));
+                let id = t.trait_ref.def_id;
+                symbols.extend(trait_target(tcx, id));
+                if tcx.visibility(id).is_public() && inspected.insert((id, object)) {
+                    for item in tcx.associated_items(id).in_definition_order() {
+                        if item.is_type()
+                            && !item.is_impl_trait_in_trait()
+                            && !(object && tcx.generics_require_sized_self(item.def_id))
+                        {
+                            let bounds = tcx.explicit_item_bounds(item.def_id).skip_binder();
+                            work.extend(ty::elaborate::elaborate(tcx, bounds.iter().map(|b| b.0)));
+                        }
+                    }
+                }
                 pending.extend(t.trait_ref.args.types().skip(1));
                 t.trait_ref.self_ty()
             }
@@ -69,11 +87,13 @@ pub(super) fn result_types<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> (HashSet<De
                 ty::Foreign(def) => def,
                 ty::Dynamic(predicates, _) => {
                     symbols.extend(predicates.auto_traits());
-                    let Some(principal) = predicates.principal_def_id() else {
+                    let Some(reference) = predicates.principal() else {
                         continue;
                     };
+                    let principal = reference.def_id();
+                    restricted |= !tcx.visibility(principal).is_public();
                     if expanded.insert(principal) {
-                        let root = ty::TraitRef::identity(tcx, principal).upcast(tcx);
+                        let root = reference.with_self_ty(tcx, part).upcast(tcx);
                         clauses(tcx, [root], &mut symbols, &mut pending);
                     }
                     principal

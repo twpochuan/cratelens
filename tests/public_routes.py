@@ -277,9 +277,14 @@ pub fn call() {
         dead, = check(libroot, 1)["findings"]
         assert dead["paths"]["source"].endswith("::inspect"), dead
         restricted = hidden.replace("pub trait", "pub(crate) trait")
-        for bounds in ["private::Values", "private::Values + Iterator<Item=private::Value>",
-                       "Iterator<Item=private::Value> + private::Values"]:
-            lib.write_text(restricted + make.replace("private::Values", bounds))
+        obj = "pub fn make()->Box<dyn private::Values>{Box::new(vec![private::Value].into_iter())}"
+        lib.write_text(hidden + obj)
+        subprocess.run(cargo, cwd=top / "client", check=True)
+        assert not check(libroot, 0)["findings"]
+        for output in [make, obj,
+                       make.replace("private::Values", "private::Values + Iterator<Item=private::Value>"),
+                       make.replace("private::Values", "Iterator<Item=private::Value> + private::Values")]:
+            lib.write_text(restricted + output)
             failed = subprocess.run(cargo, cwd=top / "client", capture_output=True)
             assert failed.returncode and b"private" in failed.stderr, failed.stderr
             dead, = check(libroot, 1)["findings"]
