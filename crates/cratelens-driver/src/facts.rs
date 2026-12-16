@@ -8,14 +8,11 @@ use rustc_middle::ty::{self, TyCtxt, TypeckResults};
 use rustc_span::hygiene::{ExpnId, ExpnKind};
 use rustc_span::{BytePos, Span, Symbol};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 mod api;
-mod arity;
 mod bindings;
 mod bounds;
-mod spelling;
-mod type_arguments;
 mod visit;
 
 fn source_site(span: Span) -> Option<Span> {
@@ -58,6 +55,8 @@ pub(crate) struct Reference {
     origin_key: Identity,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     restricted_trait: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    uncertain_parameter: bool,
     via: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     import_leaf: Option<String>,
@@ -83,6 +82,24 @@ pub(crate) struct Reference {
     conditional: Vec<(u8, u64)>,
 }
 
+impl Reference {
+    // Only the selected use leaves can keep their producers reachable.
+    fn import_route(&mut self, tcx: TyCtxt<'_>, route: impl Iterator<Item = LocalDefId>) {
+        self.route = route
+            .filter(|&def| tcx.def_kind(def) == DefKind::Use)
+            .map(|def| {
+                tcx.local_def_id_to_hir_id(def)
+                    .owner
+                    .def_id
+                    .local_def_index
+                    .as_u32()
+            })
+            .collect();
+        self.route.sort_unstable();
+        self.route.dedup();
+    }
+}
+
 pub(crate) struct Collector<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     names: Names<'tcx>,
@@ -96,11 +113,8 @@ pub(crate) struct Collector<'a, 'tcx> {
     block_imports: HashMap<HirId, Vec<crate::compiler::Import<'tcx>>>,
     imports: HashMap<(LocalDefId, Symbol, DefId), Vec<LocalDefId>>,
     pub(crate) references: Vec<Reference>,
-    pub(crate) parameters: HashMap<HirId, Span>,
-    pub(crate) pointers: HashMap<Span, Vec<u64>>,
+    pub(crate) parameters: HashMap<HirId, Option<Span>>,
     pub(crate) unattributed: usize,
-    pub(crate) api_gap: Option<String>,
-    pub(crate) default_inputs: BTreeMap<String, Vec<(u64, bool)>>,
 }
 
 impl<'a, 'tcx> Collector<'a, 'tcx> {
@@ -119,10 +133,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             block_imports: HashMap::new(),
             imports: HashMap::new(),
             parameters: HashMap::new(),
-            pointers: HashMap::new(),
             unattributed: 0,
-            api_gap: None,
-            default_inputs: BTreeMap::new(),
         }
     }
 
@@ -247,7 +258,6 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
                 id,
                 site,
                 r.kind == "macro",
-                r.occurrence.0,
                 sites,
                 self.paths,
             );
@@ -365,6 +375,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             origin,
             import_leaf: None,
             restricted_trait: false,
+            uncertain_parameter: false,
             route: Vec::new(),
             upstream: Vec::new(),
             exports: Vec::new(),

@@ -1,8 +1,8 @@
 use super::{Collector, Export, source_site};
 use crate::compiler;
-use crate::symbols::{api_kind, definition_path};
+use crate::symbols::definition_path;
 use rustc_hir::def::{DefKind, Namespace, Res};
-use rustc_hir::def_id::{DefId, LocalDefId};
+use rustc_hir::def_id::DefId;
 use rustc_hir::intravisit::{self, Visitor};
 use rustc_hir::{self as hir, ExprKind, HirId, ItemKind, Node, PatKind, QPath};
 use rustc_middle::hir::nested_filter;
@@ -22,7 +22,7 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
         }
         // A repeated nested invocation may share a span with another expansion.
         // Visit each expansion once regardless of how many HIR nodes it emitted.
-        let mut span = self.tcx.hir_span_with_body(id);
+        let span = self.tcx.hir_span_with_body(id);
         if span.from_expansion() && crate::compiler::conditional(self.tcx.hir_attrs(id)) {
             // Prefer the enclosing node when rustc reports the same start.
             let guard = self.guarded.entry(span.lo()).or_insert(span);
@@ -30,12 +30,25 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
                 *guard = span;
             }
         }
-        while !span.ctxt().is_root() && self.macros_seen.insert(span.ctxt().outer_expn()) {
-            let expansion = span.ctxt().outer_expn_data();
-            if let Some(target) = expansion.macro_def_id {
-                self.record(id, target, expansion.call_site, "macro", Vec::new());
+        let mut expansion = span.ctxt().outer_expn();
+        if id.is_owner() && expansion == rustc_span::ExpnId::root() {
+            expansion = self.tcx.expn_that_defined(id.owner);
+        }
+        while expansion != rustc_span::ExpnId::root() && self.macros_seen.insert(expansion) {
+            let data = expansion.expn_data();
+            if let Some(target) = data.macro_def_id {
+                let index = self.references.len();
+                self.record(id, target, data.call_site, "macro", Vec::new());
+                if let rustc_span::ExpnKind::Macro(rustc_span::hygiene::MacroKind::Bang, path) =
+                    data.kind
+                    && data.call_site.ctxt().is_root()
+                    && self.references.len() > index
+                {
+                    let route = self.macro_route(id, path, target);
+                    self.references[index].import_route(self.tcx, route.into_iter());
+                }
             }
-            span = expansion.call_site;
+            expansion = data.call_site.ctxt().outer_expn();
         }
     }
 
@@ -150,7 +163,9 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
                 .and_then(|types| types.type_dependent_def_id(id))
                 .or_else(|| self.signature_projection(id))
             {
+                let prior = self.references.len();
                 self.record_resolved(id, target, segment.ident.span, "value", Vec::new());
+                self.trait_route(id, target, prior);
             } else if source_site(segment.ident.span).is_some() {
                 // Retain a coverage gap if neither resolution table identifies this projection.
                 self.unattributed += 1;
@@ -165,6 +180,7 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
             match expr.kind {
                 ExprKind::MethodCall(segment, ..) => {
                     if let Some(declared) = types.type_dependent_def_id(id) {
+                        let prior = self.references.len();
                         let target = self.dispatch(id, declared, types.node_args(id));
                         self.record(
                             id,
@@ -173,6 +189,7 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
                             "method",
                             vec![definition_path(self.tcx, declared)],
                         );
+                        self.trait_route(id, declared, prior);
                     }
                 }
                 ExprKind::Call(callee, _) => {
@@ -274,6 +291,47 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
 }
 
 impl<'tcx> Collector<'_, 'tcx> {
+    fn record_resolved(
+        &mut self,
+        id: HirId,
+        mut target: DefId,
+        span: Span,
+        mut kind: &'static str,
+        mut via: Vec<String>,
+    ) {
+        if let Node::Expr(expr) = self.tcx.hir_node(id)
+            && let Node::Expr(parent) = self.tcx.parent_hir_node(id)
+            && let ExprKind::Call(callee, _) = parent.kind
+            && callee.hir_id == id
+            && let Some(types) = self.types(id)
+            && let Some((declared, args)) = crate::compiler::function(types.expr_ty(expr))
+        {
+            kind = "call";
+            via.push(definition_path(self.tcx, self.nominal(target)));
+            via.push(definition_path(self.tcx, self.nominal(declared)));
+            target = args.map_or(declared, |args| self.dispatch(id, declared, args));
+        }
+        self.record(id, target, span, kind, via);
+    }
+
+    // Method syntax has no written trait path. rustc retains the
+    // transitive import IDs for each candidate at this expression.
+    fn trait_route(&mut self, id: HirId, declared: DefId, prior: usize) {
+        if let Some(owner) = self.tcx.trait_of_assoc(declared)
+            && let Some(traits) = self.tcx.in_scope_traits(id)
+            && let Some(selected) = traits.iter().find(|t| t.def_id == owner)
+            && let Some(types) = self.types(id)
+            && let Some(hit) = self.references.get_mut(prior)
+        {
+            let used = selected
+                .import_ids
+                .iter()
+                .copied()
+                .filter(|i| types.used_trait_imports.contains(i));
+            hit.import_route(self.tcx, used);
+        }
+    }
+
     fn referred_path(
         &mut self,
         path: &hir::Path<'tcx>,
@@ -355,63 +413,6 @@ impl<'tcx> Collector<'_, 'tcx> {
                 reference.import_leaf = Some(format!("{label} {inputs:?}"));
             }
             reference.exports = exports;
-        }
-    }
-
-    fn api_import(
-        &mut self,
-        import: &crate::compiler::Import<'tcx>,
-        target: DefId,
-        route: &HashSet<LocalDefId>,
-    ) {
-        let &crate::compiler::Import {
-            id,
-            def,
-            path,
-            alias,
-            ..
-        } = import;
-        let Some(kind) = api_kind(self.tcx, def) else {
-            return;
-        };
-        // An export can be a private intermediate hop to a different
-        // public alias. Only a public destination exposes this leaf.
-        let destination = self.tcx.parent_module(id).to_local_def_id();
-        if !self.tcx.effective_visibilities(()).is_exported(destination) {
-            return;
-        }
-        let module = definition_path(self.tcx, destination.to_def_id());
-        match alias {
-            Some(name) => self.api_reexport(
-                id,
-                format!("{module}::{}", name.name),
-                target,
-                name.span,
-                kind,
-                route.iter().copied(),
-            ),
-            None if matches!(self.tcx.def_kind(target), DefKind::Mod | DefKind::Enum) => {
-                for child in self.tcx.module_children_local(destination) {
-                    if child.vis.is_public()
-                        && crate::compiler::direct(child).and_then(|link| link.id())
-                            == Some(def.to_def_id())
-                        && let Some(member) = child.res.opt_def_id()
-                    {
-                        // The glob prefix and the selected member can both come
-                        // from macros. The child carries only the latter chain.
-                        let links = self.glob_route(child, member);
-                        self.api_reexport(
-                            id,
-                            format!("{module}::{}", child.ident.name),
-                            member,
-                            path.span,
-                            kind,
-                            route.iter().copied().chain(links),
-                        );
-                    }
-                }
-            }
-            _ => {}
         }
     }
 

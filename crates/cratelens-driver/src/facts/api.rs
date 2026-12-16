@@ -1,33 +1,12 @@
 use super::Collector;
-use super::bounds::{Bound, signature_types, written};
-use super::type_arguments::Input;
+use super::bounds::{input_types, signature_types, written};
 use crate::symbols::{api_kind, definition_path};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::{self as hir, HirId, ItemKind};
 use rustc_span::Span;
 
-impl super::Reference {
-    // Only the selected use leaves can keep their producers reachable.
-    pub(super) fn import_route(
-        &mut self,
-        tcx: rustc_middle::ty::TyCtxt<'_>,
-        route: impl Iterator<Item = LocalDefId>,
-    ) {
-        self.route = route
-            .filter(|&def| tcx.def_kind(def) == DefKind::Use)
-            .map(|def| {
-                tcx.local_def_id_to_hir_id(def)
-                    .owner
-                    .def_id
-                    .local_def_index
-                    .as_u32()
-            })
-            .collect();
-        self.route.sort_unstable();
-        self.route.dedup();
-    }
-}
+use std::collections::HashSet;
 
 impl<'tcx> Collector<'_, 'tcx> {
     fn public_name(&self, definition: LocalDefId) -> String {
@@ -58,6 +37,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         if let Some(hit) = self.references.get_mut(len) {
             // Keep source_index bound to the actual declaration.
             hit.source = source.to_owned();
+            hit.uncertain_parameter = self.parameters.get(&id) == Some(&None);
             // A restricted trait in a return signature is not callable
             // downstream. Its bounds can still flow through a subtrait.
             hit.restricted_trait = self.tcx.def_kind(def) == DefKind::Trait
@@ -67,60 +47,6 @@ impl<'tcx> Collector<'_, 'tcx> {
             // An associated item's display name, in contrast, omits impl arguments.
             if self.tcx.def_kind(id.owner) == DefKind::Use {
                 hit.source_key = crate::identity::Identity::Plain;
-            }
-        }
-    }
-
-    fn api_type(
-        &mut self,
-        id: HirId,
-        source: &str,
-        input: Input<'tcx>,
-        span: Span,
-        kind: &'static str,
-    ) {
-        let mut targets = Vec::new();
-        let mut uses = Vec::new();
-        if let Err(reason) = signature_types(
-            self.tcx,
-            input,
-            kind == "usage_signature",
-            &self.pointers,
-            &mut targets,
-            &mut uses,
-        ) {
-            self.api_gap
-                .get_or_insert_with(|| format!("{source}: {reason}"));
-        }
-        if !uses.is_empty()
-            && kind != "usage_signature"
-            && let Some((file, line, column)) = self
-                .paths
-                .location(self.tcx.sess.source_map(), span.source_callsite())
-        {
-            for usage in uses {
-                let mut key = format!(
-                    "{source} at {file}:{line}:{column} through {} argument {}",
-                    definition_path(self.tcx, usage.owner),
-                    usage.parameter
-                );
-                if let Some(site) = usage.argument
-                    && let Some((path, row, col)) =
-                        self.paths.location(self.tcx.sess.source_map(), site)
-                {
-                    key.push_str(&format!(" at {path}:{row}:{col}"));
-                }
-                self.default_inputs
-                    .entry(key)
-                    .or_default()
-                    .push((usage.slot, usage.counted));
-            }
-        }
-        for (target, slot) in targets {
-            let index = self.references.len();
-            self.api_record(id, source, target, span, kind);
-            if let Some(reference) = self.references.get_mut(index) {
-                reference.occurrence.0 = slot;
             }
         }
     }
@@ -140,22 +66,14 @@ impl<'tcx> Collector<'_, 'tcx> {
             .skip_norm_wip()
             .skip_binder();
         for (ty, parameter) in signature.inputs().iter().zip(sig.decl.inputs) {
-            self.api_type(
-                parameter.hir_id,
-                &source,
-                Input::new(*ty, Some(parameter)),
-                parameter.span,
-                kind,
-            );
+            for target in input_types(self.tcx, definition, *ty) {
+                self.api_record(parameter.hir_id, &source, target, parameter.span, kind);
+            }
         }
         if let hir::FnRetTy::Return(output) = sig.decl.output {
-            self.api_type(
-                id,
-                &source,
-                Input::new(signature.output(), Some(output)),
-                output.span,
-                kind,
-            );
+            for target in signature_types(self.tcx, signature.output()) {
+                self.api_record(id, &source, target, output.span, kind);
+            }
         }
     }
 
@@ -165,17 +83,10 @@ impl<'tcx> Collector<'_, 'tcx> {
             .type_of(definition)
             .instantiate_identity()
             .skip_norm_wip();
-        let syntax = match self.tcx.hir_node(id) {
-            hir::Node::Field(field) => Some(field.ty),
-            node => node.ty(),
-        };
-        self.api_type(
-            id,
-            &self.public_name(definition),
-            Input::new(ty, syntax),
-            span,
-            kind,
-        );
+        let source = self.public_name(definition);
+        for target in signature_types(self.tcx, ty) {
+            self.api_record(id, &source, target, span, kind);
+        }
     }
 
     fn api_bounds(&mut self, id: HirId, kind: &'static str) {
@@ -187,22 +98,20 @@ impl<'tcx> Collector<'_, 'tcx> {
                     default: Some(ty), ..
                 } = param.kind
                 {
-                    // Keep the parameter's template when the caller supplied the type.
-                    let ty_ref = rustc_hir_analysis::lower_ty(self.tcx, ty);
-                    self.api_type(
-                        param.hir_id,
-                        &source,
-                        Input::new(ty_ref, Some(ty)),
-                        ty.span,
-                        kind,
-                    );
+                    let ty_ref = self
+                        .tcx
+                        .type_of(param.def_id)
+                        .instantiate_identity()
+                        .skip_norm_wip();
+                    for target in signature_types(self.tcx, ty_ref) {
+                        self.api_record(param.hir_id, &source, target, ty.span, kind);
+                    }
                 }
             }
         }
-        for (span, bound) in written(self.tcx, def) {
-            match bound {
-                Bound::Type(input) => self.api_type(id, &source, input, span, kind),
-                Bound::Trait(target) => self.api_record(id, &source, target, span, kind),
+        for (span, targets) in written(self.tcx, def) {
+            for target in targets {
+                self.api_record(id, &source, target, span, kind);
             }
         }
     }
@@ -238,7 +147,64 @@ impl<'tcx> Collector<'_, 'tcx> {
         }
     }
 
-    pub(super) fn api_reexport(
+    pub(super) fn api_import(
+        &mut self,
+        import: &crate::compiler::Import<'tcx>,
+        target: DefId,
+        route: &HashSet<LocalDefId>,
+    ) {
+        let &crate::compiler::Import {
+            id,
+            def,
+            path,
+            alias,
+            ..
+        } = import;
+        let Some(kind) = api_kind(self.tcx, def) else {
+            return;
+        };
+        // An export can be a private intermediate hop to a different
+        // public alias. Only a public destination exposes this leaf.
+        let destination = self.tcx.parent_module(id).to_local_def_id();
+        if !self.tcx.effective_visibilities(()).is_exported(destination) {
+            return;
+        }
+        let module = definition_path(self.tcx, destination.to_def_id());
+        match alias {
+            Some(name) => self.api_reexport(
+                id,
+                format!("{module}::{}", name.name),
+                target,
+                name.span,
+                kind,
+                route.iter().copied(),
+            ),
+            None if matches!(self.tcx.def_kind(target), DefKind::Mod | DefKind::Enum) => {
+                for child in self.tcx.module_children_local(destination) {
+                    if child.vis.is_public()
+                        && crate::compiler::direct(child).and_then(|link| link.id())
+                            == Some(def.to_def_id())
+                        && let Some(member) = child.res.opt_def_id()
+                    {
+                        // The glob prefix and the selected member can both come
+                        // from macros. The child carries only the latter chain.
+                        let links = self.glob_route(child, member);
+                        self.api_reexport(
+                            id,
+                            format!("{module}::{}", child.ident.name),
+                            member,
+                            path.span,
+                            kind,
+                            route.iter().copied().chain(links),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn api_reexport(
         &mut self,
         id: HirId,
         source: String,
@@ -267,21 +233,16 @@ impl<'tcx> Collector<'_, 'tcx> {
             | DefKind::Enum
             | DefKind::Trait
             | DefKind::ForeignTy => self.api_record(id, &source, target, span, kind),
-            DefKind::TyAlias => self.api_type(
-                id,
-                &source,
-                Input::new(
-                    self.tcx
-                        .type_of(target)
-                        .instantiate_identity()
-                        .skip_norm_wip(),
-                    target
-                        .as_local()
-                        .and_then(|d| self.tcx.hir_node_by_def_id(d).ty()),
-                ),
-                span,
-                kind,
-            ),
+            DefKind::TyAlias => {
+                let ty = self
+                    .tcx
+                    .type_of(target)
+                    .instantiate_identity()
+                    .skip_norm_wip();
+                for symbol in signature_types(self.tcx, ty) {
+                    self.api_record(id, &source, symbol, span, kind);
+                }
+            }
             _ => {}
         }
     }

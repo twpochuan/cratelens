@@ -34,18 +34,6 @@ pub(crate) fn conditional(attrs: &[hir::Attribute]) -> bool {
     cfg_attr(attrs) || hir::find_attr!(attrs, CfgTrace(..))
 }
 
-pub(crate) fn substitute<'tcx, T: ty::TypeFoldable<TyCtxt<'tcx>>>(
-    tcx: TyCtxt<'tcx>,
-    value: T,
-    args: ty::GenericArgsRef<'tcx>,
-) -> T {
-    #[cfg(rustc_100)]
-    let binder = ty::EarlyBinder::bind(tcx, value);
-    #[cfg(not(rustc_100))]
-    let binder = ty::EarlyBinder::bind(value);
-    binder.instantiate(tcx, args).skip_norm_wip()
-}
-
 pub(crate) fn alias_id(kind: ty::AliasTyKind<'_>) -> DefId {
     match kind {
         ty::AliasTyKind::Projection { def_id }
@@ -236,6 +224,72 @@ pub(crate) fn path_root(
     }
     segments.drain(..start + count - 1);
     Some(module.to_def_id())
+}
+
+// A bare macro_rules name in textual scope takes precedence over
+// an import of the same macro. Compare the definition with the item
+// that enters its module, even when the call lives in another file.
+pub(crate) fn textual_macro(tcx: TyCtxt<'_>, id: HirId, name: Symbol, target: DefId) -> bool {
+    if !target.is_local() || tcx.opt_item_name(target) != Some(name) {
+        return false;
+    }
+    let mut anchor = target;
+    while let Some(parent) = tcx.opt_parent(anchor) {
+        let mut child = id.owner.to_def_id();
+        while let Some(scope) = tcx.opt_parent(child) {
+            if scope == parent {
+                return tcx.def_span(anchor).source_callsite().lo()
+                    < tcx.def_span(child).source_callsite().lo();
+            }
+            child = scope;
+        }
+        // Only #[macro_use] extends textual scope past a module.
+        if tcx.def_kind(parent) != DefKind::Mod
+            || !rustc_hir::find_attr!(tcx, parent, MacroUse { .. })
+        {
+            break;
+        }
+        anchor = parent;
+    }
+    false
+}
+
+// Macro invocations do not leave a HIR path. On a qualified local
+// path require a module at each prefix and the exact resolved leaf.
+pub(crate) fn macro_bindings<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    id: HirId,
+    path: Symbol,
+    target: DefId,
+) -> Option<Vec<&'tcx ModChild>> {
+    let mut module = tcx.parent_module(id).to_local_def_id();
+    let mut links = Vec::new();
+    let mut parts = path.as_str().split("::").peekable();
+    while let Some(name) = parts.next() {
+        match name {
+            "crate" => module = hir::def_id::CRATE_DEF_ID,
+            "self" => (),
+            "super" => module = tcx.parent_module_from_def_id(module).to_local_def_id(),
+            _ => {
+                let leaf = parts.peek().is_none();
+                let child = tcx.module_children_local(module).iter().find(|c| {
+                    c.ident.name.as_str() == name
+                        && c.res.opt_def_id().is_some_and(|d| {
+                            if leaf {
+                                d == target
+                            } else {
+                                tcx.def_kind(d) == DefKind::Mod
+                            }
+                        })
+                })?;
+                links.push(child);
+                if !leaf {
+                    module = child.res.opt_def_id()?.as_local()?;
+                }
+            }
+        }
+    }
+    Some(links)
 }
 
 // A rename only describes the first hop. Each producer supplies the

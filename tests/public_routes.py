@@ -71,7 +71,9 @@ pub fn verify() {
     pairs = [(r["paths"]["source"].split("::")[-1], r["paths"]["target"]) for r in findings]
     both = ["direct", "inherited", "opaque", "argument", "one", "two", "two", "projected",
             "outlives", "inherited_lifetime"]
-    blocked = ["Sub", "plain", "separate", "separate", "lifetime", "mixed",
+    # F: Sub exposes the fixed Family input. Each written where
+    # subject such as F::Pick<Input> is a separate public position.
+    blocked = ["Sub", "one", "two", "projected", "plain", "separate", "separate", "lifetime", "mixed",
                "expanded", "expanded", "sized", "empty"]
     assert sorted(pairs) == sorted([(name, "demo::Blocked") for name in both + blocked]
                                    + [(name, "demo::Input") for name in both]), pairs
@@ -159,10 +161,10 @@ pub fn higher<T>() where for<'a> &'a T: Family<&'a Blocked,Out=Input> {}
         "explicit": ["Blocked", "Blocked"], "defaulted": ["Input"],
         "same_default": ["Input", "Input"], "Has": ["Input"], "Wrapped": ["Wrapper"], "Project": ["Wrapper"],
         "nested": ["Blocked", "Wrapper"], "projected": ["Blocked", "Wrapper"],
-        "pair": ["Input", "Input"], "both": ["Input", "Input"], "callback": ["Input", "Input", "Input"],
+        "pair": ["Input"], "both": ["Input"], "callback": ["Input"],
         "repeated": ["Input", "Blocked", "Both"], "reverse": ["Input", "Blocked", "Both"],
         "forward": ["Input", "Blocked"], "backward": ["Input", "Blocked"], "higher": ["Input", "Blocked"],
-        "tuple": ["Input", "Input"],
+        "tuple": ["Input"],
         "many": ["Input", "Blocked", "Input"], "assign": ["Input", "Blocked", "Input", "Both", "Both", "Both"],
     }
     assert sorted(pairs) == sorted((n, t) for n, targets in expected.items() for t in targets), pairs

@@ -58,6 +58,12 @@ impl BoundaryPolicy {
                         && (r.kind == "api" || rule.include_doc_hidden)
                         && target(&rule.forbid_types, r)
                     {
+                        if r.uncertain_parameter {
+                            result.gaps.push(format!(
+                                "driver_io_error: {}: cannot match expanded parameters at {}:{}:{} to the public signature. Spell out the parameters and recheck",
+                                rule.id, r.file, r.line, r.column
+                            ));
+                        }
                         result.findings.push(r.hit(&rule.id, &rule.reason));
                     }
                 }

@@ -2,55 +2,6 @@ use crate::judge::{Identity, Reference};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-// One supplied type covers the first forwarded position. The position
-// can differ across Cargo units. Compare the maximum multiplicity at
-// each position before and after that deduction. Never add a guessed
-// count to a waiver, even when the total number of inputs is known.
-#[derive(Default)]
-pub(super) struct Defaults(BTreeMap<String, Positions>);
-
-#[derive(Default)]
-struct Positions {
-    arguments: usize,
-    slots: BTreeMap<u64, (usize, usize)>,
-}
-
-impl Defaults {
-    pub(super) fn observe(&mut self, unit: String, inputs: BTreeMap<String, Vec<(u64, bool)>>) {
-        for (site, uses) in inputs {
-            let group = self.0.entry(format!("{unit}: {site}")).or_default();
-            let supplied = uses.iter().filter(|(_, counted)| !counted).count();
-            group.arguments = group.arguments.max(supplied);
-            let mut local = BTreeMap::new();
-            for (position, counted) in uses {
-                let (total, extra) = local.entry(position).or_insert((0, 0));
-                *total += 1;
-                *extra += usize::from(counted);
-            }
-            let slots = &mut group.slots;
-            for (position, (total, extra)) in local {
-                let (all, paid) = slots.entry(position).or_default();
-                *all = (*all).max(total);
-                *paid = (*paid).max(extra);
-            }
-        }
-    }
-
-    pub(super) fn check(self, gaps: &mut Vec<String>) {
-        for (site, group) in self.0 {
-            if group
-                .slots
-                .values()
-                .map(|(total, extra)| total - extra)
-                .sum::<usize>()
-                != group.arguments
-            {
-                gaps.push(format!("driver_io_error: conflicting callback parameters across builds for {site}. Exact counts are unavailable. Spell out the callback type and recheck"));
-            }
-        }
-    }
-}
-
 // A test harness can add a namesake before or after a shared producer.
 // Reconcile only compiler-identified macros in the same Cargo target.
 // Source and template locations still separate the actual declarations.

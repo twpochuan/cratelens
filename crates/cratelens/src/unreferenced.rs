@@ -99,22 +99,7 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
     let mut exports = Vec::new();
     let mut declarations = BTreeMap::new();
     let selected = refs.iter().filter(|r| rule.include_tests || !r.test_unit);
-    let mut workspace_units = BTreeSet::new();
-    let mut producers = BTreeMap::new();
-    for r in selected.clone() {
-        workspace_units.insert(r.unit.as_str());
-        // Follow the producers of a generated private module without
-        // making unrelated members or imports reachable.
-        if r.categories.1 == "mod"
-            && let Some(d) = &r.usage
-            && !d.generated_by.is_empty()
-        {
-            producers.insert(
-                (r.target_unit.as_str(), r.target_index),
-                d.generated_by.as_slice(),
-            );
-        }
-    }
+    let workspace_units: BTreeSet<_> = selected.clone().map(|r| r.unit.as_str()).collect();
     for r in selected {
         let target = (r.target_unit.as_str(), r.target_index);
         let source = (r.unit.as_str(), r.source_index);
@@ -159,11 +144,7 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
                     exposed.entry(target).or_default().insert((unit, *name));
                 }
             }
-            let enclosing = producers
-                .get(&(source.0, r.module_index))
-                .copied()
-                .unwrap_or_default();
-            for (unit, index) in d.generated_by.iter().chain(enclosing) {
+            for (unit, index) in &d.generated_by {
                 graph.entry(target).or_default().insert((unit, *index));
             }
             if let Some(method) = &d.derived_in {

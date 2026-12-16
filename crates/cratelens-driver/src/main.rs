@@ -161,10 +161,11 @@ fn main() -> ExitCode {
         }
         [flag] if flag == "--identity" => {
             println!(
-                "{} {} {} facts-v7",
+                "{} {} {} {}",
                 env!("CRATELENS_RUSTC_COMMIT"),
                 env!("CRATELENS_RUSTC_HOST"),
-                env!("CARGO_PKG_VERSION")
+                env!("CARGO_PKG_VERSION"),
+                include_str!("../../facts-version.txt").trim()
             );
             ExitCode::SUCCESS
         }

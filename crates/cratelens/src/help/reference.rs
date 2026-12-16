@@ -63,30 +63,20 @@ include_doc_hidden = true
 Use the Rust crate name and one or more type selectors. Publicly reachable
 signatures such as Result<(), std::io::Error>, public fields, variants,
 aliases, re-exports, item bounds and associated types can expose a type.
-A written subject counts once even with several bounds. Defaults
-and lifetime constraints can expose a type. Callback inputs and
-results count separately, including opaque returns, trait objects
-and function pointers. A tuple is one input, but each callback in
-it has its own inputs and result. In dyn Pair<T, U=T>, writing both
-arguments counts T twice when U is also T. Omitting U counts T once.
-Two associated types on one bound share their parent trait inputs.
-Each distinct result counts separately. Inherited callbacks count each
-supplied type and each additional input that receives the same argument.
-For example, One<T>: Fn(T, u8) exposes T once through dyn One<T>.
-Two<T>: Fn(T, T) exposes it twice. Fn((T, T)) has one tuple input.
-A forwarded default wrapper counts where it is used. With
-C<T,U=T,V=fn(T,U)>, C<Input> exposes Input at two callback parameters.
-Ambiguous argument counts can sometimes be resolved by expanding
-aliases locally or separating parameters. Overlapping inherited inputs or
-missing syntax can still prevent exact counts. Build-specific function
-pointer parameters count separately. If a forwarded default cannot
-be matched across builds, spell out the callback type and recheck.
-Simplify aliases that expand past 4096 nested inputs and results or
-exhaust the source traversal budget. These gaps make the scan
-INCOMPLETE, even for other rules. Rerun before drafting waivers.
-Bounds written only on an enclosing impl are not yet checked.
-Async and opaque results expose their public constraints. A private
-helper may use it internally. Map it to an application error before return.
+Count a forbidden type once per public position. For example,
+a parameter of type &dyn Pair<Input, Input> exposes Input once,
+just like &dyn Pair<Input> when the second argument defaults to
+the first. A callback inside that parameter still shares the same
+position. A second parameter or a result exposing Input adds one.
+A different forbidden type has its own count.
+
+A written trait bound, generic default or where-clause subject is
+a separate position. The bounds of impl Trait belong to the parameter
+or result. Async and opaque results expose the caller-visible types.
+For example, impl Rows exposes Row if Rows requires Iterator<Item = Row>.
+Private storage, function bodies and bounds written only on an
+enclosing impl are outside this rule. If a generated parameter
+cannot be located, spell out the parameters and recheck.
 Set the required include_doc_hidden flag to false to skip #[doc(hidden)]
 public items.
 

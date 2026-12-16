@@ -16,7 +16,6 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 pub(super) struct Templates {
     definitions: HashMap<DefId, Template>,
     pub(super) parameters: Vec<(ast::NodeId, Vec<Span>)>,
-    pub(super) pointers: HashMap<Span, Vec<Span>>,
     pub(super) groups: HashMap<Span, Groups>,
     pub(super) annotated: HashMap<BytePos, Span>,
 }
@@ -291,25 +290,6 @@ impl<'a> visit::Visitor<'a> for Templates {
             }
         }
         visit::walk_fn(self, fk);
-    }
-
-    fn visit_ty(&mut self, ty: &'a ast::Ty) {
-        // Fn pointer parameters lose their attributes during lowering.
-        // An interpolated type alone cannot identify its position.
-        if let ast::TyKind::FnPtr(ptr) = &ty.kind {
-            let decl = &ptr.decl;
-            let inputs = &decl.inputs[..decl.inputs.len() - usize::from(decl.c_variadic())];
-            let spans: Vec<_> = inputs.iter().map(|p| p.span).collect();
-            self.pointers
-                .entry(ty.span.with_parent(None))
-                .and_modify(|prior| {
-                    if *prior != spans {
-                        prior.clear();
-                    }
-                })
-                .or_insert(spans);
-        }
-        visit::walk_ty(self, ty);
     }
 
     fn visit_local(&mut self, local: &'a ast::Local) {

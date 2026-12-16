@@ -3,32 +3,37 @@ use crate::compiler::{self, Reexport};
 use crate::symbols::definition_path;
 use rustc_hir::def::{DefKind, Namespace, Res};
 use rustc_hir::def_id::{DefId, LocalDefId};
-use rustc_hir::{self as hir, ExprKind, HirId, ItemKind, Node};
-use rustc_span::{Span, Symbol, kw};
+use rustc_hir::{self as hir, HirId, ItemKind, Node};
+use rustc_span::{Symbol, kw};
 use std::collections::HashSet;
 
 impl<'tcx> Collector<'_, 'tcx> {
-    pub(super) fn record_resolved(
+    // The expansion stores the spelling chosen by rustc. Follow only
+    // bindings that lead to its resolved macro, never another alias of it.
+    pub(super) fn macro_route(
         &mut self,
         id: HirId,
-        mut target: DefId,
-        span: Span,
-        mut kind: &'static str,
-        mut via: Vec<String>,
-    ) {
-        if let Node::Expr(expr) = self.tcx.hir_node(id)
-            && let Node::Expr(parent) = self.tcx.parent_hir_node(id)
-            && let ExprKind::Call(callee, _) = parent.kind
-            && callee.hir_id == id
-            && let Some(types) = self.types(id)
-            && let Some((declared, args)) = crate::compiler::function(types.expr_ty(expr))
-        {
-            kind = "call";
-            via.push(definition_path(self.tcx, self.nominal(target)));
-            via.push(definition_path(self.tcx, self.nominal(declared)));
-            target = args.map_or(declared, |args| self.dispatch(id, declared, args));
+        path: Symbol,
+        target: DefId,
+    ) -> HashSet<LocalDefId> {
+        let mut seen = HashSet::new();
+        let mut imports = Vec::new();
+        if path.as_str().contains("::") {
+            let Some(bindings) = compiler::macro_bindings(self.tcx, id, path, target) else {
+                return seen;
+            };
+            for binding in bindings {
+                self.follow(binding, "", &mut imports, &mut Vec::new());
+            }
+        } else if !compiler::textual_macro(self.tcx, id, path, target) {
+            imports.extend(
+                self.import_chain(id, path, target)
+                    .into_iter()
+                    .map(|leaf| (leaf, path, target, String::new())),
+            );
         }
-        self.record(id, target, span, kind, via);
+        self.trace_imports(imports, &mut seen, &mut Vec::new(), &mut Vec::new());
+        seen
     }
 
     fn import_chain(&mut self, scope: HirId, name: Symbol, target: DefId) -> Vec<LocalDefId> {

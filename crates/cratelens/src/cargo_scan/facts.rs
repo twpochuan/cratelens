@@ -229,7 +229,6 @@ pub(super) fn reconcile(
     let mut inputs = BTreeMap::<String, BTreeSet<PathBuf>>::new();
     let mut observations = Vec::new();
     let mut ambiguous = BTreeMap::<u64, String>::new();
-    let mut defaults = super::occurrences::Defaults::default();
     for artifact in &build.artifacts {
         let Some(package) = packages.get(&artifact.package_id) else {
             continue;
@@ -292,9 +291,6 @@ pub(super) fn reconcile(
                     .entry(label.clone())
                     .or_default()
                     .insert(unit.cfg_digest);
-                if let Some(gap) = unit.api_gap {
-                    scan.gaps.push(format!("driver_io_error: {label}: {gap}"));
-                }
                 if unit.unattributed_references != 0 {
                     let example = unit
                         .unmatched_macro
@@ -310,9 +306,6 @@ pub(super) fn reconcile(
                     ));
                 }
                 if normalized && unit.refs.iter().all(valid_reference) {
-                    if !unit.default_inputs.is_empty() {
-                        defaults.observe(scope(&package.name, artifact), unit.default_inputs);
-                    }
                     for template in unit.ambiguous_templates {
                         let name = ambiguous.entry(template).or_default();
                         if name.is_empty() || label < *name {
@@ -351,7 +344,6 @@ pub(super) fn reconcile(
         }
         scan.units.push(label);
     }
-    defaults.check(&mut scan.gaps);
     let exact = dependencies(&build.artifacts, &inputs, &mut owners);
     for r in &mut scan.refs {
         // Losing the package identity must not erase a shadowed

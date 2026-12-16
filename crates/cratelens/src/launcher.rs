@@ -86,10 +86,11 @@ impl Toolchain {
             "load matching cratelens-driver",
         )?;
         let expected = format!(
-            "{} {} {} facts-v7",
+            "{} {} {} {}",
             self.commit,
             self.host,
-            env!("CARGO_PKG_VERSION")
+            env!("CARGO_PKG_VERSION"),
+            include_str!("../../facts-version.txt").trim()
         );
         if identity != expected {
             let recovery = if identity

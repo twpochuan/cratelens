@@ -12,6 +12,8 @@ pub(crate) struct Declaration {
     pub derived_in: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub written_in: Option<(u32, String)>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub written_macro: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub generated_by: Vec<(String, u32)>,
     pub exposed_by: Option<u32>,
@@ -166,55 +168,29 @@ pub(crate) fn declaration(tcx: TyCtxt<'_>, id: DefId) -> Option<Declaration> {
                 && tcx.def_span(parent).ctxt().outer_expn() == span.ctxt().outer_expn()
         })
     };
-    // A macro can generate several siblings. Each reachable declaration
-    // uses its producer, including names supplied at the invocation.
+    // Whole items supplied by the caller can retain root spans. rustc
+    // still records the expansion that created each definition.
     let node = tcx.local_def_id_to_hir_id(local);
-    let mut generated_by = Vec::new();
-    let add = |span: rustc_span::Span, producers: &mut Vec<_>| {
-        for issuer in span.macro_backtrace().filter_map(|exp| exp.macro_def_id) {
-            let producer = symbol(issuer);
-            if !producers.contains(&producer) {
-                producers.push(producer);
-            }
-        }
+    let written = !span.from_expansion() && !tcx.hir_span_with_body(node).from_expansion();
+    let written_in = if written && (candidate || kind == DefKind::Mod) {
+        written_parent(tcx, id)
+            .zip(tcx.opt_item_name(id))
+            .map(|(parent, name)| (parent.index.as_u32(), name.to_string()))
+    } else {
+        None
     };
-    if candidate || matches!(kind, DefKind::Use | DefKind::Mod) {
-        add(span, &mut generated_by);
-        add(tcx.hir_span_with_body(node), &mut generated_by);
-    }
-    // A written local item's position is useful within this checkout.
-    // The compiler's block ordinals cannot identify it across edits.
-    let written_in =
-        if (candidate || kind == DefKind::Mod) && !span.from_expansion() && generated_by.is_empty()
-        {
-            written_parent(tcx, id)
-                .zip(tcx.opt_item_name(id))
-                .map(|(parent, name)| (parent.index.as_u32(), name.to_string()))
-        } else {
-            None
-        };
-    // A macro can insert a whole caller-supplied item. Keep the
-    // enclosing producer separate from the item's written identity.
-    if let Some(parent) = tcx.opt_parent(id)
-        && matches!(tcx.def_kind(parent), DefKind::Impl { .. } | DefKind::Trait)
-        && let Some(local) = parent.as_local()
-    {
-        add(
-            tcx.hir_span_with_body(tcx.local_def_id_to_hir_id(local)),
-            &mut generated_by,
-        );
-    }
-    if kind == DefKind::Mod {
-        for (_, parent) in tcx.hir_parent_iter(node) {
-            if let rustc_hir::Node::Item(item) = parent
-                && matches!(item.kind, rustc_hir::ItemKind::Mod(..))
-            {
-                add(item.span, &mut generated_by);
-            }
+    let mut generated_by = Vec::new();
+    let mut id = tcx.expn_that_defined(id);
+    while id != rustc_span::ExpnId::root() {
+        let expansion = id.expn_data();
+        if let Some(issuer) = expansion.macro_def_id {
+            generated_by.push(symbol(issuer));
         }
+        id = expansion.parent;
     }
     Some(Declaration {
         written_in,
+        written_macro: written && matches!(kind, DefKind::Macro(..)),
         generated_by,
         candidate,
         derived_in: derived_in.map(|parent| parent.index.as_u32()),

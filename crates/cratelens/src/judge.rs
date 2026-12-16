@@ -15,6 +15,8 @@ pub(crate) struct Declaration {
     pub derived_in: Option<u32>,
     pub written_in: Option<(u32, String)>,
     #[serde(default)]
+    pub written_macro: bool,
+    #[serde(default)]
     pub generated_by: Vec<(String, u32)>,
     pub exposed_by: Option<u32>,
     pub owner_type: Option<(String, u32)>,
@@ -106,6 +108,8 @@ pub(crate) struct Reference {
     pub usage: Option<Declaration>,
     #[serde(default)]
     pub restricted_trait: bool,
+    #[serde(default)]
+    pub uncertain_parameter: bool,
     pub categories: (String, String),
     pub source_index: u32,
     pub target_index: u32,
@@ -171,7 +175,7 @@ impl Reference {
             && self
                 .usage
                 .as_ref()
-                .is_some_and(|d| d.written_in.is_none() && d.generated_by.is_empty())
+                .is_some_and(|d| d.written_in.is_none() && d.written_macro)
     }
 
     pub(crate) fn scan_name(&self) -> ScanName {

@@ -160,6 +160,7 @@ fn an_exact_macro_root_follows_the_same_site_and_its_edges() {
     let producer = |unit, raw, line| {
         let mut r = declaration(unit, raw, false);
         r.categories.1 = "macro".into();
+        r.usage.as_mut().unwrap().written_macro = true;
         r.target_key = Identity::Shadowed(name.into());
         r.line = line;
         r
@@ -180,6 +181,19 @@ fn an_exact_macro_root_follows_the_same_site_and_its_edges() {
     let dead = run.findings(&rule, &global);
     assert_eq!(dead.len(), 1);
     assert_eq!(dead[0].location.as_ref().unwrap().line, 1);
+
+    // A generated namesake at that line cannot anchor the written site.
+    let mut generated = refs.clone();
+    generated
+        .last_mut()
+        .unwrap()
+        .usage
+        .as_mut()
+        .unwrap()
+        .written_macro = false;
+    let mut run = observe(&rule, &generated);
+    let gaps = Observation::reconcile([&mut run].into_iter(), &rule.id, &global);
+    assert_eq!(gaps.len(), 1);
 
     // A different scenario can prove the declaration, but its build
     // alone cannot establish the conditional dependency in the first.

@@ -15,7 +15,7 @@ pub(crate) struct Expansions {
     roots: BTreeMap<BytePos, Span>,
     nested: HashMap<SyntaxContext, Vec<Span>>,
     matched: HashMap<HirId, Option<u64>>,
-    pub(super) templates: Templates,
+    templates: Templates,
     parameters: HashMap<LocalDefId, Vec<Span>>,
 }
 
@@ -36,16 +36,17 @@ impl Expansions {
     // Both the name and type may be interpolated. Only the expanded
     // parameter itself reliably identifies the original template.
     // Pair the surviving inputs within this owner and compilation.
-    pub(crate) fn parameters(&mut self, tcx: TyCtxt<'_>) -> Option<HashMap<HirId, Span>> {
+    pub(crate) fn parameters(&mut self, tcx: TyCtxt<'_>) -> HashMap<HirId, Option<Span>> {
         let mut result = HashMap::new();
         for (def, spans) in self.parameters.drain() {
-            let decl = tcx.hir_node_by_def_id(def).fn_decl()?;
-            if decl.inputs.len() != spans.len() {
-                return None;
+            if let Some(decl) = tcx.hir_node_by_def_id(def).fn_decl() {
+                let matched = decl.inputs.len() == spans.len();
+                for (index, ty) in decl.inputs.iter().enumerate() {
+                    result.insert(ty.hir_id, matched.then(|| spans[index]));
+                }
             }
-            result.extend(decl.inputs.iter().map(|ty| ty.hir_id).zip(spans));
         }
-        Some(result)
+        result
     }
 
     pub(crate) fn guards(&mut self, spans: HashMap<BytePos, Span>) {

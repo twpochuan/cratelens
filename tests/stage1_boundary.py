@@ -49,6 +49,8 @@ def proxy(role, args):
         field = os.environ["BOUNDARY_WRONG_ID"]
         if field == "legacy":
             actual = actual[:2]
+        elif field == "protocol":
+            actual[3] = "facts-v7"
         else:
             actual[("commit", "host", "version", "protocol").index(field)] = "intentionally-different-" + field
         print(*actual)
@@ -69,10 +71,18 @@ def proxy(role, args):
         if status == 0:
             assert originals and all(path.stat().st_size for path in originals), originals
             for path in originals:
+                destination = published / path.relative_to(private)
+                destination.parent.mkdir(parents=True, exist_ok=True)
                 if mode == "truncate":
-                    destination = published / path.relative_to(private)
-                    destination.parent.mkdir(parents=True, exist_ok=True)
                     destination.write_bytes(b"{")
+                elif mode in ("position", "test-position"):
+                    unit = json.loads(path.read_bytes())
+                    hits = [r for r in unit["refs"] if r["kind"] == "api_hidden"]
+                    assert len(hits) == 1
+                    # Only one unit lacks a reliable position. The type set is complete.
+                    if unit["test"] == (mode == "test-position"):
+                        hits[0]["uncertain_parameter"] = True
+                    destination.write_text(json.dumps(unit), encoding="utf-8")
             event(role="fact-gap", mode=mode, originals=len(originals))
         return status
 
@@ -202,6 +212,36 @@ def selection(cli, workspace, env, log, host, generic, member):
     records(log)
 
 
+def position_control(cli, workspace, env, flags):
+    from review_waivers import reviewed
+
+    source = workspace / "withheld/src/lib.rs"
+    policy = workspace / "cratelens.toml"
+    original = policy.read_text()
+    source.write_text("pub struct Input; #[doc(hidden)] pub fn sample(_: Input) {}")
+    api = ('[[rules.public_api_forbid]]\nid="api"\ncrate="withheld"\n'
+           'forbid_types=["withheld::Input"]\ninclude_doc_hidden=true\n')
+    forced = {**env, "BOUNDARY_FACT_GAP": "position"}
+    assert_trusted_finding(check(cli, workspace, forced, 1, *flags))
+    policy.write_text(original + api.replace("true", "false"))
+    assert_trusted_finding(check(cli, workspace, forced, 1, *flags))
+    policy.write_text(original + api)
+    mixed = check(cli, workspace, forced, 2, *flags)
+    assert_trusted_finding(mixed)
+    assert "driver_io_error" in mixed and "expanded parameters" in mixed, mixed
+    policy.write_text("version=1\n" + api)
+    policy.write_text(reviewed(command([cli, "init"], workspace, env)))
+    check(cli, workspace, env, 0, "--strict-waivers")
+    for mode in ("position", "test-position"):
+        forced["BOUNDARY_FACT_GAP"] = mode
+        report = json.loads(command([cli, "check", "--strict-waivers", "--format", "json"], workspace, forced, 2))
+        row, = report["waiver_counts"]
+        assert (row["observed"], row["allowed"], row["open"]) == (1, 1, 0), row
+        assert report["verdict"] == "INCOMPLETE" and report["coverage"]["gaps"]
+    assert not command([cli, "init"], workspace, forced, 2)
+    policy.write_text(original)
+
+
 def run(cli: Path):
     cli = cli.resolve()
     env = os.environ.copy()
@@ -241,7 +281,8 @@ def run(cli: Path):
             diagnosis = subprocess.run([instrumented, "doctor"], cwd=workspace, env=mismatch,
                                        capture_output=True, text=True)
             assert diagnosis.returncode == 2 and "expected " in diagnosis.stderr, diagnosis
-            marker = "facts-v7" if field == "legacy" else "intentionally-different-" + field
+            protocol = (HERE.parent / "crates/facts-version.txt").read_text().strip()
+            marker = {"legacy": protocol, "protocol": "facts-v7"}.get(field, "intentionally-different-" + field)
             assert host in diagnosis.stderr and "got " in diagnosis.stderr and marker in diagnosis.stderr, diagnosis
             advice = "Select the compiler" if field in ("commit", "host") else "same archive"
             assert advice in diagnosis.stderr, diagnosis
@@ -254,6 +295,8 @@ def run(cli: Path):
         selection(instrumented, workspace, env, log, host, generic, member)
 
         flags = ("--profile", "release", "--features", "switch", "--target", host)
+        position_control(instrumented, workspace, env, flags)
+        records(log)
         for mode in ("withhold", "truncate"):
             shutil.rmtree(workspace / "target", ignore_errors=True)
             output = check(instrumented, workspace, {**env, "BOUNDARY_FACT_GAP": mode}, 2, *flags)

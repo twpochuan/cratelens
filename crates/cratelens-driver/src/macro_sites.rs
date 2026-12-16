@@ -113,7 +113,7 @@ pub(crate) fn occurrence_site(
     id: HirId,
     kind: &str,
     span: Span,
-    parameters: &HashMap<HirId, Span>,
+    parameters: &HashMap<HirId, Option<Span>>,
 ) -> Span {
     if matches!(kind, "api" | "api_hidden" | "usage_signature") {
         // An interpolated type can retain the caller's hygiene.
@@ -121,6 +121,7 @@ pub(crate) fn occurrence_site(
         let node = parameters
             .get(&id)
             .copied()
+            .flatten()
             .unwrap_or_else(|| tcx.hir_span_with_body(id));
         for site in [node, tcx.hir_span_with_body(owner)] {
             if call_chain(site)
@@ -172,7 +173,6 @@ pub(crate) fn template(
     id: HirId,
     mut span: Span,
     is_macro: bool,
-    slot: u64,
     sites: &mut Expansions,
     paths: &mut WorkspacePaths,
 ) -> Identity {
@@ -186,9 +186,6 @@ pub(crate) fn template(
     };
     let mut hash = DefaultHasher::new();
     let map = tcx.sess.source_map();
-    if slot != 0 {
-        slot.hash(&mut hash);
-    }
     while !span.ctxt().is_root() {
         hash_site(tcx, paths, span, &mut hash);
         span = span.ctxt().outer_expn_data().call_site;
@@ -258,30 +255,6 @@ pub(crate) fn template(
         direct,
         forwarded,
         conditional,
-    }
-}
-
-impl Expansions {
-    pub(crate) fn pointer_sites(
-        &mut self,
-        tcx: TyCtxt<'_>,
-        paths: &mut WorkspacePaths,
-    ) -> HashMap<Span, Vec<u64>> {
-        let mut result = HashMap::new();
-        for (pointer, spans) in self.templates.pointers.drain() {
-            let positions = spans
-                .into_iter()
-                .map(|param| {
-                    let mut hash = DefaultHasher::new();
-                    for site in call_chain(param) {
-                        hash_site(tcx, paths, site, &mut hash);
-                    }
-                    hash.finish()
-                })
-                .collect();
-            result.insert(pointer, positions);
-        }
-        result
     }
 }
 
