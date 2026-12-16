@@ -17,7 +17,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         target: DefId,
         call: rustc_span::Span,
         index: usize,
-    ) -> (Vec<u32>, Vec<u32>) {
+    ) -> (super::Route, super::Route) {
         let module = self.tcx.parent_module(id).to_local_def_id();
         let mut imports = Vec::new();
         let mut parts = path.as_str().splitn(2, "::");
@@ -131,7 +131,11 @@ impl<'tcx> Collector<'_, 'tcx> {
         format!("{:?}/{namespace:?}", self.tcx.def_path_hash(id))
     }
 
-    fn upstream_bindings(&self, child: &compiler::ModChild, tail: &str) -> Vec<(String, String)> {
+    pub(super) fn upstream_bindings(
+        &self,
+        child: &compiler::ModChild,
+        tail: &str,
+    ) -> Vec<(String, String)> {
         let mut links = Vec::new();
         let name = child.ident.name;
         let ns = child.res.ns();

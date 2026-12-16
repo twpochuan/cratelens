@@ -72,11 +72,17 @@ def consumers(top, check):
     subprocess.run(["cargo", "check", "--offline", "--quiet", "--target-dir", top / "build"],
                    cwd=other, check=True)
     assert check(ws, 1)["findings"] == report["findings"]
+    policy.write_text(GATE + 'include_tests=false\n[[rules.public_api_forbid]]\nid="fields"\n'
+                      'crate="example"\ninclude_doc_hidden=true\nforbid_types=["example::hidden::Nested"]\n')
+    report = check(ws, 1)
+    assert any(f["rule"] == "fields" and f["paths"]["source"].endswith("Holder::data")
+               for f in report["findings"]), report["findings"]
     code.write_text(PUBLIC.replace("pub data:", "data:").replace(
         "pub fn holder() -> hidden::Holder { hidden::Holder { data: hidden::Nested } }",
         "pub fn holder() -> hidden::Holder { hidden::new() }").replace(
         "mod hidden {", "mod hidden { pub fn new() -> Holder { Holder { data: Nested } }"))
     report = check(ws, 1)
+    assert not any(f["rule"] == "fields" for f in report["findings"]), report["findings"]
     assert any(f["paths"]["source"].endswith("::read") for f in report["findings"]), report
 
 

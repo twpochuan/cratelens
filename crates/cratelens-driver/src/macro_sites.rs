@@ -125,7 +125,7 @@ pub(crate) fn occurrence_site(
     span: Span,
     parameters: &HashMap<HirId, Option<Span>>,
 ) -> Span {
-    let exposure = matches!(kind, "api" | "api_hidden" | "usage_signature");
+    let exposure = matches!(kind, "api" | "api_hidden");
     if exposure {
         if let Some(Some(input)) = parameters.get(&id) {
             return *input;

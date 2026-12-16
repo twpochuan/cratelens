@@ -21,6 +21,15 @@ pub(crate) struct Declaration {
     #[serde(default)]
     pub generated_by: Vec<(String, u32)>,
     pub exposed_by: Option<u32>,
+    #[serde(default)]
+    pub inherited_by: Vec<(u32, bool)>,
+    #[serde(default)]
+    pub inferred_in: Option<u32>,
+    #[serde(default)]
+    pub linked: Vec<String>,
+    pub hidden: bool,
+    #[serde(default)]
+    pub receivers: Vec<(String, u32, Option<u128>)>,
     pub owner_type: Option<(String, u32)>,
     pub roots: Vec<String>,
     pub trait_member: Option<(String, u32)>,
@@ -58,7 +67,12 @@ pub(crate) struct Reference {
     pub count_evidence: Option<Rc<Conditional>>,
     #[serde(skip)]
     pub repeated_site: Option<usize>,
+    #[serde(default)]
+    pub unresolved_projection: bool,
     pub categories: (String, String),
+    pub api_instances: Option<Vec<u128>>,
+    #[serde(default)]
+    pub trait_default: bool,
     pub source_index: u32,
     pub target_index: u32,
     pub module_index: u32,
@@ -95,9 +109,9 @@ pub(crate) struct Reference {
     #[serde(default)]
     pub import_leaf: Option<String>,
     #[serde(default)]
-    pub route: Vec<u32>,
+    pub route: Vec<(String, u32)>,
     #[serde(default)]
-    pub possible_route: Vec<u32>,
+    pub possible_route: Vec<(String, u32)>,
     #[serde(default)]
     pub upstream: Vec<(String, String)>,
     #[serde(default)]
@@ -267,19 +281,16 @@ impl Reference {
             message: String::new(),
         }
     }
+    pub(crate) fn is_export(&self) -> bool {
+        matches!(self.kind.as_str(), "usage_export" | "usage_hidden")
+    }
+
     pub(crate) fn is_dependency(&self) -> bool {
-        !matches!(
-            self.kind.as_str(),
-            "construct"
-                | "module"
-                | "definition"
-                | "api"
-                | "api_hidden"
-                | "unsafe"
-                | "ffi"
-                | "usage_export"
-                | "usage_signature"
-        )
+        !self.is_export()
+            && !matches!(
+                self.kind.as_str(),
+                "construct" | "module" | "definition" | "api" | "api_hidden" | "unsafe" | "ffi"
+            )
     }
 }
 

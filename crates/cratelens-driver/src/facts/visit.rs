@@ -55,29 +55,30 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
     }
 
     fn visit_item(&mut self, item: &'tcx hir::Item<'tcx>) {
-        if let Some(ident) = item.kind.ident() {
-            self.marker(item.hir_id(), ident.span, "definition");
-        } else if matches!(item.kind, ItemKind::Use(..)) {
-            // A glob or group supplied to a generated module can
-            // have neither an identifier nor its own expansion.
-            self.marker(item.hir_id(), item.span, "definition");
-        }
+        let id = item.hir_id();
+        let ident = item.kind.ident();
         if matches!(item.kind, ItemKind::Use(..)) {
-            self.visit_id(item.hir_id());
+            // A glob or group can have no identifier or expansion of its own.
+            let site = ident.map_or(item.span, |i| i.span);
+            self.marker(id, site, "definition");
+            self.visit_id(id);
             for import in crate::compiler::imports(item) {
                 self.import(import);
             }
             return;
         }
+        if let Some(ident) = ident {
+            self.marker(id, ident.span, "definition");
+        }
         self.api_item(item);
         match item.kind {
-            ItemKind::Mod(name, _) => self.marker(item.hir_id(), name.span, "module"),
-            ItemKind::ForeignMod { .. } => self.marker(item.hir_id(), item.span, "ffi"),
+            ItemKind::Mod(name, _) => self.marker(id, name.span, "module"),
+            ItemKind::ForeignMod { .. } => self.marker(id, item.span, "ffi"),
             ItemKind::Fn { sig, .. } if sig.header.is_unsafe() => {
-                self.marker(item.hir_id(), sig.span, "unsafe")
+                self.marker(id, sig.span, "unsafe")
             }
             ItemKind::Trait { safety, .. } if safety.is_unsafe() => {
-                self.marker(item.hir_id(), item.span, "unsafe")
+                self.marker(id, item.span, "unsafe")
             }
             ItemKind::Impl(implementation)
                 if implementation
@@ -85,14 +86,14 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
                     .is_some_and(|h| h.safety.is_unsafe()) =>
             {
                 // The built-in Clone derive emits a hidden unsafe TrivialClone impl for copies.
-                let id = item.owner_id.to_def_id();
-                let derived_trivial_clone = self.tcx.is_builtin_derived(id)
+                let def = item.owner_id.to_def_id();
+                let derived_trivial_clone = self.tcx.is_builtin_derived(def)
                     && self.tcx.is_lang_item(
-                        self.tcx.impl_trait_id(id),
+                        self.tcx.impl_trait_id(def),
                         crate::compiler::LangItem::TrivialClone,
                     );
                 if !derived_trivial_clone {
-                    self.marker(item.hir_id(), item.span, "unsafe")
+                    self.marker(id, item.span, "unsafe")
                 }
             }
             _ => {}
@@ -100,13 +101,7 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
         if let ItemKind::ExternCrate(_, name) = item.kind
             && let Some(krate) = self.tcx.extern_mod_stmt_cnum(item.owner_id.def_id)
         {
-            self.record(
-                item.hir_id(),
-                krate.as_def_id(),
-                name.span,
-                "import",
-                Vec::new(),
-            );
+            self.record(id, krate.as_def_id(), name.span, "import", Vec::new());
         }
         intravisit::walk_item(self, item);
     }
@@ -125,6 +120,12 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
             self.parameters.insert(ty.hir_id, Some(p.span));
         }
         intravisit::walk_generic_param(self, p);
+    }
+
+    fn visit_foreign_item(&mut self, item: &'tcx hir::ForeignItem<'tcx>) {
+        self.marker(item.hir_id(), item.ident.span, "definition");
+        self.api_foreign(item);
+        intravisit::walk_foreign_item(self, item);
     }
 
     fn visit_field_def(&mut self, field: &'tcx hir::FieldDef<'tcx>) {
@@ -368,7 +369,7 @@ impl<'tcx> Collector<'_, 'tcx> {
             let mut route = HashSet::new();
             let paths = self.provenance(&selected, prefix, id, &mut route, &mut links);
             if let Some(public) = public {
-                self.api_import(public, res.opt_def_id().unwrap_or(target), &route);
+                self.api_import(public, res.opt_def_id().unwrap_or(target), &route, &links);
                 let module = definition_path(self.tcx, self.tcx.parent_module(id).to_def_id());
                 let alias = match public.alias {
                     Some(a) if a.name == kw::Underscore => None,

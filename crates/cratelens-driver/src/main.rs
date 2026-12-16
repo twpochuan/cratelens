@@ -10,6 +10,7 @@ extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_privacy;
 extern crate rustc_span;
+extern crate rustc_trait_selection;
 
 mod compiler;
 #[path = "../../conditional.rs"]

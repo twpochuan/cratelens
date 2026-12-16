@@ -13,7 +13,7 @@ pub(crate) fn definition_path(tcx: TyCtxt<'_>, id: DefId) -> String {
 // An exported macro has a public crate-root binding even if it was
 // declared inside a private module. Keep its definition path as well.
 pub(crate) fn exported_macro(tcx: TyCtxt<'_>, id: DefId) -> Option<String> {
-    if matches!(tcx.def_kind(id), rustc_hir::def::DefKind::Macro(..))
+    if matches!(tcx.def_kind(id), DefKind::Macro(..))
         && rustc_hir::find_attr!(tcx, id, MacroExport { .. })
     {
         return Some(format!(
@@ -25,7 +25,20 @@ pub(crate) fn exported_macro(tcx: TyCtxt<'_>, id: DefId) -> Option<String> {
     None
 }
 
-pub(crate) fn module_of(tcx: TyCtxt<'_>, mut definition: DefId) -> String {
+// Record usable paths in addition to the definition a reference resolves to.
+pub(crate) fn add_routes(tcx: TyCtxt<'_>, target: DefId, via: &mut Vec<String>) -> String {
+    via.extend(exported_macro(tcx, target));
+    let target_module = module_of(tcx, target);
+    if tcx.is_foreign_item(target)
+        && tcx.def_kind(tcx.parent(tcx.parent(target))) == DefKind::Mod
+        && let Some(name) = tcx.opt_item_name(target)
+    {
+        via.push(format!("{target_module}::{name}"));
+    }
+    target_module
+}
+
+fn module_of(tcx: TyCtxt<'_>, mut definition: DefId) -> String {
     while tcx.def_kind(definition) != DefKind::Mod {
         let Some(parent) = tcx.opt_parent(definition) else {
             break;
@@ -37,51 +50,51 @@ pub(crate) fn module_of(tcx: TyCtxt<'_>, mut definition: DefId) -> String {
 
 pub(crate) fn api_kind(tcx: TyCtxt<'_>, definition: LocalDefId) -> Option<&'static str> {
     let vis = tcx.effective_visibilities(());
+    let id = definition.to_def_id();
+    let mut hidden = tcx.is_doc_hidden(id);
     // Trait impl members are exposed through the trait and its public self type.
     let exposed = if let Some(implementation) = tcx.impl_of_assoc(definition.to_def_id()) {
         let self_ty = tcx
             .type_of(implementation)
             .instantiate_identity()
             .skip_norm_wip();
+        hidden |= tcx.is_doc_hidden(implementation)
+            || self_ty
+                .peel_refs()
+                .ty_adt_def()
+                .is_some_and(|adt| tcx.is_doc_hidden(adt.did()));
         let self_public = self_ty
             .ty_adt_def()
             .is_some_and(|adt| adt.did().as_local().is_none_or(|id| vis.is_exported(id)))
             || vis.is_reachable(definition);
         if tcx.impl_is_of_trait(implementation) {
+            hidden |= tcx.is_doc_hidden(tcx.impl_trait_id(implementation));
             self_public
                 && tcx
                     .impl_trait_id(implementation)
                     .as_local()
-                    .is_none_or(|id| vis.is_exported(id))
+                    .is_none_or(|id| tcx.visibility(id).is_public())
         } else {
-            self_public && tcx.visibility(definition).is_public()
+            // A public subtrait can expose an associated value even
+            // when its nominal type has no exported path.
+            tcx.visibility(definition).is_public()
+                && (self_public
+                    || self_ty
+                        .ty_adt_def()
+                        .is_some_and(|adt| tcx.visibility(adt.did()).is_public()))
         }
     } else {
+        // A visible export bypasses a hidden module, but members of
+        // an explicitly hidden type or trait still belong to that item.
+        let parent = tcx.opt_parent(id);
+        hidden |= parent.is_some_and(|p| tcx.def_kind(p) != DefKind::Mod && tcx.is_doc_hidden(p));
         vis.is_exported(definition)
             || (vis.is_reachable(definition)
-                && tcx
-                    .opt_parent(definition.to_def_id())
-                    .is_some_and(|p| tcx.def_kind(p) == rustc_hir::def::DefKind::Trait))
+                && ((matches!(tcx.def_kind(definition), DefKind::Field | DefKind::Variant)
+                    && tcx.visibility(definition).is_public())
+                    || parent.is_some_and(|p| tcx.def_kind(p) == DefKind::Trait)))
     };
-    if !exposed {
-        return None;
-    }
-    let hidden_path = |def| {
-        std::iter::successors(Some(def), |id| tcx.opt_parent(*id)).any(|id| tcx.is_doc_hidden(id))
-    };
-    let hidden = hidden_path(definition.to_def_id())
-        || tcx
-            .impl_of_assoc(definition.to_def_id())
-            .is_some_and(|implementation| {
-                tcx.type_of(implementation)
-                    .instantiate_identity()
-                    .skip_norm_wip()
-                    .ty_adt_def()
-                    .is_some_and(|adt| hidden_path(adt.did()))
-                    || (tcx.impl_is_of_trait(implementation)
-                        && hidden_path(tcx.impl_trait_id(implementation)))
-            });
-    Some(if hidden { "api_hidden" } else { "api" })
+    exposed.then_some(if hidden { "api_hidden" } else { "api" })
 }
 
 // Add the actual paths used by selectors. Keep a historical deny path

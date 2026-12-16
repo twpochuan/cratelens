@@ -10,6 +10,7 @@ import tempfile
 import public_callbacks
 import public_positions
 import public_routes
+import public_surface
 import usage_owners
 from review_waivers import reviewed
 
@@ -377,11 +378,8 @@ only_from=[]
 
 def forwarded_glob(ws):
     (ws / "Cargo.toml").write_text('[workspace]\nmembers=["api","gate"]\nresolver="3"\n')
-    for name, extra in [("api", "publish=false"), ("gate", '[dependencies]\napi={path="../api"}')]:
-        (ws / name / "src").mkdir(parents=True)
-        (ws / name / "Cargo.toml").write_text(
-            f'[package]\nname="{name}"\nversion="0.1.0"\nedition="2021"\n{extra}\n')
-    (ws / "api/src/lib.rs").write_text("pub fn used() {} pub fn unused() {}")
+    public_surface.package(ws / "api", "", "pub fn used() {} pub fn unused() {}")
+    public_surface.package(ws / "gate", '[dependencies]\napi={path="../api"}\n', "", publish=True)
     (ws / "cratelens.toml").write_text(
         'version=1\n[[rules.unreferenced]]\nfrom="api::**"\ninclude_tests=false\nseverity="error"\n')
     for code, expected in [
@@ -410,6 +408,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cratelens shadowed macros ") as tmp:
         shadowed_macros(Path(tmp))
         imported_macros(Path(tmp) / "imports")
+    public_surface.verify(CLI, check)
     with tempfile.TemporaryDirectory(prefix="cratelens reexports ") as tmp:
         forwarded_glob(Path(tmp))
     with tempfile.TemporaryDirectory(prefix="cratelens usage ") as tmp:

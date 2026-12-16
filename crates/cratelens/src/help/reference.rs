@@ -76,9 +76,17 @@ A written trait bound, generic default or where-clause subject is
 a separate position. The bounds of impl Trait belong to the parameter
 or result. Async and opaque results expose the caller-visible types.
 For example, impl Rows exposes Row if Rows requires Iterator<Item = Row>.
-Private storage, function bodies and bounds written only on an
-enclosing impl are outside this rule. If a generated parameter
-cannot be located, spell out the parameters and recheck.
+Each public method or constant also exposes the bounds on its
+inherent impl. Check the member name and the bound's location.
+A public result can expose methods and fields in another workspace
+crate. Review the declaration and the related entry location.
+Two routes to the same declaration still share one count.
+Private storage and function bodies are outside this rule.
+
+If a generated parameter cannot be located, spell it out and recheck.
+For an unresolved associated type or inherited implementation, expose
+a concrete type in a disposable copy to verify the public path.
+Generic receivers can include methods for several specializations.
 Set the required include_doc_hidden flag to false to skip #[doc(hidden)]
 public items.
 
@@ -207,6 +215,8 @@ production helper alive. Other rules still inspect tests.
 A call from another unreachable item does not make a function reachable.
 Roots include entry points, exports, tests when enabled and the public API
 of publishable crates. With publish = false, unused pub items can surface.
+A reachable trait method can keep several local implementations alive.
+Check which one is actually used before removing or waiving a candidate.
 Add genuine external entry points via roots = ["app::domain::callback"].
 If macros share a name, an exact root needs a build that identifies the
 same declaration unambiguously. A root and an unused macro may share

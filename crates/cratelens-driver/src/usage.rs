@@ -1,10 +1,14 @@
-use crate::symbols::api_kind;
+use crate::symbols::{api_kind, definition_path};
 use rustc_hir::def::DefKind;
-use rustc_hir::def_id::DefId;
+use rustc_hir::def_id::{DefId, LOCAL_CRATE, LocalDefId};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
-use rustc_middle::ty::TyCtxt;
+use rustc_middle::ty::fast_reject::DeepRejectCtxt;
+use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::kw;
+use rustc_trait_selection::infer::TyCtxtInferExt;
+use rustc_trait_selection::traits::{ImplSource, Obligation, ObligationCause, SelectionContext};
 use serde::Serialize;
+use std::collections::HashMap;
 
 #[derive(Serialize, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) struct Declaration {
@@ -17,6 +21,15 @@ pub(crate) struct Declaration {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub generated_by: Vec<(String, u32)>,
     pub exposed_by: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inherited_by: Vec<(u32, bool)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inferred_in: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub linked: Vec<String>,
+    pub hidden: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub receivers: Vec<(String, u32, Option<u128>)>,
     pub owner_type: Option<(String, u32)>,
     pub roots: Vec<&'static str>,
     pub trait_member: Option<(String, u32)>,
@@ -62,9 +75,141 @@ fn written_parent(tcx: TyCtxt<'_>, id: DefId) -> Option<DefId> {
     None
 }
 
-pub(crate) fn declaration(
+// A generic definition can be reached through a value without exposing
+// the type name. Only compare concrete, lifetime-free arguments that rustc
+// has already resolved. Everything else keeps all possible methods.
+pub(crate) fn instance<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<u128> {
+    let ty::Adt(_, arguments) = ty.kind() else {
+        return None;
+    };
+    if arguments.is_empty()
+        || !arguments.iter().all(|a| {
+            a.as_type().is_some_and(|arg| match arg.kind() {
+                ty::Adt(_, args) => args.is_empty(),
+                ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) => true,
+                _ => false,
+            })
+        })
+    {
+        return None;
+    }
+    Some(tcx.type_id_hash(ty).as_u128())
+}
+
+// A foreign trait can be implemented for a foreign receiver through
+// a local input, as in Add<Key> for u8. Follow that type even when the
+// API exposes it as a return value of a different crate.
+fn local_input(ty: Ty<'_>) -> Option<Ty<'_>> {
+    let ty = ty.peel_refs();
+    let ty::Adt(adt, args) = ty.kind() else {
+        return None;
+    };
+    if adt.did().is_local() {
+        Some(ty)
+    } else if adt.is_fundamental() {
+        args.types().find_map(local_input)
+    } else {
+        None
+    }
+}
+
+// A public subtrait can expose an implementation of an unnameable
+// supertrait. Ask rustc about the actual, already checked child impl.
+// A generic bound alone identifies the trait, not a particular impl.
+pub(crate) type Parents = HashMap<DefId, HashMap<LocalDefId, bool>>;
+
+pub(crate) fn parents(tcx: TyCtxt<'_>) -> Parents {
+    let mut parents = Parents::new();
+    for (&child, impls) in tcx.all_local_trait_impls(()) {
+        if !child.is_local() || !tcx.visibility(child).is_public() {
+            continue;
+        }
+        for &id in impls {
+            if tcx.impl_polarity(id) != ty::ImplPolarity::Positive {
+                continue;
+            }
+            let tr = tcx
+                .impl_trait_ref(id)
+                .instantiate_identity()
+                .skip_norm_wip();
+            for parent in ty::elaborate::supertraits(tcx, ty::Binder::dummy(tr)) {
+                let def = parent.def_id();
+                if def == child || !def.is_local() || !tcx.visibility(def).is_public() {
+                    continue;
+                }
+                let env = ty::TypingEnv::non_body_analysis(tcx, id);
+                let (cx, params) = tcx.infer_ctxt().build_with_typing_env(env);
+                let child = child.expect_local();
+                cx.enter_forall(parent, |bound| {
+                    let goal = Obligation::new(tcx, ObligationCause::dummy(), params, bound);
+                    if let Ok(Some(ImplSource::UserDefined(data))) =
+                        SelectionContext::new(&cx).select(&goal)
+                    {
+                        parents
+                            .entry(data.impl_def_id)
+                            .or_default()
+                            .insert(child, true);
+                        return;
+                    }
+                    // An unresolved obligation may only exclude impossible
+                    // impls. Matching inputs do not prove applicability.
+                    for &candidate in tcx.local_trait_impls(def) {
+                        let tr = tcx
+                            .impl_trait_ref(candidate)
+                            .instantiate_identity()
+                            .skip_norm_wip();
+                        if DeepRejectCtxt::relate_infer_infer(tcx)
+                            .args_may_unify(bound.args, tr.args)
+                        {
+                            parents
+                                .entry(candidate.to_def_id())
+                                .or_default()
+                                .entry(child)
+                                .or_insert(false);
+                        }
+                    }
+                });
+            }
+        }
+    }
+    parents
+}
+
+// The implementation belongs to the parent trait. A visible subtrait
+// can make it callable, but does not change which trait must be allowed.
+pub(crate) fn construct_trait(
     tcx: TyCtxt<'_>,
+    mut definition: DefId,
+    parents: &Parents,
+) -> Option<String> {
+    while tcx.def_kind(definition) != DefKind::Mod {
+        if let Some(implementation) = tcx.impl_of_assoc(definition)
+            && tcx.impl_is_of_trait(implementation)
+        {
+            api_kind(tcx, definition.as_local()?)?;
+            let id = tcx.impl_trait_id(implementation);
+            let vis = tcx.effective_visibilities(());
+            if let Some(local) = id.as_local()
+                && !vis.is_exported(local)
+                && !parents.get(&implementation).is_some_and(|children| {
+                    children
+                        .iter()
+                        .any(|(&child, &proven)| proven && vis.is_exported(child))
+                })
+            {
+                return None;
+            }
+            return Some(definition_path(tcx, id));
+        }
+        definition = tcx.opt_parent(definition)?;
+    }
+    None
+}
+
+pub(crate) fn declaration<'tcx>(
+    tcx: TyCtxt<'tcx>,
     id: DefId,
+    parents: &Parents,
     mut route: impl FnMut(rustc_span::ExpnId),
 ) -> Option<Declaration> {
     let local = id.as_local()?;
@@ -112,12 +257,13 @@ pub(crate) fn declaration(
             owner.index.as_u32(),
         )
     };
-    let owner_type = if let Some(implementation) = tcx.impl_of_assoc(id) {
+    let receiver = tcx.impl_of_assoc(id).map(|implementation| {
         tcx.type_of(implementation)
             .instantiate_identity()
             .skip_norm_wip()
-            .ty_adt_def()
-            .map(|adt| adt.did())
+    });
+    let owner_type = if let Some(ty) = receiver {
+        ty.ty_adt_def().map(|adt| adt.did())
     } else {
         tcx.opt_parent(id).filter(|p| {
             matches!(
@@ -127,23 +273,87 @@ pub(crate) fn declaration(
         })
     };
     // Imports have separate resolved export edges, including glob leaves.
-    let public = kind != DefKind::Use && api_kind(tcx, local).is_some();
-    // A public subtrait can make the value usable through an
-    // inherited bound even if rustc does not export the named type.
-    let inherent = owner_type.is_some_and(|ty| ty.is_local() && tcx.visibility(ty).is_public())
-        && tcx
-            .impl_of_assoc(id)
-            .is_some_and(|imp| !tcx.impl_is_of_trait(imp))
-        && tcx.visibility(id).is_public();
-    let exposed_by = (public || inherent)
+    let api = api_kind(tcx, local);
+    let public = kind != DefKind::Use && api.is_some();
+    let member = tcx
+        .opt_associated_item(id)
+        .and_then(|a| a.trait_item_def_id());
+    let trait_member = member.map(symbol);
+    let mut inherited_by: Vec<_> = tcx
+        .impl_of_assoc(id)
+        .filter(|_| public)
+        .and_then(|imp| parents.get(&imp))
+        .into_iter()
+        .flatten()
+        .map(|(&child, &proven)| (child.local_def_index.as_u32(), proven))
+        .collect();
+    inherited_by.sort_unstable();
+    let local_receiver = receiver.and_then(local_input);
+    let input = local_receiver.or_else(|| {
+        let member = member?;
+        if member.is_local() {
+            return None;
+        }
+        tcx.impl_opt_trait_ref(tcx.impl_of_assoc(id)?)?
+            .instantiate_identity()
+            .skip_norm_wip()
+            .args
+            .types()
+            .skip(1)
+            .find_map(local_input)
+    });
+    let exposed_by = public
         .then(|| {
-            owner_type
-                .filter(|p| p.is_local())
-                .or_else(|| tcx.opt_parent(id))
+            if let Some(adt) = input.and_then(|ty| ty.ty_adt_def()) {
+                Some(adt.did())
+            } else if let Some(item) = member {
+                Some(if item.is_local() {
+                    item
+                } else {
+                    LOCAL_CRATE.as_def_id()
+                })
+            } else if tcx.is_foreign_item(id) {
+                Some(tcx.parent(tcx.parent(id)))
+            } else {
+                owner_type.or_else(|| tcx.opt_parent(id))
+            }
         })
         .flatten()
         .filter(|p| p.is_local())
         .map(|p| p.index.as_u32());
+    // A consumer may infer a public, unnameable trait input from
+    // Default::default(). A restricted input cannot be used this way.
+    let inferred_in = input
+        .filter(|_| public && local_receiver.is_none())
+        .filter(|ty| {
+            ty.walk()
+                .filter_map(|a| a.as_type()?.ty_adt_def())
+                .all(|adt| tcx.visibility(adt.did()).is_public())
+        })
+        .map(|_| LOCAL_CRATE.as_def_id().index.as_u32());
+    // The operator receiver can contain the accessible type inside
+    // references, tuples or containers. Pair each nominal anchor with
+    // its own specialization. Keep the usage owner separate.
+    let anchor = |ty: Ty<'tcx>| {
+        let (unit, index) = symbol(ty.ty_adt_def()?.did());
+        Some((unit, index, instance(tcx, ty)))
+    };
+    let receivers = match receiver {
+        Some(ty) if inferred_in.is_some() => {
+            ty.walk().filter_map(|a| anchor(a.as_type()?)).collect()
+        }
+        _ => local_receiver.and_then(anchor).into_iter().collect(),
+    };
+    let linked = if id == LOCAL_CRATE.as_def_id() {
+        // Even a doc link or #[no_link] dependency can expose an
+        // implementation to a downstream crate. Linkage is not visibility.
+        tcx.crates(())
+            .iter()
+            .map(|&k| format!("{:?}", tcx.stable_crate_id(k)))
+            .collect()
+    } else {
+        Vec::new()
+    };
     // Anonymous exports can be marked exported even when downstream
     // code cannot name them. Follow actual exports in the usage graph.
     if public
@@ -152,10 +362,6 @@ pub(crate) fn declaration(
     {
         roots.push("publishable-api");
     }
-    let trait_member = tcx
-        .opt_associated_item(id)
-        .and_then(|a| a.trait_item_def_id())
-        .map(symbol);
     // A derive can emit implementation-local helpers even on code paths that omit their use.
     let span = tcx.def_span(id);
     let derived_in = if !span.in_derive_expansion() {
@@ -203,5 +409,10 @@ pub(crate) fn declaration(
         trait_member,
         owner_type: owner_type.map(symbol),
         exposed_by,
+        inherited_by,
+        inferred_in,
+        linked,
+        hidden: api == Some("api_hidden"),
+        receivers,
     })
 }
