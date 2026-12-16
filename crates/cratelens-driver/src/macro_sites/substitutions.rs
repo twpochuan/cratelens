@@ -21,6 +21,120 @@ pub(super) fn receives(outer: Span, input: Span) -> bool {
     })
 }
 
+// Use the outer guard on each receiving node. A nested cfg_attr
+// may be present in only one build. The call cannot receive itself.
+pub(super) fn receiver(
+    tcx: TyCtxt<'_>,
+    templates: &mut Templates,
+    attrs: &[hir::Attribute],
+    site: Span,
+) -> Option<Span> {
+    guards(tcx, templates, attrs)
+        .filter(|a| receives(*a, site))
+        .max_by_key(|a| a.hi() - a.lo())
+}
+
+// A substituted attribute can be a lint. Require both an actual
+// conditional trace on the node and a gate in the matching template.
+fn guards(
+    tcx: TyCtxt<'_>,
+    templates: &mut Templates,
+    attrs: &[hir::Attribute],
+) -> impl Iterator<Item = Span> {
+    let wrappers = hir::find_attr!(attrs, CfgAttrTrace(t) => t);
+    let direct = hir::find_attr!(attrs, CfgTrace(t) => t);
+    wrappers
+        .into_iter()
+        .chain(direct)
+        .flatten()
+        .map(|(_, attr)| *attr)
+        .filter(move |a| templates.at(tcx, *a).is_some_and(|t| t.can_remove(*a)))
+}
+
+#[derive(Default)]
+pub(super) struct Siblings {
+    receivers: HashMap<SyntaxContext, usize>,
+    positions: HashMap<HirId, u64>,
+}
+
+impl Siblings {
+    fn index(tcx: TyCtxt<'_>, templates: &mut Templates, block: &hir::Block<'_>) -> Self {
+        let mut result = Self::default();
+        let mut groups = HashMap::<Span, Vec<_>>::new();
+        let exprs = block.stmts.iter().filter_map(|s| match s.kind {
+            hir::StmtKind::Expr(e) | hir::StmtKind::Semi(e) => Some(e),
+            _ => None,
+        });
+        for e in exprs.chain(block.expr) {
+            if e.span.from_expansion() && matches!(e.kind, hir::ExprKind::Block(..)) {
+                groups
+                    .entry(e.span.with_parent(None))
+                    .or_default()
+                    .push(e.hir_id);
+            }
+        }
+        for (span, ids) in groups {
+            if templates.at(tcx, span).is_some_and(|t| t.projects(span))
+                && ids
+                    .iter()
+                    .any(|&id| guards(tcx, templates, tcx.hir_attrs(id)).next().is_none())
+            {
+                *result.receivers.entry(span.ctxt()).or_default() += 1;
+            }
+            if ids.len() > 1 {
+                result.positions.extend(ids.into_iter().zip(0..));
+            }
+        }
+        result
+    }
+}
+
+// Two blocks may resolve one input through different imports. Only stable
+// siblings from the same template can also supply a relative position.
+pub(super) fn block_position(
+    tcx: TyCtxt<'_>,
+    id: HirId,
+    site: Span,
+    templates: &mut Templates,
+    blocks: &mut HashMap<HirId, Siblings>,
+) -> Option<(Span, Option<u64>)> {
+    let hir::Node::Expr(expr) = tcx.hir_node(id) else {
+        return None;
+    };
+    let span = expr.span;
+    if !matches!(expr.kind, hir::ExprKind::Block(..)) || !span.from_expansion() {
+        return None;
+    }
+    let parent = match tcx.parent_hir_node(id) {
+        hir::Node::Stmt(stmt) => tcx.parent_hir_node(stmt.hir_id),
+        parent => parent,
+    };
+    let hir::Node::Block(block) = parent else {
+        return None;
+    };
+    let template = templates.at(tcx, span)?;
+    let repeated = template.repetition(span).is_some();
+    if repeated && (block.stmts.is_empty() || template.selects_iteration(span)) {
+        return Some((span, None));
+    }
+    if !repeated && !(template.projects(span) && receives(span, site)) {
+        return None;
+    }
+    let siblings = blocks
+        .entry(block.hir_id)
+        .or_insert_with(|| Siblings::index(tcx, templates, block));
+    if repeated {
+        return Some((span, siblings.positions.get(&id).copied()));
+    }
+    if siblings.receivers.get(&span.ctxt()).copied().unwrap_or(0) > 1 {
+        return Some((span, None));
+    }
+    // Alternative definitions can wrap a single call. Only the receiving
+    // invocation can distinguish them from two written forwarding sites.
+    let caller = span.ctxt().outer_expn_data().call_site;
+    (span.ctxt() != block.span.ctxt() && caller.from_expansion()).then_some((caller, None))
+}
+
 // A reference and its emitting macro must use the same inputs. A
 // callee's arguments belong to the parent call. Field reads, types,
 // function values and unsafe blocks carry their own substitutions.

@@ -17,8 +17,8 @@ pub(crate) struct Expansions {
     matched: HashMap<HirId, Option<u64>>,
     conditions: HashMap<HirId, Option<u64>>,
     markers: HashMap<ExpnId, Option<u64>>,
-    branches: HashMap<HirId, u64>,
     pub(super) templates: Templates,
+    pub(super) blocks: HashMap<HirId, substitutions::Siblings>,
     parameters: HashMap<LocalDefId, Vec<Parameter<LocalDefId>>>,
 }
 
@@ -225,28 +225,9 @@ impl Expansions {
             let direct = inputs.get_or_insert_with(|| {
                 self.substitutions(tcx, site.source_callsite(), call).direct
             });
-            // A shared argument need not identify the enclosing branch.
-            // Only a unique branch input can speak for the invocation.
-            let selectable = self
-                .templates
-                .at(tcx, caller)
-                .is_some_and(|t| t.selects_iteration(caller));
-            if selectable && let Some(witness) = self.branch_input(tcx, call, expn) {
-                self.branches.insert(call, witness);
-                self.markers
-                    .entry(expn)
-                    .and_modify(|old| {
-                        if *old != Some(witness) {
-                            *old = None;
-                        }
-                    })
-                    .or_insert(Some(witness));
-            }
+            // This call supplies the same direct inputs along the whole chain.
             if direct.is_empty() {
-                if selectable {
-                    break;
-                }
-                continue;
+                break;
             }
             if projected {
                 if self.selected(tcx, caller) {
@@ -284,36 +265,57 @@ impl Expansions {
 
     // A call with constant arguments can be inside an input-dependent
     // branch. Never use a sibling branch to identify that call.
-    fn branch_input(&mut self, tcx: TyCtxt<'_>, call: HirId, expn: ExpnId) -> Option<u64> {
+    pub(super) fn branch_input(
+        &mut self,
+        tcx: TyCtxt<'_>,
+        branches: Vec<(Span, HirId)>,
+        marker: bool,
+    ) -> Option<u64> {
+        // A selector may wrap another expansion. For example, the
+        // condition of debug_assert! lives in its inner assert!.
+        let (start, expn) = branches.iter().enumerate().find_map(|(i, &(span, _))| {
+            call_chain(span)
+                .take_while(|s| s.from_expansion())
+                .find_map(|s| {
+                    let expn = s.ctxt().outer_expn();
+                    let caller = expn.expn_data().call_site;
+                    (caller.from_expansion()
+                        && self.selected(tcx, caller)
+                        && self.repetition(tcx, caller).is_some())
+                    .then_some((i, expn))
+                })
+        })?;
         let mut inputs = BTreeSet::new();
-        let mut child = call;
-        for (id, node) in tcx
-            .hir_parent_iter(call)
-            .take_while(|(p, _)| p.owner == call.owner)
-        {
-            if let hir::Node::Expr(expr) = node
-                && let hir::ExprKind::If(cond, ..) = expr.kind
-            {
-                if !emitted_by(expr.span, expn) {
-                    break;
-                }
-                if child == cond.hir_id {
-                    child = id;
-                    continue;
-                }
-                if let Some(witness) = self.conditions.get(&cond.hir_id) {
-                    inputs.extend(*witness);
-                } else {
-                    let invocation = expr.span.source_callsite();
-                    let direct = self.substitutions(tcx, invocation, cond.hir_id).direct;
-                    let witness = (!direct.is_empty()).then(|| fingerprint(&direct));
-                    self.conditions.insert(cond.hir_id, witness);
-                    inputs.extend(witness);
-                }
+        for (span, cond) in branches.into_iter().skip(start) {
+            if !emitted_by(span, expn) {
+                break;
             }
-            child = id;
+            if let Some(witness) = self.conditions.get(&cond) {
+                inputs.extend(*witness);
+            } else {
+                let direct = self.substitutions(tcx, span.source_callsite(), cond).direct;
+                let witness = (!direct.is_empty()).then(|| fingerprint(&direct));
+                self.conditions.insert(cond, witness);
+                inputs.extend(witness);
+            }
         }
-        (!inputs.is_empty()).then(|| fingerprint(&inputs))
+        if inputs.is_empty() {
+            return None;
+        }
+        let witness = fingerprint(&inputs);
+        // Only a unique input from the invocation's own references can
+        // identify that invocation. An inner marker is not a new source.
+        if !marker {
+            self.markers
+                .entry(expn)
+                .and_modify(|old| {
+                    if *old != Some(witness) {
+                        *old = None;
+                    }
+                })
+                .or_insert(Some(witness));
+        }
+        Some(witness)
     }
 
     pub(super) fn identify(
@@ -387,18 +389,10 @@ impl Expansions {
             self.ambiguous.insert(hash.finish());
             return None;
         }
-        let selected = call_chain(site)
-            .take_while(|s| s.from_expansion())
-            .any(|s| self.selected(tcx, s));
         if let Some(expn) = output {
             self.outputs.get(&expn).hash(hash);
-            if selected {
-                let inner = self.markers.get(&expn).copied().flatten();
-                let outer = self.branch_input(tcx, id, site.ctxt().outer_expn());
-                return (inner.is_some() || outer.is_some())
-                    .then(|| (fingerprint(&(inner, outer)), output));
-            }
-            return None;
+            let witness = self.markers.get(&expn).copied().flatten()?;
+            return Some((witness, output));
         }
 
         // Forwarding can erase all attributed tokens. Conditional inputs
@@ -419,7 +413,9 @@ impl Expansions {
             enclosing = Some(expn);
         }
         let call = call?;
-        let branch = self.branches.get(&call).copied();
+        let selected = call_chain(site)
+            .take_while(|s| s.from_expansion())
+            .any(|s| self.selected(tcx, s));
         let mut inputs = self.substitutions(tcx, invocation, call);
         inputs.repeated_subject();
         inputs.uncertain.retain(|p| !inputs.direct.contains(p));
@@ -432,10 +428,7 @@ impl Expansions {
         if independent && !inputs.direct.is_empty() {
             inputs.uncertain.clear();
         }
-        selected.then(|| {
-            let evidence = fingerprint(&(inputs.uncertain, branch));
-            (evidence, enclosing)
-        })
+        selected.then(|| (fingerprint(&inputs.uncertain), enclosing))
     }
 }
 

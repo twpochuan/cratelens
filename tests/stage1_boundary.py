@@ -57,7 +57,7 @@ def proxy(role, args):
         if field == "legacy":
             actual = actual[:2]
         elif field == "protocol":
-            actual[3] = "facts-v16"
+            actual[3] = "facts-v17"
         else:
             actual[("commit", "host", "version", "protocol").index(field)] = "intentionally-different-" + field
         print(*actual)
@@ -295,7 +295,7 @@ def run(cli: Path):
                                        capture_output=True, text=True)
             assert diagnosis.returncode == 2 and "expected " in diagnosis.stderr, diagnosis
             protocol = (HERE.parent / "crates/facts-version.txt").read_text().strip()
-            marker = {"legacy": protocol, "protocol": "facts-v16"}.get(field, "intentionally-different-" + field)
+            marker = {"legacy": protocol, "protocol": "facts-v17"}.get(field, "intentionally-different-" + field)
             assert host in diagnosis.stderr and "got " in diagnosis.stderr and marker in diagnosis.stderr, diagnosis
             advice = "Select the compiler" if field in ("commit", "host") else "same archive"
             assert advice in diagnosis.stderr, diagnosis

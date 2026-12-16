@@ -14,7 +14,6 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 #[derive(Default)]
 pub(super) struct Templates {
     definitions: HashMap<DefId, Template>,
-    blocks: HashMap<hir::HirId, HashMap<hir::HirId, u64>>,
     pub(super) parameters: Vec<(ast::NodeId, Vec<Parameter<ast::NodeId>>)>,
     pub(super) pointers: HashMap<Span, Vec<(Span, Span)>>,
     pub(super) groups: HashMap<Span, Groups>,
@@ -49,54 +48,6 @@ impl Templates {
             && self
                 .at(tcx, attr)
                 .is_some_and(|t| t.repetition(attr).is_some() && t.can_remove(attr))
-    }
-
-    // Two unconditional blocks from one repetition may resolve the same
-    // call through different conditional imports. Their relative positions
-    // can disprove a match. They cannot establish an additional occurrence.
-    pub(super) fn block_position(&mut self, tcx: TyCtxt<'_>, id: hir::HirId) -> Option<u64> {
-        let hir::Node::Expr(expr) = tcx.hir_node(id) else {
-            return None;
-        };
-        if !matches!(expr.kind, hir::ExprKind::Block(..)) || !expr.span.from_expansion() {
-            return None;
-        }
-        let parent = match tcx.parent_hir_node(id) {
-            hir::Node::Stmt(stmt) => tcx.parent_hir_node(stmt.hir_id),
-            parent => parent,
-        };
-        let hir::Node::Block(block) = parent else {
-            return None;
-        };
-        if block.stmts.is_empty() {
-            return None;
-        }
-        let template = self.at(tcx, expr.span)?;
-        template.repetition(expr.span)?;
-        if template.selects_iteration(expr.span) {
-            return None;
-        }
-        let positions = self.blocks.entry(block.hir_id).or_insert_with(|| {
-            let mut groups = HashMap::<Span, Vec<_>>::new();
-            let exprs = block.stmts.iter().filter_map(|s| match s.kind {
-                hir::StmtKind::Expr(e) | hir::StmtKind::Semi(e) => Some(e),
-                _ => None,
-            });
-            for e in exprs.chain(block.expr) {
-                if matches!(e.kind, hir::ExprKind::Block(..)) {
-                    groups
-                        .entry(e.span.with_parent(None))
-                        .or_default()
-                        .push(e.hir_id);
-                }
-            }
-            groups
-                .into_values()
-                .filter(|ids| ids.len() > 1)
-                .flat_map(|ids| ids.into_iter().zip(0..))
-                .collect()
-        });
-        positions.get(&id).copied()
     }
 
     pub(super) fn at(&mut self, tcx: TyCtxt<'_>, span: Span) -> Option<&Template> {

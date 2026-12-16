@@ -13,7 +13,7 @@ use rustc_span::hygiene::{ExpnData, MacroKind};
 use rustc_span::{DUMMY_SP, ExpnId, ExpnKind, LocalExpnId, Span, Symbol};
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use substitutions::{call_chain, receives};
+use substitutions::{call_chain, receiver, receives};
 use templates::fingerprint;
 
 // The pinned compiler assigns dense, append-only local expansion IDs but has no
@@ -185,31 +185,6 @@ pub(crate) fn occurrence_site(
     }
 }
 
-// Use the outer guard on the nearest receiving node. A nested cfg_attr
-// may be present in only one build. The call cannot receive itself.
-fn receiver(
-    tcx: TyCtxt<'_>,
-    sites: &mut Expansions,
-    attrs: &[hir::Attribute],
-    site: Span,
-) -> Option<Span> {
-    let wrappers = hir::find_attr!(attrs, CfgAttrTrace(t) => t);
-    let direct = hir::find_attr!(attrs, CfgTrace(t) => t);
-    wrappers
-        .into_iter()
-        .chain(direct)
-        .flatten()
-        .map(|(_, attr)| *attr)
-        .filter(|a| {
-            receives(*a, site)
-                && sites
-                    .templates
-                    .at(tcx, *a)
-                    .is_some_and(|t| t.can_remove(*a))
-        })
-        .max_by_key(|a| a.hi() - a.lo())
-}
-
 // Distinct cfg branches can share an outer call site. Identify the template
 // spans on the way out, using file offsets rather than session-global IDs.
 #[derive(Default)]
@@ -229,11 +204,19 @@ pub(crate) fn template(
     sites: &mut Expansions,
     paths: &mut WorkspacePaths,
 ) -> Identity {
-    // A caller input keeps its source hygiene regardless of the HIR
-    // node chosen to represent it. Only a receiving guard supplies a
-    // new template. Stable block positions can only disprove a match.
+    // Only a receiving guard gives caller input a new template.
+    // A block's template and position can only disprove a match.
     let mut template = site.from_expansion().then_some(site);
-    let mut blocks = Vec::new();
+    let hash_chain = |paths: &mut WorkspacePaths, mut span: Span, hash: &mut DefaultHasher| {
+        while span.from_expansion() {
+            hash_site(tcx, paths, span, hash);
+            span = span.ctxt().outer_expn_data().call_site;
+        }
+        span
+    };
+    let mut blocks = None;
+    let mut branches = Vec::new();
+    let mut child = id;
     // A guard on a generated module or impl can also receive a call.
     // A caller-supplied owner keeps its own body through all such guards.
     let owner = tcx.hir_span_with_body(id.owner.into());
@@ -241,19 +224,41 @@ pub(crate) fn template(
         |node: HirId, attr| (node.is_owner() || node.owner != id.owner) && receives(attr, owner);
     for node in std::iter::once(id).chain(tcx.hir_parent_id_iter(id)) {
         if node.owner == id.owner {
-            blocks.extend(sites.templates.block_position(tcx, node));
+            if let Some((span, index)) = substitutions::block_position(
+                tcx,
+                node,
+                site,
+                &mut sites.templates,
+                &mut sites.blocks,
+            ) {
+                let witness = blocks.get_or_insert_with(DefaultHasher::new);
+                hash_chain(paths, span, witness);
+                index.hash(witness);
+            }
+            if node != id
+                && let hir::Node::Expr(e) = tcx.hir_node(node)
+                && let hir::ExprKind::If(cond, ..) = e.kind
+                && e.span.from_expansion()
+                && child != cond.hir_id
+            {
+                branches.push((e.span, cond.hir_id));
+            }
+            child = node;
         }
         if node.is_owner() && (template.is_some() || !owner.from_expansion()) {
             break;
         }
         if template.is_none() {
-            template = receiver(tcx, sites, tcx.hir_attrs(node), site)
+            template = receiver(tcx, &mut sites.templates, tcx.hir_attrs(node), site)
                 .filter(|&guard| !forwarded(node, guard));
         }
     }
     let mut conditional = Vec::new();
-    if !blocks.is_empty() {
-        conditional.push((7, fingerprint(&blocks)));
+    if let Some(input) = sites.branch_input(tcx, branches, kind == "macro") {
+        conditional.push((8, input));
+    }
+    if let Some(blocks) = blocks {
+        conditional.push((7, blocks.finish()));
     }
     let Some(template_span) = template else {
         return Identity {
@@ -261,10 +266,9 @@ pub(crate) fn template(
             ..Identity::default()
         };
     };
-    let mut span = template_span;
     let output = if kind == "macro" {
         call_chain(tcx.hir_span_with_body(id))
-            .find(|s| s.from_expansion() && s.ctxt().outer_expn_data().call_site == span)
+            .find(|s| s.from_expansion() && s.ctxt().outer_expn_data().call_site == template_span)
             .map(|s| s.ctxt().outer_expn())
     } else {
         None
@@ -279,16 +283,11 @@ pub(crate) fn template(
         sites.type_positions(tcx, id, |span| hash_site(tcx, paths, span, &mut hash));
         // Different type macros can feed the same public parameter.
         // A direct reference retains the producer as well as the slot.
-        if original != span {
-            for from in call_chain(original).take_while(|s| s.from_expansion()) {
-                hash_site(tcx, paths, from, &mut hash);
-            }
+        if original != template_span {
+            hash_chain(paths, original, &mut hash);
         }
     }
-    while !span.ctxt().is_root() {
-        hash_site(tcx, paths, span, &mut hash);
-        span = span.ctxt().outer_expn_data().call_site;
-    }
+    let span = hash_chain(paths, template_span, &mut hash);
     let mut guards = BTreeSet::new();
     let mut nested_guards = BTreeSet::new();
     let mut emitted = BTreeSet::new();
@@ -305,7 +304,6 @@ pub(crate) fn template(
         });
         witness.finish()
     };
-    let mut received = false;
     for node in std::iter::once(id).chain(tcx.hir_parent_id_iter(id)) {
         let attrs = tcx.hir_attrs(node);
         if attrs.is_empty() {
@@ -315,15 +313,11 @@ pub(crate) fn template(
             |attr: Span| output.is_some_and(|expn| emitted_by(attr, expn)) || forwarded(node, attr);
         // A caller may supply a macro invocation instead of a plain
         // expression. Keep the inner expansion and its receiving site.
-        if !received
-            && let Some(guard) = receiver(tcx, sites, attrs, template_span)
+        if let Some(guard) = receiver(tcx, &mut sites.templates, attrs, template_span)
             && !skip(guard)
         {
             // The same inner guard can receive its input from distinct calls.
-            for site in call_chain(guard).take_while(|s| s.from_expansion()) {
-                hash_site(tcx, paths, site, &mut hash);
-            }
-            received = true;
+            hash_chain(paths, guard, &mut hash);
         }
         if let Some(trace) = hir::find_attr!(attrs, CfgAttrTrace(t) => t) {
             for (cfg, attr) in trace {
@@ -379,11 +373,10 @@ pub(crate) fn template(
             conditional.push((kind, fingerprint(values)));
         }
     }
-    let mut emitter = output;
-    if let Some((inputs, enclosing)) = projection {
-        emitter = enclosing;
+    let emitter = projection.map_or(output, |(inputs, enclosing)| {
         conditional.push((1, inputs));
-    }
+        enclosing
+    });
     let direct = (instance != template).then_some(instance);
     if let Some(expn) = emitter
         && let Some(inputs) = sites.conditional.get(&expn)

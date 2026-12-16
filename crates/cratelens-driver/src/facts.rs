@@ -270,21 +270,27 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             (site.from_expansion() && self.references[index].kind != "macro").then_some(id)
         });
         sites.outputs(self.tcx, ids);
-        for (index, id, site, original) in self.templates.drain(..) {
-            let r = &mut self.references[index];
-            let key = crate::macro_sites::template(
-                self.tcx,
-                id,
-                (site, original),
-                r.kind,
-                &r.source_module,
-                sites,
-                self.paths,
-            );
-            r.occurrence.0 = key.template;
-            r.substitution = key.direct;
-            r.forwarded = key.forwarded;
-            r.conditional = key.conditional;
+        // A macro can use the branch evidence of its own references.
+        for marker in [false, true] {
+            for &(index, id, site, original) in &self.templates {
+                let r = &mut self.references[index];
+                if (r.kind == "macro") != marker {
+                    continue;
+                }
+                let key = crate::macro_sites::template(
+                    self.tcx,
+                    id,
+                    (site, original),
+                    r.kind,
+                    &r.source_module,
+                    sites,
+                    self.paths,
+                );
+                r.occurrence.0 = key.template;
+                r.substitution = key.direct;
+                r.forwarded = key.forwarded;
+                r.conditional = key.conditional;
+            }
         }
         missing
     }
