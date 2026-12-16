@@ -2,7 +2,7 @@ use super::templates::{Parameter, Templates};
 use rustc_hir::intravisit::{self, Visitor};
 use rustc_hir::{self as hir, HirId, def_id::LocalDefId};
 use rustc_middle::ty::TyCtxt;
-use rustc_span::{BytePos, Span, SyntaxContext};
+use rustc_span::{BytePos, ExpnId, Span, SyntaxContext};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(super) fn call_chain(span: Span) -> impl Iterator<Item = Span> {
@@ -10,6 +10,10 @@ pub(super) fn call_chain(span: Span) -> impl Iterator<Item = Span> {
         s.from_expansion()
             .then(|| s.ctxt().outer_expn_data().call_site)
     })
+}
+
+pub(super) fn emitted_by(span: Span, expn: ExpnId) -> bool {
+    call_chain(span).any(|s| s.from_expansion() && s.ctxt().outer_expn() == expn)
 }
 
 // A macro can receive an expression or a whole item through another
@@ -29,119 +33,10 @@ pub(super) fn receiver(
     attrs: &[hir::Attribute],
     site: Span,
 ) -> Option<Span> {
-    guards(tcx, templates, attrs)
+    templates
+        .guards(tcx, attrs)
         .filter(|a| receives(*a, site))
         .max_by_key(|a| a.hi() - a.lo())
-}
-
-// A substituted attribute can be a lint. Require both an actual
-// conditional trace on the node and a gate in the matching template.
-fn guards(
-    tcx: TyCtxt<'_>,
-    templates: &mut Templates,
-    attrs: &[hir::Attribute],
-) -> impl Iterator<Item = Span> {
-    let wrappers = hir::find_attr!(attrs, CfgAttrTrace(t) => t);
-    let direct = hir::find_attr!(attrs, CfgTrace(t) => t);
-    wrappers
-        .into_iter()
-        .chain(direct)
-        .flatten()
-        .map(|(_, attr)| *attr)
-        .filter(move |a| templates.at(tcx, *a).is_some_and(|t| t.can_remove(*a)))
-}
-
-#[derive(Default)]
-pub(super) struct Siblings {
-    receivers: HashMap<SyntaxContext, usize>,
-    positions: HashMap<HirId, u64>,
-}
-
-impl Siblings {
-    fn index(tcx: TyCtxt<'_>, templates: &mut Templates, block: &hir::Block<'_>) -> Self {
-        let mut result = Self::default();
-        let mut groups = HashMap::<Span, Vec<_>>::new();
-        let exprs = block.stmts.iter().filter_map(|s| match s.kind {
-            hir::StmtKind::Expr(e) | hir::StmtKind::Semi(e) => Some(e),
-            _ => None,
-        });
-        for e in exprs.chain(block.expr) {
-            if e.span.from_expansion() && matches!(e.kind, hir::ExprKind::Block(..)) {
-                groups
-                    .entry(e.span.with_parent(None))
-                    .or_default()
-                    .push(e.hir_id);
-            }
-        }
-        for (span, mut ids) in groups {
-            let Some(template) = templates.at(tcx, span) else {
-                continue;
-            };
-            let projects = template.projects(span);
-            let variable = template.selects_iteration(span);
-            // An interpolated attribute can be an ordinary lint. Skip
-            // removable siblings without shifting the fixed ones.
-            let mut stable = false;
-            ids.retain(|&id| {
-                let fixed = guards(tcx, templates, tcx.hir_attrs(id)).next().is_none();
-                stable |= fixed;
-                fixed || !variable
-            });
-            if projects && stable {
-                *result.receivers.entry(span.ctxt()).or_default() += 1;
-            }
-            if ids.len() > 1 {
-                result.positions.extend(ids.into_iter().zip(0..));
-            }
-        }
-        result
-    }
-}
-
-// Two blocks may resolve one input through different imports. Only stable
-// siblings from the same template can also supply a relative position.
-pub(super) fn block_position(
-    tcx: TyCtxt<'_>,
-    id: HirId,
-    site: Span,
-    templates: &mut Templates,
-    blocks: &mut HashMap<HirId, Siblings>,
-) -> Option<(Span, Option<u64>)> {
-    let hir::Node::Expr(expr) = tcx.hir_node(id) else {
-        return None;
-    };
-    let span = expr.span;
-    if !matches!(expr.kind, hir::ExprKind::Block(..)) || !span.from_expansion() {
-        return None;
-    }
-    let parent = match tcx.parent_hir_node(id) {
-        hir::Node::Stmt(stmt) => tcx.parent_hir_node(stmt.hir_id),
-        parent => parent,
-    };
-    let hir::Node::Block(block) = parent else {
-        return None;
-    };
-    let template = templates.at(tcx, span)?;
-    let repeated = template.repetition(span).is_some();
-    if repeated && block.stmts.is_empty() {
-        return Some((span, None));
-    }
-    if !repeated && !(template.projects(span) && receives(span, site)) {
-        return None;
-    }
-    let siblings = blocks
-        .entry(block.hir_id)
-        .or_insert_with(|| Siblings::index(tcx, templates, block));
-    if repeated {
-        return Some((span, siblings.positions.get(&id).copied()));
-    }
-    if siblings.receivers.get(&span.ctxt()).copied().unwrap_or(0) > 1 {
-        return Some((span, None));
-    }
-    // Alternative definitions can wrap a single call. Only the receiving
-    // invocation can distinguish them from two written forwarding sites.
-    let caller = span.ctxt().outer_expn_data().call_site;
-    (span.ctxt() != block.span.ctxt() && caller.from_expansion()).then_some((caller, None))
 }
 
 // A reference and its emitting macro must use the same inputs. A

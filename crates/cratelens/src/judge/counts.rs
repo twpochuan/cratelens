@@ -11,8 +11,8 @@ pub(crate) struct Conditional {
     pub unresolved: bool,
     // Private evidence kinds: emitted cfg (0), projection (1), nested
     // expansion (2), forwarded path (3), outer and nested predicates
-    // (4, 5), resolved substitution (6), repeated block position (7)
-    // and an enclosing branch input (8).
+    // (4, 5), resolved substitution (6), stable sibling position (7)
+    // and branch inputs at selected (8) or matching ordinary sites (9).
     pub inputs: Vec<((u8, u64), u64)>,
 }
 
@@ -60,8 +60,10 @@ impl Copies {
             .iter()
             .filter_map(|(k, c)| (c.total == total).then_some(*k))
             .collect::<BTreeSet<_>>();
-        let position = |&(kind, _): &(u8, u64)| matches!(kind, 7 | 8);
-        if guards.len() < 2 || (common.is_empty() && !guards.keys().any(position)) {
+        // Only forwarded paths can occur in arbitrary numbers. Pair
+        // each sparse input with the bounded set of scalar witnesses.
+        let scalar = |&(kind, _): &(u8, u64)| matches!(kind, 0..=2 | 4..=9);
+        if guards.len() < 2 || (common.is_empty() && !guards.keys().any(scalar)) {
             return None;
         }
         let mut rows = Counts::default();
@@ -79,10 +81,10 @@ impl Copies {
                 row.sort_unstable();
                 // Compare each surviving guard only within its row.
                 // A copy without this guard adds neither a value nor capacity.
-                let positions = copy
+                let anchors = copy
                     .inputs
                     .iter()
-                    .filter(|(k, _)| position(k) && !common.contains(k))
+                    .filter(|(k, _)| scalar(k) && !common.contains(k))
                     .copied()
                     .collect::<Vec<_>>();
                 for &(key, value) in &copy.inputs {
@@ -97,11 +99,9 @@ impl Copies {
                             .or_default() += 1;
                     };
                     observe(None);
-                    // Keep each observed block or branch paired with
-                    // this guard, even when both columns are sparse.
-                    for &site in &positions {
-                        if site.0 != key {
-                            observe(Some(site));
+                    for &anchor in &anchors {
+                        if anchor.0 != key {
+                            observe(Some(anchor));
                         }
                     }
                 }
@@ -288,12 +288,12 @@ fn compare_surviving_guards_within_shared_positions() {
 }
 
 #[test]
-fn sparse_positions_keep_pairs_but_do_not_impute_missing_values() {
-    for position in [7, 8] {
+fn sparse_inputs_keep_pairs_but_do_not_impute_missing_values() {
+    for (position, guard) in [(7, 4), (8, 4), (5, 0), (9, 4)] {
         let a = ((position, 0), 1);
         let b = ((position, 0), 2);
-        let x = ((4, 0), 3);
-        let y = ((4, 0), 4);
+        let x = ((guard, 0), 3);
+        let y = ((guard, 0), 4);
         let u = ((3, 1), 5);
         for (next, conflict) in [
             ([vec![u, x, a], vec![b, y]], false),

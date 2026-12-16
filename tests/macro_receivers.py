@@ -1,6 +1,7 @@
 """Test caller inputs and conditional receivers using real starter allowances."""
 
 import json
+from macro_siblings import repeated_blocks
 from review_waivers import reviewed
 
 
@@ -32,7 +33,7 @@ only_from=[]
         result = json.loads(run(command, ws, status))
         rows = result["waiver_counts"]
         actual = {(c["rule"], c["key"]["kind"]): (c["observed"], c["allowed"], c["open"]) for c in rows}
-        assert len(rows) == len(actual)
+        assert len(rows) == len(actual), rows
         assert actual == {(r, k): v for r in ("direct", "gate") for k, v in counts.items()}, rows
         if status == 2:
             gaps = result["coverage"]["gaps"]
@@ -214,178 +215,6 @@ pub mod calls {
         accept(code.replace(varied, "any()=>a"), ["infra::write"])
         verify(code.replace(varied, "test=>a,not(test)=>b"), 2, {"call": (1, 1, 0)})
         verify(code.replace(varied, "any()=>a,any()=>b"), 1, {"call": (2, 1, 1)})
-
-
-def repeated_blocks(accept, verify):
-    # Both the inner and outer positions separately look like {0, 1}
-    # in each unit. The selected pairs change across the diagonal.
-    blocks = """pub mod infra { pub fn send() {} pub use send as a; pub use send as z; }
-pub mod calls {
-    macro_rules! batch { ($t:expr; $($n:literal: $($l:ident=>$r:ident),+);+) => {{ $({
-        let _ = $n;
-        $({
-            #[cfg(test)] use crate::infra::$l as dispatch;
-            #[cfg(not(test))] use crate::infra::$r as dispatch;
-            $t;
-        })+
-    })+ }} }
-    pub fn run() { batch!(dispatch(); ROWS); }
-}
-"""
-    steady = blocks.replace("ROWS", "1:z=>z,a=>a;2:z=>z,a=>a")
-    accept(steady, ["infra::z"])
-    expected = {"call": (2, 2, 0), "import": (4, 4, 0)}
-    verify(steady, 0, expected)
-    verify(blocks.replace("ROWS", "1:z=>a,a=>z;2:a=>z,z=>a"), 2, expected)
-
-    # A removable block around the caller input can leave multiple
-    # sets of attributed tokens. A fixed guard keeps position evidence.
-    selected = """pub mod infra { pub fn send() {} pub fn other() {} pub use send as a; pub use send as z; }
-pub mod calls {
-    macro_rules! batch { ($skip:meta; $t:expr; $($l:ident=>$r:ident),+) => {{
-        $(#[cfg_attr($skip,cfg(any()))] {
-            #[cfg(test)] use crate::infra::$l as dispatch;
-            #[cfg(not(test))] use crate::infra::$r as dispatch;
-            $t;
-        })+
-    }} }
-    pub fn run() { batch!(any(); dispatch(); ROWS); }
-}
-"""
-    accept(selected.replace("ROWS", "z=>z"), ["infra::z"])
-    first = {"call": (1, 1, 0), "import": (2, 2, 0)}
-    switch = selected.replace("ROWS", "z=>other,a=>z")
-    verify(switch, 2, first)
-    verify(selected.replace("ROWS", "z=>z,a=>other"), 2, first)
-    fixed = selected.replace("cfg_attr($skip", "cfg_attr(any()")
-    verify(fixed.replace("ROWS", "z=>z,a=>other"), 0, first)
-    # A removable sibling can precede or separate two fixed linted
-    # receivers. Only the fixed receivers supply a relative position.
-    mixed = selected.replace("$skip:meta; ", "").replace("$($l:ident", "$($g:meta; $l:ident")
-    mixed = mixed.replace("#[cfg_attr($skip,cfg(any()))]", "#[$g]").replace("any(); dispatch", "dispatch")
-    for rows, status in [
-        ("cfg(test);a=>a,allow(unused);a=>other,allow(unused);z=>z", 0),
-        ("allow(unused);z=>z,cfg(test);a=>a,allow(unused);a=>other", 0),
-        ("allow(unused);z=>other,cfg(test);a=>a,allow(unused);a=>z", 2),
-        ("cfg(test);a=>a,allow(unused);a=>z,allow(unused);z=>other", 2),
-    ]:
-        verify(mixed.replace("ROWS", rows), status, first)
-    # Only the ordinary unit hits other. No cross-unit decision is needed.
-    accept(switch, ["infra::other"])
-
-    # The first block of each repetition has position zero. Moving the
-    # selected alias between two written templates must still be visible.
-    twins = """pub mod infra { pub fn send() {} pub fn other() {} pub use send as a; pub use send as z; }
-pub mod calls {
-    macro_rules! route { ($t:expr; $($x:ident=>$y:ident),+; $($l:ident=>$r:ident),+) => {{
-        $({
-            #[cfg(test)] use crate::infra::$x as dispatch;
-            #[cfg(not(test))] use crate::infra::$y as dispatch;
-            $t;
-        })+
-        $({
-            #[cfg(test)] use crate::infra::$l as dispatch;
-            #[cfg(not(test))] use crate::infra::$r as dispatch;
-            $t;
-        })+
-    }} }
-    pub fn run() { route!(dispatch(); ROWS); }
-}
-"""
-    accept(twins.replace("ROWS", "z=>z,a=>other;a=>other,a=>other"), ["infra::z"])
-    verify(twins.replace("ROWS", "a=>other,a=>other;z=>z,a=>other"), 0, first)
-    verify(twins.replace("ROWS", "z=>other,a=>other;a=>z,a=>other"), 2, first)
-    verify(twins.replace("ROWS", "z=>z,a=>other;z=>z,a=>other"), 1,
-           {"call": (2, 1, 1), "import": (4, 2, 2)})
-
-    # Distinct receivers can also be written directly under the function.
-    # A conditional lint does not make a block optional.
-    written = """pub mod infra { pub fn send() {} pub fn other() {} pub use send as a; pub use send as z; }
-pub mod calls {
-    macro_rules! route { ($t:expr; $x:ident=>$y:ident; $l:ident=>$r:ident) => {
-        #[cfg_attr(all(),allow(unused))] {
-            #[cfg(test)] use crate::infra::$x as dispatch;
-            #[cfg(not(test))] use crate::infra::$y as dispatch;
-            $t;
-        }
-        {
-            #[cfg(test)] use crate::infra::$l as dispatch;
-            #[cfg(not(test))] use crate::infra::$r as dispatch;
-            $t;
-        }
-    } }
-    pub fn run() { route!{dispatch(); ROWS} }
-}
-"""
-    verify(written.replace("ROWS", "z=>z;a=>other"), 0, first)
-    split = written.replace("ROWS", "z=>other;a=>z")
-    verify(split, 2, first)
-    substituted = split.replace("($t:expr;", "($g:meta; $t:expr;").replace("route!{", "route!{allow(unused);")
-    for attrs in ("#[$g]", "#[$g] #[cfg_attr(test,allow(dead_code))]"):
-        verify(substituted.replace("#[cfg_attr(all(),allow(unused))]", attrs), 2, first)
-
-    # A test-only input can match a token group in just one build.
-    # It cannot double the draft for calls in an unconditional block.
-    optional = """#![allow(unused)]
-pub mod infra { pub fn write() {} pub fn a() {} pub fn b() {} }
-pub mod calls {
-    macro_rules! batch { ($t:expr; $($x:ident),+) => {{ $(
-        #[cfg_attr(any(), cfg(any()))] {
-            #[cfg(test)] let _ = crate::infra::$x;
-            $t;
-        }
-    )+ }} }
-    pub fn run() { batch!(crate::infra::write(); a,b); }
-}
-"""
-    accept(optional, ["infra::write"])
-    verify(optional, 0, {"call": (2, 2, 0)})
-    spare = optional.replace("let _ = crate::infra::$x", "use crate::infra::$x as spare")
-    verify(spare, 0, {"call": (2, 2, 0)})
-    verify(optional.replace("a,b);", "a,b,a);"), 1, {"call": (3, 2, 1)})
-    four = optional.replace("#[cfg(test)] ", "").replace("a,b);", "a,b,a,b);")
-    verify(four, 1, {"call": (4, 2, 2)})
-
-    # Both builds have the same individual block positions and guards.
-    # The matching pairs can still be disjoint.
-    pairs = """pub mod calls {
-    #[derive(Default)] pub struct First;
-    #[derive(Default)] pub struct Other;
-    impl First { pub fn write(&self) {} }
-    impl Other { pub fn write(&self) {} }
-    macro_rules! cols { ($($g:meta => $t:ty),+) => {{ $(
-        let v = <$t>::default();
-        #[$g] v.write();
-    )+ }} }
-    macro_rules! batch { ($e:expr; $($l:ty => $r:ty, $z:ty);+) => {{ $({
-        #[cfg(test)] type X = $l;
-        #[cfg(not(test))] type X = $r;
-        #[cfg(test)] type Y = $r;
-        #[cfg(not(test))] type Y = $l;
-        type Z = $z;
-        $e;
-    })+ }} }
-    pub fn run() { batch!(cols!(cfg_attr(any(),cfg(any()))=>X, cfg_attr(any(any()),cfg(any()))=>Y SPARE); ROWS); }
-}
-"""
-    # An extra method with a lint instead of a guard must not erase a swap.
-    # An extra row outside the repeated blocks can have no position.
-    # X has a guard while Z has none. Neither can cancel the inner pairs.
-    outside = "type X = First; type Y = Other; type Z = Other; $e;"
-    for spare, suffix, extra, n in [
-        ("", "", "", 2),
-        (",allow(unused)=>Z", ";Other=>Other,First", "", 3),
-        (",allow(unused)=>First", "", "", 4),
-        (",allow(unused)=>Z", ";Other=>Other,First", outside, 4),
-        (",allow(unused)=>Z", "", "type X = Other; type Y = Other; type Z = First; $e; $e;", 4),
-    ]:
-        program = pairs.replace("SPARE", spare).replace("ROWS", "ROWS" + suffix)
-        program = program.replace("})+ }} }", "})+ " + extra + " }} }")
-        stable = program.replace("ROWS", "First=>First,Other;Other=>Other,Other")
-        accept(stable, ["calls::First::write"])
-        verify(stable, 0, {"method": (n, n, 0)})
-        verify(program.replace("ROWS", "First=>Other,Other;Other=>First,Other"), 2, {"method": (n, n, 0)})
-        verify(program.replace("ROWS", "First=>First,Other;First=>First,Other"), 1, {"method": (n + 2, n, 2)})
 
 
 def guarded_owners(accept, verify):

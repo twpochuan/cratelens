@@ -89,10 +89,7 @@ pub(super) fn reconcile(
         for r in refs.iter_mut() {
             let template = r.occurrence.0;
             let instance = r.substitution.take();
-            let mut evidence = std::mem::take(&mut r.conditional)
-                .into_iter()
-                .map(|(kind, value)| ((kind, 0), value))
-                .collect::<Vec<_>>();
+            let mut evidence = std::mem::take(&mut r.conditional);
             let mut forwarded = std::mem::take(&mut r.forwarded);
             let mixed = ambiguous.contains(&template);
             let unresolved = mixed && instance.is_none();

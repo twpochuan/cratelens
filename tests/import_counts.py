@@ -139,10 +139,14 @@ pub mod nested {
     policy.write_text(reviewed(run([cli, "init"], ws)))
     # The direct parent can be the handwritten body or a generated block.
     statements = code.replace("=> {{", "=> {").replace("    }} }", "    } }")
+    array = code.replace("$({", "let _=[$({").replace("})+", "}),+];")
     # An earlier block can disappear without moving the selected site.
     removable = code.replace("$l:ident", "$g:meta, $l:ident").replace("$({", "$(#[cfg($g)] {")
     for variant, rows, status in [
         (code, "z=>z,a=>other", 0),
+        (array, "z=>z,a=>other", 0),
+        (array, "z=>other,a=>z", 2),
+        (array, "z=>z,z=>z", 1),
         (statements, "z=>z,a=>other", 0),
         (statements, "z=>other,a=>z", 2),
         (statements.replace("})+", "};)+"), "a=>z,z=>other", 2),

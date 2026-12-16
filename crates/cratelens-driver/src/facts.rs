@@ -85,7 +85,7 @@ pub(crate) struct Reference {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     forwarded: Vec<(u64, u64)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    conditional: Vec<(u8, u64)>,
+    conditional: Vec<((u8, u64), u64)>,
 }
 
 impl Reference {

@@ -1,11 +1,11 @@
 mod conditions;
 mod occurrences;
+mod siblings;
 mod substitutions;
 mod templates;
 
 use crate::workspace_paths::WorkspacePaths;
 pub(crate) use occurrences::Expansions;
-use occurrences::emitted_by;
 use rustc_ast::attr::data_structures::CfgEntry;
 use rustc_hir::{self as hir, HirId, def_id::DefId};
 use rustc_middle::ty::TyCtxt;
@@ -13,7 +13,7 @@ use rustc_span::hygiene::{ExpnData, MacroKind};
 use rustc_span::{DUMMY_SP, ExpnId, ExpnKind, LocalExpnId, Span, Symbol};
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use substitutions::{call_chain, receiver, receives};
+use substitutions::{call_chain, emitted_by, receiver, receives};
 use templates::fingerprint;
 
 // The pinned compiler assigns dense, append-only local expansion IDs but has no
@@ -192,7 +192,7 @@ pub(crate) struct Identity {
     pub template: u64,
     pub direct: Option<u64>,
     pub forwarded: Vec<(u64, u64)>,
-    pub conditional: Vec<(u8, u64)>,
+    pub conditional: Vec<((u8, u64), u64)>,
 }
 
 pub(crate) fn template(
@@ -205,7 +205,7 @@ pub(crate) fn template(
     paths: &mut WorkspacePaths,
 ) -> Identity {
     // Only a receiving guard gives caller input a new template.
-    // A block's template and position can only disprove a match.
+    // Sibling positions can only disprove a match.
     let mut template = site.from_expansion().then_some(site);
     let hash_chain = |paths: &mut WorkspacePaths, mut span: Span, hash: &mut DefaultHasher| {
         while span.from_expansion() {
@@ -214,8 +214,9 @@ pub(crate) fn template(
         }
         span
     };
-    let mut blocks = None;
+    let mut positions = None;
     let mut branches = Vec::new();
+    let mut ordinary = None;
     let mut child = id;
     // A guard on a generated module or impl can also receive a call.
     // A caller-supplied owner keeps its own body through all such guards.
@@ -224,14 +225,10 @@ pub(crate) fn template(
         |node: HirId, attr| (node.is_owner() || node.owner != id.owner) && receives(attr, owner);
     for node in std::iter::once(id).chain(tcx.hir_parent_id_iter(id)) {
         if node.owner == id.owner {
-            if let Some((span, index)) = substitutions::block_position(
-                tcx,
-                node,
-                site,
-                &mut sites.templates,
-                &mut sites.blocks,
-            ) {
-                let witness = blocks.get_or_insert_with(DefaultHasher::new);
+            if let Some((span, index)) =
+                siblings::position(tcx, node, site, &mut sites.templates, &mut sites.siblings)
+            {
+                let witness = positions.get_or_insert_with(DefaultHasher::new);
                 hash_chain(paths, span, witness);
                 index.hash(witness);
             }
@@ -240,9 +237,19 @@ pub(crate) fn template(
                 && let hir::ExprKind::If(cond, ..) = e.kind
                 && e.span.from_expansion()
                 && child != cond.hir_id
-                && let Some(&input) = sites.conditions.get(&cond.hir_id)
+                && let Some(&(input, selected)) = sites.conditions.get(&cond.hir_id)
             {
-                branches.push(input);
+                if selected {
+                    branches.push(input);
+                } else {
+                    // Alternative wrappers can test different arguments
+                    // around one unchanged call. Compare the inputs only
+                    // along the same path of generated conditions.
+                    let (path, values) = ordinary
+                        .get_or_insert_with(|| (DefaultHasher::new(), DefaultHasher::new()));
+                    hash_chain(paths, e.span, path);
+                    input.hash(values);
+                }
             }
             child = node;
         }
@@ -256,10 +263,13 @@ pub(crate) fn template(
     }
     let mut conditional = Vec::new();
     if !branches.is_empty() {
-        conditional.push((8, fingerprint(&branches)));
+        conditional.push(((8, 0), fingerprint(&branches)));
     }
-    if let Some(blocks) = blocks {
-        conditional.push((7, blocks.finish()));
+    if let Some((path, values)) = ordinary {
+        conditional.push(((9, path.finish()), values.finish()));
+    }
+    if let Some(positions) = positions {
+        conditional.push(((7, 0), positions.finish()));
     }
     let Some(template_span) = template else {
         return Identity {
@@ -371,18 +381,18 @@ pub(crate) fn template(
     // Conflicting predicates disprove a match without granting a new site.
     for (kind, values) in [(4, &guards), (5, &nested_guards), (0, &emitted)] {
         if !values.is_empty() {
-            conditional.push((kind, fingerprint(values)));
+            conditional.push(((kind, 0), fingerprint(values)));
         }
     }
     let emitter = projection.map_or(output, |(inputs, enclosing)| {
-        conditional.push((1, inputs));
+        conditional.push(((1, 0), inputs));
         enclosing
     });
     let direct = (instance != template).then_some(instance);
     if let Some(expn) = emitter
         && let Some(inputs) = sites.conditional.get(&expn)
     {
-        conditional.push((2, fingerprint(inputs)));
+        conditional.push(((2, 0), fingerprint(inputs)));
     }
     let forwarded = emitter
         .filter(|_| direct.is_some())

@@ -81,7 +81,7 @@ pub(crate) struct Reference {
     #[serde(default)]
     pub forwarded: Vec<(u64, u64)>,
     #[serde(default)]
-    pub conditional: Vec<(u8, u64)>,
+    pub conditional: Vec<((u8, u64), u64)>,
     #[serde(default)]
     pub target_module: String,
     #[serde(default)]

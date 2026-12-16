@@ -1,4 +1,4 @@
-use super::substitutions::{self, Substitutions, call_chain, input_node};
+use super::substitutions::{self, Substitutions, call_chain, emitted_by, input_node};
 use super::templates::{Parameter, Templates, fingerprint};
 use rustc_hir::{self as hir, HirId, def_id::LocalDefId};
 use rustc_middle::ty::TyCtxt;
@@ -23,10 +23,10 @@ pub(crate) struct Expansions {
     roots: BTreeMap<BytePos, Span>,
     nested: HashMap<SyntaxContext, Vec<Span>>,
     matched: HashMap<HirId, Option<u64>>,
-    pub(super) conditions: HashMap<HirId, u64>,
+    pub(super) conditions: HashMap<HirId, (u64, bool)>,
     markers: HashMap<ExpnId, BranchInputs>,
     pub(super) templates: Templates,
-    pub(super) blocks: HashMap<HirId, substitutions::Siblings>,
+    pub(super) siblings: HashMap<HirId, super::siblings::Siblings>,
     parameters: HashMap<LocalDefId, Vec<Parameter<LocalDefId>>>,
 }
 
@@ -286,7 +286,9 @@ impl Expansions {
                 .take_while(|s| s.from_expansion())
                 .map(|s| s.ctxt().outer_expn())
                 .find(|e| self.selector(tcx, e.expn_data().call_site));
-            if selector.is_none() && !self.selector(tcx, expr.span) {
+            // The rule can select a different branch body in each build
+            // even when the entire repetition survives.
+            if selector.is_none() && self.repetition(tcx, expr.span).is_none() {
                 continue;
             }
             let direct = self
@@ -296,7 +298,8 @@ impl Expansions {
                 continue;
             }
             let witness = fingerprint(&direct);
-            self.conditions.insert(cond.hir_id, witness);
+            let selected = selector.is_some() || self.selected(tcx, expr.span);
+            self.conditions.insert(cond.hir_id, (witness, selected));
             let Some(expn) = selector else { continue };
             let last = (id, cond.hir_id);
             self.markers
@@ -441,8 +444,4 @@ impl Expansions {
         }
         selected.then(|| (fingerprint(&inputs.uncertain), enclosing))
     }
-}
-
-pub(super) fn emitted_by(span: Span, expn: ExpnId) -> bool {
-    call_chain(span).any(|s| s.from_expansion() && s.ctxt().outer_expn() == expn)
 }

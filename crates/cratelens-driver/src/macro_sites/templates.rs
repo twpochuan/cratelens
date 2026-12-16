@@ -41,6 +41,23 @@ impl Templates {
         }
     }
 
+    // A substituted attribute can be a lint. Require both an actual
+    // conditional trace on the node and a gate in the matching template.
+    pub(super) fn guards(
+        &mut self,
+        tcx: TyCtxt<'_>,
+        attrs: &[hir::Attribute],
+    ) -> impl Iterator<Item = Span> {
+        let wrappers = hir::find_attr!(attrs, CfgAttrTrace(t) => t);
+        let direct = hir::find_attr!(attrs, CfgTrace(t) => t);
+        wrappers
+            .into_iter()
+            .chain(direct)
+            .flatten()
+            .map(|(_, attr)| *attr)
+            .filter(move |a| self.at(tcx, *a).is_some_and(|t| t.can_remove(*a)))
+    }
+
     // Two written guards can receive a caller expression even without
     // repetition. Only repeated guards can select different iterations.
     pub(super) fn repeated_guard(&mut self, tcx: TyCtxt<'_>, attr: Span) -> bool {
