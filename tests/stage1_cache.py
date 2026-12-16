@@ -20,11 +20,20 @@ def inspect_cache(cli, ws, env):
     assert "must be absolute" in relative and not (ws / "local").exists()
     other = base.parent / "unmanaged" / directory.name
     other.mkdir(parents=True)
-    (other / "owner").write_text("someone else")
-    unknown = command(args, ws, {**env, "CRATELENS_CACHE_DIR": str(other.parent)})
+    isolated = {**env, "CRATELENS_CACHE_DIR": str(other.parent)}
+    missing = command(args, ws, isolated)
+    assert "cache size: unknown" in missing and "not owned" not in missing
+    assert not list(other.iterdir())
+    marker = other / "owner"
+    valid = b"CrateLens dependency cache 1\n"
+    invalid = valid.replace(b"1", b"0")
+    marker.write_bytes(invalid)
+    unknown = command(args, ws, isolated)
     assert "cache size: unknown" in unknown and "not owned" in unknown
-    assert list(other.iterdir()) == [other / "owner"]
-    assert (other / "owner").read_text() == "someone else"
+    assert list(other.iterdir()) == [marker] and marker.read_bytes() == invalid
+    marker.write_bytes(valid)
+    assert "cache size: 0 bytes" in command(args, ws, isolated)
+    assert list(other.iterdir()) == [marker] and marker.read_bytes() == valid
 
 
 def check_size(cli, ws, env):
@@ -38,6 +47,7 @@ def check_size(cli, ws, env):
     info = command([cli, "doctor"], ws, env)
     assert f"cache size: {size} bytes" in info, info
     assert "1024 MiB across projects" in info
+    assert "open or lock" in info and "writable" in info
     assert {p: (p.stat().st_size, p.stat().st_mtime_ns) for p in directory.rglob("*") if p.is_file()} == {
         p: (stat.st_size, stat.st_mtime_ns) for p, stat in files.items()
     }

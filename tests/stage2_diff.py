@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 
 import comparison_controls
+import comparison_render
 from review_waivers import reviewed
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -309,6 +310,7 @@ def main():
         comparison_controls.profile_witnesses(offline / "profiles", run, POLICY)
         comparison_controls.preview(offline / "preview", run, POLICY, SRC)
         comparison_controls.cycle_bundle(offline / "cycles", run)
+        comparison_render.verify(offline / "render", run, git)
         first_use(offline / "first use")
         policy_examples(offline / "policy examples")
         w = offline / "workspace"

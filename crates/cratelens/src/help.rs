@@ -214,8 +214,9 @@ The default output includes the compiler release, commit, host and sysroot.
 Default doctor also shows the dependency cache and its current logical
 size. Set CRATELENS_CACHE_DIR to an absolute parent directory to isolate
 a project. CrateLens uses cratelens-cargo-v1 inside it and retains up to
-1 GiB across projects between runs. A relative path, busy cache or setup
-failure uses a temporary build. A cold check may take longer.
+1 GiB across projects between runs. A relative path or a failure to open
+or lock the cache triggers a temporary build. If Cargo later fails to write,
+choose a writable cache directory and retry.
 
 If the driver cannot load or the compiler does not match
   A different rustc release stops the check before the driver loads.

@@ -1,6 +1,7 @@
 mod sarif;
 
 use super::{Format, Report, Severity};
+use crate::compare::code_span;
 use std::io::{self, Write};
 
 fn scope(r: &Report, out: &mut impl Write, markdown: bool) -> io::Result<()> {
@@ -14,26 +15,34 @@ fn scope(r: &Report, out: &mut impl Write, markdown: bool) -> io::Result<()> {
             .map(|(name, run)| (name.as_str(), &run.execution)),
     ) {
         let quote = |s: &str| if markdown { escape(s) } else { s.to_owned() };
+        let scenario = if markdown {
+            escape_label(scenario)
+        } else {
+            scenario.to_owned()
+        };
         if let Some(c) = &run.compiler {
             writeln!(
                 out,
                 "- {} host {} (rustc {})",
-                quote(scenario),
+                scenario,
                 quote(&c.host),
                 quote(&c.release)
             )?;
         }
         if let Some(c) = &run.configuration {
-            let tick = if markdown { "`" } else { "" };
-            writeln!(
-                out,
-                "- {} configuration {tick}profile={} target={} features={} all_features={} no_default_features={}{tick}",
-                quote(scenario),
-                quote(&c.profile),
-                quote(&c.target),
-                quote(&c.requested_features.join(",")),
+            let config = format!(
+                "profile={} target={} features={} all_features={} no_default_features={}",
+                c.profile,
+                c.target,
+                c.requested_features.join(","),
                 c.all_features,
                 c.no_default_features
+            );
+            writeln!(
+                out,
+                "- {} configuration {}",
+                scenario,
+                if markdown { code_span(&config) } else { config }
             )?;
         }
         let mut locations = std::collections::BTreeSet::new();
@@ -202,6 +211,14 @@ fn escape(s: &str) -> String {
         .replace(['\r', '\n'], " ")
 }
 
+// A pattern such as *test*.rs must remain distinct from test.rs after rendering.
+fn escape_label(s: &str) -> String {
+    escape(s)
+        .replace('*', r"\*")
+        .replace('_', r"\_")
+        .replace('~', r"\~")
+}
+
 pub(super) fn markdown(r: &Report, mut out: impl Write) -> io::Result<()> {
     let notice = r.policy_notice();
     if let Some(changes) = &r.comparison {
@@ -220,10 +237,10 @@ pub(super) fn markdown(r: &Report, mut out: impl Write) -> io::Result<()> {
     for (name, run) in &r.scenarios {
         writeln!(
             out,
-            "- Scenario `{}`: {} (`{}`)",
-            escape(name),
+            "- Scenario {}: {} ({})",
+            code_span(name),
             run.verdict,
-            escape(
+            code_span(
                 run.execution
                     .scenario
                     .as_deref()
@@ -280,13 +297,13 @@ pub(super) fn markdown(r: &Report, mut out: impl Write) -> io::Result<()> {
             writeln!(
                 out,
                 "| {} | {} | {} | {} | {} |",
-                escape(&f.rule),
-                escape(from),
-                escape(to),
-                escape(&place),
+                escape_label(&f.rule),
+                escape_label(from),
+                escape_label(to),
+                escape_label(&place),
                 details
                     .iter()
-                    .map(|s| escape(s))
+                    .map(|s| escape_label(s))
                     .collect::<Vec<_>>()
                     .join("<br>")
             )?;
@@ -294,9 +311,9 @@ pub(super) fn markdown(r: &Report, mut out: impl Write) -> io::Result<()> {
                 writeln!(
                     out,
                     "| | {} | {} | {}:{}:{} | {} references |",
-                    escape(&hop.paths.source),
-                    escape(&hop.paths.target),
-                    escape(&hop.location.file),
+                    escape_label(&hop.paths.source),
+                    escape_label(&hop.paths.target),
+                    escape_label(&hop.location.file),
                     hop.location.line,
                     hop.location.column,
                     hop.count
@@ -310,14 +327,14 @@ pub(super) fn markdown(r: &Report, mut out: impl Write) -> io::Result<()> {
             writeln!(
                 out,
                 "- {} ({} to {}): {} observed, {} allowed, {} open ({}) in {}",
-                escape(&w.rule),
-                escape(&w.key.source),
-                escape(&w.key.target),
+                code_span(&w.rule),
+                code_span(&w.key.source),
+                code_span(&w.key.target),
                 w.observed,
                 w.allowed,
                 w.open,
                 w.status,
-                escape(&w.scenario)
+                code_span(&w.scenario)
             )?;
         }
     }
@@ -329,10 +346,10 @@ pub(super) fn markdown(r: &Report, mut out: impl Write) -> io::Result<()> {
         for (rule, roots) in &execution.usage_roots {
             writeln!(
                 out,
-                "- Usage roots for `{}` in `{}`: `{}`",
-                escape(rule),
-                escape(scenario),
-                escape(&serde_json::to_string(roots)?)
+                "- Usage roots for {} in {}: {}",
+                code_span(rule),
+                code_span(scenario),
+                code_span(&serde_json::to_string(roots)?)
             )?;
         }
     }

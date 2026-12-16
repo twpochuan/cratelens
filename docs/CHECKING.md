@@ -20,7 +20,8 @@ A compiler-generated path such as `app::{impl#2}::run` can refer to another decl
 
 1. Save the last trusted report. With the new checker, run the same builds and policy with `--strict-waivers`. Expect old keys to appear as unused and previously waived violations to reopen.
 2. Locate each finding with `paths.source`, `paths.target`, `via` and the source location. Compare the actual declaration and scope. The report may classify a change as `identity_changed`. A missing counterpart does not prove a fix.
-3. For each grant you still approve, copy its exact rule, scenario and key from `waiver_counts`. Review the count separately. Remove superseded entries and check again. Never substitute the displayed Rust paths for the key.
+3. Skip any key whose source or target starts with `unproven:rust1[`. It cannot be waived. A finding in a nested function can still cause a `VIOLATION` after you approve every proposal from `init`.
+4. For each grant you still approve, copy its exact rule, scenario and key from `waiver_counts`. Review the count separately. Remove superseded entries and check again. Never substitute the displayed Rust paths for the key.
 
 For `public_api_forbid`, review the affected public positions. A parameter containing `(Input, Input)` exposes `Input` once. A second parameter or a return value exposing `Input` adds another occurrence. A grant covers a quantity under one key, so moving an exposure without increasing the total can keep the grant valid. If a returned type belongs to another workspace crate, follow the related location back to the public entry. Several routes to the same field still expose one field. For a bound on an inherent impl, inspect the public member named in the finding. Another member with the same constraint has its own key. Discard proposals from unreleased development builds and review a fresh draft against the last trusted policy.
 

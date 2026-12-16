@@ -23,7 +23,9 @@ pub(crate) fn inspect(
     if let Some(policy) = manifest {
         manifest::check(root, selection, host, policy, &mut out);
     }
-    if let Some(policy) = limits {
+    if let Some(policy) = limits
+        && policy.has_thresholds()
+    {
         limits::check(root, policy, &mut out);
     }
     out
