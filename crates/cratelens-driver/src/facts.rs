@@ -274,7 +274,13 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         for (index, id, site, original) in self.templates.drain(..) {
             let r = &mut self.references[index];
             let key = crate::macro_sites::template(
-                self.tcx, id, site, original, r.kind, sites, self.paths,
+                self.tcx,
+                id,
+                (site, original),
+                r.kind,
+                &r.source_module,
+                sites,
+                self.paths,
             );
             r.occurrence.0 = key.template;
             r.substitution = key.direct;

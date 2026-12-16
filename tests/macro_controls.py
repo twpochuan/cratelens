@@ -2,6 +2,7 @@
 
 import json
 import tomllib
+import conditional_counts
 from review_waivers import reviewed
 
 
@@ -160,6 +161,7 @@ pub mod calls {
             "direct": 3, "gate": 3
         }, report
 
+    conditional_counts.verify(ws, cli, run, code)
 
 def external_cycles(top, cli, run):
     # Moving an external path dependency or changing its line endings

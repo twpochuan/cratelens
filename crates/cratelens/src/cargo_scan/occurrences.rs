@@ -1,6 +1,15 @@
 use crate::judge::{Identity, Reference};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
+
+// A library and binary can share their file, module name and call sites.
+// Only observations of the same logical Cargo target can conflict.
+pub(super) fn in_target(target: &str, site: u64) -> u64 {
+    let mut hash = DefaultHasher::new();
+    (target, site).hash(&mut hash);
+    hash.finish()
+}
 
 // A test harness can add a namesake before or after a shared producer.
 // Reconcile only compiler-identified macros in the same Cargo target.
@@ -53,7 +62,6 @@ fn shadows(references: &mut [Reference]) {
 // observation with no forwarded inputs must also participate.
 pub(super) fn reconcile(
     references: &mut [Reference],
-    gaps: &mut Vec<String>,
     observations: Vec<(std::ops::Range<usize>, String)>,
     ambiguous: BTreeMap<u64, String>,
 ) {
@@ -74,11 +82,12 @@ pub(super) fn reconcile(
         }
     }
     let mut prior = BTreeMap::new();
-    let mut guards = BTreeMap::<_, (BTreeSet<u64>, usize, String)>::new();
+    let mut gaps = BTreeMap::<u64, Rc<str>>::new();
+    let mut guards = BTreeMap::<_, Counts>::new();
     for (range, label) in observations {
         let unit = range.start;
         let refs = &mut references[range];
-        let mut local = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut local = BTreeMap::<_, BTreeMap<_, usize>>::new();
         for r in refs.iter_mut() {
             let template = r.occurrence.0;
             let instance = r.substitution.take();
@@ -87,16 +96,10 @@ pub(super) fn reconcile(
                 .map(|(kind, value)| ((kind, 0), value))
                 .collect::<Vec<_>>();
             let mut forwarded = std::mem::take(&mut r.forwarded);
-            if let Some(unit_label) = ambiguous.get(&template) {
-                if prior
-                    .insert(template, unit)
-                    .is_some_and(|other| other != unit)
-                {
-                    gaps.push(format!(
-                        "driver_io_error: {unit_label}: ambiguous conditional macro substitutions across units at {}:{}:{}, showing confirmed minimum counts", r.file, r.line, r.column
-                    ));
-                }
-            } else if let Some(instance) = instance {
+            let unresolved = ambiguous.get(&template);
+            if unresolved.is_none()
+                && let Some(instance) = instance
+            {
                 // A constant arm can erase the common path of two other
                 // observations. Retain their evidence for conflict checks.
                 forwarded.retain(|&(path, value)| {
@@ -118,20 +121,22 @@ pub(super) fn reconcile(
                 (r.occurrence.0, leaf).hash(&mut hash);
                 r.occurrence.0 = hash.finish();
             }
-            for (kind, value) in evidence {
-                local
-                    .entry((r.occurrence.0, kind, r.file.clone(), r.line, r.column))
-                    .or_default()
-                    .insert(value);
+            let site = r.occurrence.0;
+            if let Some(name) = unresolved {
+                if prior.insert(site, unit).is_some_and(|other| other != unit) {
+                    gaps.entry(site).or_insert_with(|| format!(
+                        "driver_io_error: {name}: ambiguous conditional macro substitutions across units at {}:{}:{}, showing confirmed minimum counts", r.file, r.line, r.column
+                    ).into());
+                }
+            } else {
+                for (kind, value) in evidence {
+                    let key = (site, kind, r.file.clone(), r.line, r.column);
+                    *local.entry(key).or_default().entry(value).or_default() += 1;
+                }
             }
         }
         for (key, observed) in local {
-            let (all, largest, name) = guards.entry(key).or_default();
-            *largest = (*largest).max(observed.len());
-            all.extend(observed);
-            if name.is_empty() || label < *name {
-                name.clone_from(&label);
-            }
+            guards.entry(key).or_default().observe(observed, &label);
         }
         // Two references in one unit can have the same displayed location
         // and different routes. Preserve both before combining units.
@@ -144,12 +149,45 @@ pub(super) fn reconcile(
             }
         }
     }
-    for ((_, _, file, line, column), (all, largest, label)) in guards {
-        if all.len() > largest {
-            gaps.push(format!(
-                "driver_io_error: {label}: incompatible conditional macro evidence across units at {file}:{line}:{column}, split the call sites and recheck"
-            ));
+    for ((site, _, file, line, column), counts) in guards {
+        if counts.conflict() {
+            gaps.entry(site).or_insert_with(|| format!(
+                "driver_io_error: {}: incompatible conditional macro evidence across units at {file}:{line}:{column}, split the call sites and recheck", counts.label
+            ).into());
         }
+    }
+    // A later unit can invalidate an earlier match. Keep this uncertainty
+    // on every copy until a rule actually needs its occurrence count.
+    if !gaps.is_empty() {
+        for r in references {
+            r.count_gap = gaps.get(&r.occurrence.0).cloned();
+        }
+    }
+}
+
+#[derive(Default)]
+struct Counts {
+    maxima: BTreeMap<u64, usize>,
+    largest: usize,
+    label: String,
+}
+
+impl Counts {
+    fn observe(&mut self, values: BTreeMap<u64, usize>, label: &str) {
+        self.largest = self.largest.max(values.values().sum());
+        for (value, count) in values {
+            let seen = self.maxima.entry(value).or_default();
+            *seen = (*seen).max(count);
+        }
+        if self.label.is_empty() || label < self.label.as_str() {
+            label.clone_into(&mut self.label);
+        }
+    }
+
+    // AAB and ABB require incompatible copies. AAB already covers AB.
+    // A conflict cannot establish a larger grantable count.
+    fn conflict(&self) -> bool {
+        self.maxima.values().sum::<usize>() > self.largest
     }
 }
 
@@ -164,4 +202,26 @@ fn site(r: &Reference) -> impl Ord + '_ {
         r.origin_key.name(&r.origin),
         r.occurrence.0,
     )
+}
+
+#[test]
+fn reconcile_repeated_witnesses_in_either_unit_order() {
+    for (a, b, conflict) in [
+        ("aab", "abb", true),
+        ("aab", "ab", false),
+        ("aab", "baa", false),
+        ("ab", "bc", true),
+    ] {
+        for units in [[a, b], [b, a]] {
+            let mut counts = Counts::default();
+            for unit in units {
+                let mut observed = BTreeMap::new();
+                for witness in unit.bytes() {
+                    *observed.entry(u64::from(witness)).or_default() += 1;
+                }
+                counts.observe(observed, unit);
+            }
+            assert_eq!(counts.conflict(), conflict, "{units:?}");
+        }
+    }
 }

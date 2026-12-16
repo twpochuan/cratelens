@@ -126,6 +126,12 @@ impl Expansions {
         }
     }
 
+    pub(super) fn can_remove(&mut self, tcx: TyCtxt<'_>, attr: Span) -> bool {
+        self.templates
+            .at(tcx, attr)
+            .is_some_and(|t| t.can_remove(attr))
+    }
+
     // A surrounding invocation such as select!(arm, call!()) can also
     // decide which copy survives. A macro cannot select itself.
     fn selected(&mut self, tcx: TyCtxt<'_>, site: Span) -> bool {

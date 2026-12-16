@@ -158,6 +158,7 @@ pub(super) fn cycles(
     rule: &CycleRule,
     refs: &[Reference],
     out: &mut Vec<Finding>,
+    gaps: &mut BTreeSet<String>,
 ) {
     let mut units = BTreeSet::new();
     let mut modules = BTreeMap::new();
@@ -174,6 +175,7 @@ pub(super) fn cycles(
         name
     };
     let mut edges = Edges::new();
+    let mut uncertain = BTreeMap::new();
     let mut forward = Links::new();
     let mut reverse = Links::new();
     for r in refs.iter().filter(|r| r.is_dependency()) {
@@ -201,6 +203,9 @@ pub(super) fn cycles(
         if from == to {
             continue;
         }
+        if let Some(gap) = &r.count_gap {
+            uncertain.insert(r.occurrence.0, gap);
+        }
         edges
             .entry(from.clone())
             .or_default()
@@ -224,6 +229,13 @@ pub(super) fn cycles(
         let mut internal = Vec::new();
         for a in component {
             for b in forward[a].intersection(component) {
+                if !uncertain.is_empty() {
+                    for (_, _, site) in edges[a][b].keys() {
+                        if let Some(gap) = uncertain.get(site) {
+                            gaps.insert(gap.to_string());
+                        }
+                    }
+                }
                 internal.push(hop(a, b, &edges, Some(&ranks)));
             }
         }

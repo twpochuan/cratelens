@@ -323,7 +323,8 @@ pub(crate) fn init(strict_deps: bool) -> ExitCode {
             }
         }
         Err(e) => {
-            eprintln!("driver_io_error: draft policy: {e}");
+            let detail = e.strip_prefix("driver_io_error: ").unwrap_or(&e);
+            eprintln!("INCOMPLETE\ndriver_io_error: draft policy: {detail}");
             ExitCode::from(2)
         }
     }

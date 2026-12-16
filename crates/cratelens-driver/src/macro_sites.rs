@@ -10,7 +10,7 @@ use rustc_hir::{self as hir, HirId, def_id::DefId};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::hygiene::{ExpnData, MacroKind};
 use rustc_span::{DUMMY_SP, ExpnId, ExpnKind, LocalExpnId, Span, Symbol};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use substitutions::call_chain;
 use templates::fingerprint;
@@ -200,9 +200,9 @@ pub(crate) struct Identity {
 pub(crate) fn template(
     tcx: TyCtxt<'_>,
     id: HirId,
-    mut span: Span,
-    original: Span,
+    (mut span, original): (Span, Span),
     kind: &str,
+    module: &str,
     sites: &mut Expansions,
     paths: &mut WorkspacePaths,
 ) -> Identity {
@@ -215,6 +215,8 @@ pub(crate) fn template(
         None
     };
     let mut hash = DefaultHasher::new();
+    // The same source file can be compiled under several module paths.
+    module.hash(&mut hash);
     let map = tcx.sess.source_map();
     // Direct references inside a function pointer retain their own
     // parameter sites. The public signature still counts the outer slot.
@@ -233,11 +235,26 @@ pub(crate) fn template(
         span = span.ctxt().outer_expn_data().call_site;
     }
     let mut optional = None;
+    let mut predicates = BTreeSet::new();
     // Repetitions can substitute different cfg predicates at the same span.
     // Hash rustc's spelling, not its session-local spans and symbol IDs.
     // Optional cfg_attr output can vary even when the same call survives.
     for node in std::iter::once(id).chain(tcx.hir_parent_id_iter(id)) {
         let attrs = tcx.hir_attrs(node);
+        if let Some(trace) = hir::find_attr!(attrs, CfgAttrTrace(t) => t) {
+            for (cfg, attr) in trace {
+                if attr.from_expansion()
+                    && !output.is_some_and(|expn| emitted_by(*attr, expn))
+                    && sites.can_remove(tcx, *attr)
+                {
+                    conditions::predicate_sources(cfg, &mut |input| {
+                        if span.contains(input) {
+                            predicates.insert(input.lo() - span.lo());
+                        }
+                    });
+                }
+            }
+        }
         if let Some(trace) = hir::find_attr!(attrs, CfgTrace(t) => t) {
             for (cfg, attr) in trace {
                 if output.is_some_and(|expn| emitted_by(*attr, expn)) {
@@ -274,6 +291,11 @@ pub(crate) fn template(
     let projection = sites.identify(tcx, id, template_span, output, &mut hash);
     let instance = hash.finish();
     let mut conditional = Vec::new();
+    // A condition can survive even when cfg_attr did not emit a cfg.
+    // Conflicting predicates disprove a match without granting a new site.
+    if !predicates.is_empty() {
+        conditional.push((4, fingerprint(&predicates)));
+    }
     if let Some(optional) = optional {
         conditional.push((0, optional.finish()));
     }

@@ -51,6 +51,8 @@ pub(crate) struct Reference {
     pub restricted_trait: bool,
     #[serde(default)]
     pub uncertain_parameter: bool,
+    #[serde(skip)]
+    pub count_gap: Option<Rc<str>>,
     pub categories: (String, String),
     pub source_index: u32,
     pub target_index: u32,
@@ -340,13 +342,20 @@ pub(crate) fn distinct(findings: Vec<Finding>) -> Vec<Finding> {
         .collect()
 }
 
-pub(crate) fn direct(rules: &[Rule], refs: &[Reference]) -> Vec<Finding> {
+pub(crate) fn direct(
+    rules: &[Rule],
+    refs: &[Reference],
+    gaps: &mut BTreeSet<String>,
+) -> Vec<Finding> {
     let mut findings = Vec::new();
     for rule in rules {
         for r in refs.iter().filter(|r| r.is_dependency()) {
             if (matches(&rule.from, &r.source_module) || matches(&rule.from, &r.source))
                 && let Some(hit) = r.denied(&rule.to, &rule.id, &rule.reason)
             {
+                if let Some(gap) = &r.count_gap {
+                    gaps.insert(gap.to_string());
+                }
                 findings.push(hit);
             }
         }
@@ -401,7 +410,7 @@ mod tests {
         let hits = [hit];
         let mut report = crate::report::Report {
             gating: true,
-            findings: direct(&rules, &hits),
+            findings: direct(&rules, &hits, &mut BTreeSet::new()),
             ..Default::default()
         };
         report.finish();

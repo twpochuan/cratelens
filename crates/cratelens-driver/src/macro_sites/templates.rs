@@ -66,6 +66,7 @@ pub(super) struct Template {
     repetitions: Vec<(Span, bool)>,
     inputs: Vec<Span>,
     conditions: Vec<(Span, bool)>,
+    gates: Vec<Span>,
 }
 
 impl Template {
@@ -129,7 +130,7 @@ impl Template {
             {
                 let variable = conditions::has_input(inner);
                 shared |= !repeated && variable;
-                if conditions::gates(inner) {
+                if conditions::gates(inner, &mut self.gates) {
                     *guard.get_or_insert(false) |= variable;
                 }
                 previous = None;
@@ -169,6 +170,11 @@ impl Template {
             .rev()
             .find(|(group, _)| group.contains(span))
             .copied()
+    }
+
+    // A sibling attribute can select a lint on this same statement.
+    pub(super) fn can_remove(&self, attr: Span) -> bool {
+        self.repetition(attr).is_some() && self.gates.iter().any(|&site| attr.contains(site))
     }
 
     pub(super) fn guarded(&self, outer: Span, call: Span) -> bool {
