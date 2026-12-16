@@ -54,6 +54,7 @@ include_tests=false
                 assert f["related"][0]["file"] == "demo/src/lib.rs"
     config.write_text(policy("dep::Blocked"))
     parents(ws, caller, peer, source, check)
+    defaults(ws, caller, peer, source, check)
     producers(ws, caller, peer, source, check)
     objects(top / "objects", cli, check)
     receivers(top / "receivers", check)
@@ -92,6 +93,30 @@ impl Read for V { type Item=Blocked; fn read(self)->Self::Item { Blocked } }
         assert sorted((h["rule"], h["paths"]["source"].split("::")[-1], h["paths"]["target"])
                       for h in hits) == [(r, m, "dep::Blocked") for r in rules for m in ("Item", "read")], hits
 
+    # Each build exports half of a method lookup. Neither client can call it.
+    source.write_text("#[cfg(not(test))] pub use dep::V; #[cfg(test)] pub use dep::Read as _;")
+    consume(caller, "let _ = V.read();", b"E0599")
+    check(ws, 0)
+
+
+def defaults(ws, caller, peer, source, check):
+    peer.write_text("""pub struct Blocked;
+#[derive(Default)] pub struct First;
+#[derive(Default)] pub struct Second;
+#[derive(Default)] pub struct Wrap<T>(pub T);
+pub trait Family<A, B: Default = Wrap<A>> { fn get(&self) -> B { B::default() } }
+impl Family<First> for () {}
+impl Wrap<Second> { pub fn leak(self) -> Blocked { Blocked } }
+""")
+    for argument in ["First", "Second"]:
+        source.write_text("pub use dep::Family as _; pub struct V; "
+                          f"impl dep::Family<dep::{argument}> for V {{}}")
+        exposed = argument == "Second"
+        consume(caller, "let _ = V.get().leak();", None if exposed else b"E0599")
+        hits = check(ws, int(exposed))["findings"]
+        assert sorted((f["rule"], f["paths"]["source"], f["paths"]["target"]) for f in hits) == [
+            (r, "dep::Wrap::leak", "dep::Blocked") for r in ("all", "visible") if exposed], hits
+
 
 def producers(ws, caller, peer, source, check):
     bridge = ws / "bridge/src/lib.rs"
@@ -126,13 +151,14 @@ only_from=[]
         ("*", selected, "1u8.run();", ["other"]),
         ("{Other,Selected}", selected, "1u8.run();", ["other"]),
         ("{Selected,Other}", "pub use bridge::*;", "1u8.run();", []),
+        ("Selected", "use bridge::*;" + method, "call();", ["other"]),
         ("*", "use dep::Selected;" + method, "call();", ["other"]),
         ("*", "use dep::Selected; pub fn call() {}", "call();", ["chosen", "other"]),
     ]:
         bridge.write_text(f"pub use dep::{export};")
         source.write_text("#![allow(unused_imports)]\n" + facade)
         consume(caller, body)
-        checks_method = facade.startswith("use dep::Selected;")
+        checks_method = facade.startswith("use ")
         config.write_text(usage + (banned if checks_method else ""))
         hits = check(ws, int(bool(unused)))["findings"]
         assert sorted((h["rule"], h["paths"]["source"]) for h in hits if h["kind"] == "unreferenced") == [
@@ -142,7 +168,10 @@ only_from=[]
         for hit in extra:
             if facade.endswith(method):
                 assert (hit["kind"], hit["severity"], hit["paths"]["source"]) == ("method", "error", "demo::call")
-                assert set(hit["via"]) == {"dep::Ext::run", "dep::Selected::run"}, hit
+                expected = {"dep::Ext::run", "dep::Selected::run"}
+                if facade.startswith("use bridge::"):
+                    expected.add("bridge::Selected::run")
+                assert set(hit["via"]) == expected, hit
             else:
                 assert (hit["kind"], hit["severity"]) == ("rule_target_absent", "warning"), hit
 
@@ -161,6 +190,8 @@ impl Provide<u8> for () { fn deliver(&self)->u8 { 7 } }
 impl Provide<Blocked> for () { fn deliver(&self)->Blocked { Blocked(9) } }
 impl View<A> for () {}
 impl View<B> for () {}
+pub trait Access<T:Map> { type Out: Provide<T::Item>; fn read(self) -> Self::Out; }
+impl Access<B> for () { type Out = (); fn read(self) {} }
 """)
     code = library(top, "demo", '[dependencies]\ndep={path="../dep"}\n')
     caller = library(top, "client", '[dependencies]\ndemo={path="../demo"}\n')
@@ -172,14 +203,22 @@ impl View<B> for () {}
         methods += (f"pub fn view_{first + second}() -> (&'static dyn dep::View<dep::{first}>,"
                     f"&'static dyn dep::View<dep::{second}>) {{ (&(), &()) }}\n")
     prefix = "#![allow(non_snake_case)]\npub trait Public: dep::View<dep::B> {}\nimpl Public for () {}\n"
+    prefix += """pub use dep::Provide as _;
+pub trait PublicRead: dep::Access<dep::B> {}
+impl PublicRead for () {}
+pub trait PublicValue { type Value: dep::View<dep::B>; fn value(self) -> Self::Value; }
+impl PublicValue for () { type Value = (); fn value(self) {} }
+"""
     code.write_text(prefix + methods)
     consume(caller, """fn read<T:Public>(t:T)->u8 { t.deliver().0 }
-        let _ = (read(()), view_AA().1.deliver(), view_AB().1.deliver().0,
+        fn indirect<T:PublicRead>(t:T)->u8 { t.read().deliver().0 }
+        fn by_value<T:PublicValue>(t:T)->u8 { t.value().deliver().0 }
+        let _ = (indirect(()), by_value(()), read(()), view_AA().1.deliver(), view_AB().1.deliver().0,
                  view_BA().0.deliver().0, view_BB().1.deliver().0);""")
     hits = check(root, 1)["findings"]
     assert sorted((h["rule"], h["paths"]["source"], h["paths"]["target"]) for h in hits) == [
         (r, "demo::" + s, "dep::Blocked") for r in ["all", "visible"]
-        for s in ["Public", "view_AB", "view_BA", "view_BB"]], hits
+        for s in ["Public", "PublicRead", "PublicValue::Value", "view_AB", "view_BA", "view_BB"]], hits
     config.write_text(reviewed(subprocess.check_output([cli, "init"], cwd=root).decode()))
     check(root, 0, "--strict-waivers")
     code.write_text(prefix + methods.replace("view_AB()", "view_AB(_: Option<dep::Blocked>)"))
@@ -203,18 +242,31 @@ impl dyn Service {
 }
 pub fn view() -> &'static dyn Service { &() }
 mod private {
+    pub trait Slot<T> {}
+    impl Slot<u8> for () {}
+    impl Slot<u16> for () {}
+    impl dyn Slot<u16> { pub fn specific(&self) -> crate::Blocked { crate::Blocked } }
+    #[derive(Default)] pub struct Value<T>(pub T);
+    impl Value<u16> { pub fn extra(self) -> crate::Blocked { crate::Blocked } }
     pub struct Wrap<T, const N: usize>(pub T);
     impl Wrap<Option<u8>, 2> { pub fn reveal(self) -> crate::Blocked { crate::Blocked } }
 }
+pub fn value() -> &'static dyn private::Slot<TYPE> { &() }
+pub trait Get<A: Default=private::Value<TYPE>> { fn wrapped(&self) -> A { A::default() } }
+impl Get for () {}
 pub fn get() -> private::Wrap<Option<TYPE>, SIZE> { private::Wrap(None) }
 """
     for ty, size, hit in [("u8", "2", True), ("u8", "1", False), ("u16", "2", False)]:
         lib.write_text(body.replace("TYPE", ty).replace("SIZE", size))
         consume(caller, "let _: (Blocked, Blocked) = (view().read(), view().hidden());")
         consume(caller, "let _: Blocked = get().reveal();", None if hit else b"E0599")
+        consume(caller, "let _: (Blocked,Blocked) = (value().specific(), ().wrapped().extra());",
+                None if ty == "u16" else b"E0599")
         hits = check(root, 1)["findings"]
         expected = [("all", "hidden"), ("all", "read"), ("visible", "read")]
         if hit:
             expected.extend([("all", "reveal"), ("visible", "reveal")])
+        if ty == "u16":
+            expected.extend((r, m) for r in ("all", "visible") for m in ("specific", "extra"))
         assert sorted((f["rule"], f["paths"]["source"].split("::")[-1]) for f in hits) == sorted(expected), hits
         assert all(f["paths"]["target"] == "demo::Blocked" for f in hits), hits

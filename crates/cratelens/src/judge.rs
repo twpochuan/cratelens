@@ -24,6 +24,8 @@ pub(crate) struct Declaration {
     #[serde(default)]
     pub parents: Vec<Parent>,
     #[serde(default)]
+    pub defaults: Vec<((String, u32), Option<u128>)>,
+    #[serde(default)]
     pub inferred_in: Option<u32>,
     #[serde(default)]
     pub linked: Vec<String>,
@@ -38,7 +40,8 @@ pub(crate) struct Declaration {
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct FactoryTrait {
     pub path: String,
-    pub indirect: Option<(u32, u32)>,
+    pub indirect_method: Option<u32>,
+    pub object_trait: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
@@ -84,8 +87,7 @@ pub(crate) struct Reference {
     pub unresolved_projection: bool,
     pub categories: (String, String),
     pub api_instances: Option<Vec<u128>>,
-    #[serde(default)]
-    pub trait_default: bool,
+    pub trait_default: Option<u32>,
     pub source_index: u32,
     pub target_index: u32,
     pub module_index: u32,

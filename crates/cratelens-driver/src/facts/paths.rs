@@ -3,9 +3,9 @@ use super::{Collector, Export};
 use crate::compiler;
 use crate::symbols::definition_path;
 use rustc_hir::def::{DefKind, Namespace, Res};
-use rustc_hir::def_id::DefId;
+use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::{self as hir, ExprKind, HirId, Node};
-use rustc_span::{Span, kw};
+use rustc_span::{Span, Symbol, kw};
 use std::collections::HashSet;
 
 impl<'tcx> Collector<'_, 'tcx> {
@@ -32,6 +32,30 @@ impl<'tcx> Collector<'_, 'tcx> {
         self.record(id, target, span, kind, via);
     }
 
+    // Trait lookup records the import ID, but a glob can introduce an
+    // alias. Follow its name only when the selected trait identifies it.
+    fn trait_name(&mut self, import: LocalDefId, owner: DefId) -> Symbol {
+        let tcx = self.tcx;
+        if let Some(names) = tcx.resolutions(()).glob_map.get(&import)
+            && let Some(leaf) = compiler::imported(tcx, import, &mut self.import_leaves)
+            && let Some(module) = leaf.path.res.type_ns.and_then(|r| r.opt_def_id())
+            && tcx.def_kind(module) == DefKind::Mod
+        {
+            let scope = tcx.parent_module(leaf.id).to_def_id();
+            let mut aliases = compiler::children(tcx, module).iter().filter(|c| {
+                c.res.opt_def_id() == Some(owner)
+                    && names.contains(&c.ident.name)
+                    && c.vis.is_accessible_from(scope, tcx)
+            });
+            if let Some(alias) = aliases.next()
+                && aliases.next().is_none()
+            {
+                return alias.ident.name;
+            }
+        }
+        tcx.item_name(owner)
+    }
+
     // Method syntax has no written trait path. rustc retains the
     // transitive import IDs for each candidate at this expression.
     pub(super) fn trait_route(&mut self, id: HirId, declared: DefId, prior: usize) {
@@ -49,7 +73,7 @@ impl<'tcx> Collector<'_, 'tcx> {
                 .map(|i| {
                     (
                         i,
-                        self.tcx.item_name(owner),
+                        self.trait_name(i, owner),
                         owner,
                         format!("::{}", self.tcx.item_name(declared)),
                     )

@@ -3,10 +3,8 @@
 use rustc_hir as hir;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, Upcast};
-use rustc_privacy::DefIdVisitor;
 use rustc_span::Span;
 use std::collections::{HashMap, HashSet};
-use std::ops::ControlFlow;
 
 // Multiple instances can expose different methods at the same position.
 // The map keys alone determine the forbidden type count.
@@ -16,7 +14,7 @@ pub(super) struct Exposures<'tcx> {
     pub unresolved: HashSet<DefId>,
     // A direct leak remains reportable even without a callable path through it.
     pub restricted: bool,
-    pub returned_object: Option<DefId>,
+    pub returned_objects: HashSet<DefId>,
 }
 
 impl Exposures<'_> {
@@ -26,7 +24,7 @@ impl Exposures<'_> {
             definitions: HashMap::new(),
             unresolved: HashSet::new(),
             restricted: false,
-            returned_object: None,
+            returned_objects: HashSet::new(),
         }
     }
 }
@@ -85,8 +83,18 @@ fn clauses<'tcx>(
                             && !item.is_impl_trait_in_trait()
                             && !(object && tcx.generics_require_sized_self(item.def_id))
                         {
-                            let bounds = tcx.explicit_item_bounds(item.def_id).skip_binder();
-                            work.extend(ty::elaborate::elaborate(tcx, bounds.iter().map(|b| b.0)));
+                            let args = if tcx.generics_of(item.def_id).own_params.is_empty()
+                                && !t.trait_ref.has_escaping_bound_vars()
+                            {
+                                t.trait_ref.args
+                            } else {
+                                ty::GenericArgs::identity_for_item(tcx, item.def_id)
+                            };
+                            let bounds = tcx
+                                .explicit_item_bounds(item.def_id)
+                                .iter_instantiated_copied(tcx, args)
+                                .map(|b| b.skip_norm_wip().0);
+                            work.extend(ty::elaborate::elaborate(tcx, bounds));
                         }
                     }
                 }
@@ -123,36 +131,14 @@ pub(super) fn signature_types<'tcx>(
     symbols
 }
 
-// Privacy depends on the result seen by rustc, not on every type a
-// caller can learn from the supertraits of its public bounds.
-struct Privacy<'tcx>(TyCtxt<'tcx>);
-
-impl<'tcx> DefIdVisitor<'tcx> for Privacy<'tcx> {
-    type Result = ControlFlow<()>;
-
-    fn tcx(&self) -> TyCtxt<'tcx> {
-        self.0
-    }
-
-    fn visit_def_id(&mut self, id: DefId, _: &str, _: &dyn std::fmt::Display) -> Self::Result {
-        if self.0.visibility(id).is_public() {
-            ControlFlow::Continue(())
-        } else {
-            ControlFlow::Break(())
-        }
-    }
-}
-
 pub(super) fn result_types<'tcx>(tcx: TyCtxt<'tcx>, owner: DefId, ty: Ty<'tcx>) -> Exposures<'tcx> {
     let mut symbols = signature_types(tcx, owner, ty);
-    if let ty::Dynamic(bounds, _) = ty.peel_refs().kind() {
-        symbols.returned_object = bounds.principal().map(|p| p.def_id());
-    }
+    symbols.returned_objects = crate::receivers::objects(ty);
     symbols.restricted = symbols
         .definitions
         .keys()
         .any(|&id| !tcx.visibility(id).is_public())
-        && Privacy(tcx).visit(ty).is_break();
+        && crate::receivers::restricted(tcx, ty);
     symbols
 }
 
@@ -183,7 +169,8 @@ fn gather<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, symbols: &mut Exposures<'tcx>) 
                         let root = reference.with_self_ty(tcx, part).upcast(tcx);
                         clauses(tcx, [root], symbols, &mut pending);
                     }
-                    principal
+                    symbols.definitions.entry(principal).or_default().push(part);
+                    continue;
                 }
                 ty::Alias(.., alias) => {
                     let id = crate::compiler::alias_id(alias.kind);

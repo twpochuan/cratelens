@@ -290,9 +290,12 @@ mod inside {
 }
 pub fn view() -> &'static dyn inside::Factory { &Maker }
 """
+    boxed = dynamic.replace("pub struct Maker", "struct Maker").replace(
+        "&'static dyn inside::Factory { &Maker }", "Box<dyn inside::Factory> { Box::new(Maker) }")
     for source, call in [
         (code + child + "impl<T:inside::Factory> Service for T {}", indirect),
         (dynamic, "let _: Record = view().make();"),
+        (boxed, "let _: Record = view().make();"),
     ]:
         lib.write_text(source)
         consume(caller, call)
@@ -309,6 +312,23 @@ pub fn view() -> &'static dyn inside::Factory { &Maker }
         hit, = check(root, 1)["findings"]
         assert hit["rule"] == "record" and hit["paths"]["target"] == "demo::Record"
     config.write_text(policy)
+    bundle = boxed.replace("pub fn view() -> Box<dyn inside::Factory> { Box::new(Maker) }", """
+pub struct Bundle { pub factory: Box<dyn inside::Factory> }
+pub fn view() -> Bundle { Bundle { factory: Box::new(Maker) } }
+""")
+    for visible in (True, False):
+        lib.write_text(bundle if visible else bundle.replace("pub factory:", "pub(crate) factory:"))
+        consume(caller, "let _: Record = view().factory.make();", None if visible else b"E0616")
+        report = check(root, 2 if visible else 0)
+        assert len(report["coverage"]["gaps"]) == int(visible)
+    sized = dynamic.replace("make(&self) -> crate::Record;", "make(&self) -> crate::Record where Self:Sized;")
+    lib.write_text(sized)
+    consume(caller, "let _ = view().make();", b"Sized")
+    check(root, 0)
+    lib.write_text(sized + "pub use inside::Factory;")
+    consume(caller, "let _ = Maker.make();")
+    hit, = check(root, 1)["findings"]
+    assert hit["via"] == ["demo::inside::Factory"]
     lib.write_text(dynamic.replace("pub fn view", "fn view"))
     consume(caller, "let _: Record = view().make();", b"E0425")
     check(root, 0)

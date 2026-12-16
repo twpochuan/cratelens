@@ -19,6 +19,7 @@ mod facts;
 mod identity;
 mod inputs;
 mod macro_sites;
+mod receivers;
 mod symbols;
 mod usage;
 mod workspace;

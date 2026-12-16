@@ -70,9 +70,9 @@ impl BoundaryPolicy {
                         continue;
                     }
                     let route = r.impl_trait.as_ref().and_then(|factory| {
-                        let access = match factory.indirect {
+                        let access = match factory.indirect_method {
                             None => interface::Route::default(),
-                            Some((method, _)) => *constructors
+                            Some(method) => *constructors
                                 .get_or_insert_with(|| interface::constructors(refs))
                                 .get(&(r.unit.as_str(), method))?,
                         };

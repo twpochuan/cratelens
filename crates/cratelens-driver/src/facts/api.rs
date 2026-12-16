@@ -4,7 +4,6 @@ use crate::symbols::{api_kind, definition_path};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::{self as hir, HirId, ItemKind};
-use rustc_middle::ty::TypeVisitableExt;
 use rustc_span::Span;
 
 use std::collections::HashSet;
@@ -81,55 +80,29 @@ impl<'tcx> Collector<'_, 'tcx> {
                 continue;
             };
             hit.restricted_trait |= types.restricted;
-            hit.returned_object = types.returned_object == Some(target);
+            hit.returned_object = types.returned_objects.contains(&target);
             hit.unresolved_projection = types.unresolved.contains(&target);
             if parts.is_empty() {
                 continue;
             }
-            // A default such as B = Wrap<A> can refer to many specializations.
-            // Anonymous imports supply lookup only for the existing impls.
+            // Anonymous imports follow implementations in the loaded units.
             if tcx.def_kind(def) == DefKind::Trait
                 && let hir::Node::GenericParam(param) = tcx.hir_node(id)
-                && let default = tcx
+                && tcx
                     .type_of(param.def_id)
                     .instantiate_identity()
                     .skip_norm_wip()
-                && default.ty_adt_def().is_some_and(|adt| adt.did() == target)
-                && let Some(index) = tcx
-                    .generics_of(def)
-                    .param_def_id_to_index(tcx, param.def_id.to_def_id())
+                    .ty_adt_def()
+                    .is_some_and(|adt| adt.did() == target)
             {
-                hit.trait_default = true;
-                let mut instances = Vec::new();
-                let concrete = tcx.all_impls(def).all(|imp| {
-                    let tr = tcx
-                        .impl_trait_ref(imp)
-                        .instantiate_identity()
-                        .skip_norm_wip();
-                    let arg = tr.args.type_at(index as usize);
-                    if arg.has_non_region_param() || arg.has_aliases() {
-                        return false;
-                    }
-                    instances.extend(arg.walk().filter_map(|part| {
-                        let ty = part.as_type()?;
-                        (ty.ty_adt_def()?.did() == target).then_some(ty)
-                    }));
-                    true
-                });
-                if concrete {
-                    hit.api_instances = instances
-                        .into_iter()
-                        .map(|ty| crate::usage::instance(tcx, ty))
-                        .collect();
-                }
-            } else {
-                // Returning Self does not open new specializations.
-                hit.api_instances = parts
-                    .into_iter()
-                    .filter(|&part| !target.is_local() || Some(part) != receiver)
-                    .map(|ty| crate::usage::instance(tcx, ty))
-                    .collect();
+                hit.trait_default = Some(param.def_id.local_def_index.as_u32());
             }
+            // Returning Self does not open new specializations.
+            hit.api_instances = parts
+                .into_iter()
+                .filter(|&part| !target.is_local() || Some(part) != receiver)
+                .map(|ty| crate::receivers::instance(tcx, ty))
+                .collect();
         }
     }
 
@@ -181,7 +154,14 @@ impl<'tcx> Collector<'_, 'tcx> {
             &source,
             (id, span),
             kind,
-            signature_types(self.tcx, definition.to_def_id(), ty),
+            if matches!(
+                self.tcx.def_kind(definition),
+                DefKind::Field | DefKind::Static { .. } | DefKind::Const | DefKind::AssocConst
+            ) {
+                result_types(self.tcx, definition.to_def_id(), ty)
+            } else {
+                signature_types(self.tcx, definition.to_def_id(), ty)
+            },
         );
     }
 

@@ -83,8 +83,8 @@ pub(crate) struct Reference {
     categories: (&'static str, &'static str),
     #[serde(skip_serializing_if = "Option::is_none")]
     api_instances: Option<Vec<u128>>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    trait_default: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trait_default: Option<u32>,
     source_index: u32,
     target_index: u32,
     module_index: u32,
@@ -386,7 +386,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
                 crate::identity::category(self.tcx.def_kind(resolved)),
             ),
             api_instances: None,
-            trait_default: false,
+            trait_default: None,
             source_index: owner.index.as_u32(),
             target_index: resolved.index.as_u32(),
             module_index: module.index.as_u32(),

@@ -27,10 +27,11 @@ type Links<'a> = BTreeMap<Node<'a>, Vec<(Node<'a>, &'a Reference, Option<u128>)>
 
 // A public receiver alone does not make a private path to a trait
 // usable. Include anonymous imports that enable method lookup.
-fn named<'a>(links: &Links<'a>, mut pending: Vec<Node<'a>>) -> BTreeSet<Node<'a>> {
+fn named<'a>(links: &Links<'a>, seeds: &[Node<'a>]) -> BTreeSet<(&'a str, Node<'a>)> {
+    let mut pending: Vec<_> = seeds.iter().map(|&node| (node.0, node)).collect();
     let mut names = BTreeSet::new();
-    while let Some(node) = pending.pop() {
-        if names.insert(node)
+    while let Some((root, node)) = pending.pop() {
+        if names.insert((root, node))
             && let Some(edges) = links.get(&node)
         {
             for &(target, edge, _) in edges {
@@ -40,7 +41,7 @@ fn named<'a>(links: &Links<'a>, mut pending: Vec<Node<'a>>) -> BTreeSet<Node<'a>
                         .as_ref()
                         .is_some_and(|d| d.trait_member.is_none())
                 {
-                    pending.push(target);
+                    pending.push((root, target));
                 }
             }
         }
@@ -64,6 +65,7 @@ pub(crate) fn exposed<'a>(
     let mut links = Links::new();
     let seeds: Vec<_> = seeds.collect();
     let mut linked = BTreeMap::new();
+    let mut defaults = BTreeMap::new();
     let mut inherited = BTreeMap::new();
     for r in refs
         .clone()
@@ -72,6 +74,12 @@ pub(crate) fn exposed<'a>(
         if let Some(d) = &r.usage {
             let root = (r.target_unit.as_str(), r.target_index);
             linked.insert(root.0, &d.linked);
+            for ((unit, index), ty) in &d.defaults {
+                defaults
+                    .entry((unit.as_str(), *index))
+                    .or_insert_with(Vec::new)
+                    .push((root.0, *ty));
+            }
             for edge in &d.parents {
                 let target = (edge.member.0.as_str(), edge.member.1);
                 let child = (edge.child.0.as_str(), edge.child.1);
@@ -142,7 +150,7 @@ pub(crate) fn exposed<'a>(
         }
     }
 
-    let names = named(&links, seeds.clone());
+    let names = named(&links, &seeds);
     let mut exposed = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut pending: VecDeque<_> = seeds
@@ -174,7 +182,7 @@ pub(crate) fn exposed<'a>(
             if let Some(d) = &r.usage
                 && let Some((unit, index)) = &d.trait_member
                 && linked.contains_key(unit.as_str())
-                && !names.contains(&(unit.as_str(), *index))
+                && !names.contains(&(root, (unit.as_str(), *index)))
             {
                 // A reachable child is sufficient only in a crate that loaded
                 // the implementation providing the supertrait obligation.
@@ -207,11 +215,21 @@ pub(crate) fn exposed<'a>(
             // Bound arguments already supply their actual types at the
             // use site. Reopening the declaration would admit every
             // specialization of the generic default.
-            let instances = match (r.trait_default, access) {
-                (true, Access::Bound) => continue,
-                (true, Access::Named) => None,
-                _ => r.api_instances.as_ref(),
-            };
+            if let Some(index) = r.trait_default {
+                if access == Access::Bound {
+                    continue;
+                }
+                if let Some(impls) = defaults.get(&(node.0, index)) {
+                    for &(provider, ty) in impls {
+                        if loaded(provider) {
+                            pending.push_back((target, ty, next_route, root, Access::Named));
+                        }
+                    }
+                }
+                if access == Access::Anonymous {
+                    continue;
+                }
+            }
             let next = if back_to_enum {
                 Access::Variant
             } else if r.usage.is_none() && r.categories.1 == "trait" {
@@ -225,7 +243,7 @@ pub(crate) fn exposed<'a>(
             } else {
                 Access::Named
             };
-            if let Some(instances) = instances {
+            if let Some(instances) = &r.api_instances {
                 pending.extend(
                     instances
                         .iter()
@@ -253,7 +271,8 @@ pub(super) fn constructors(refs: &[Reference]) -> BTreeMap<Node<'_>, Route<'_>> 
         .map(|r| (r.target_unit.as_str(), r.target_index))
         .collect();
     for r in refs {
-        if let Some((method, tr)) = r.impl_trait.as_ref().and_then(|f| f.indirect)
+        if let Some(f) = &r.impl_trait
+            && let (Some(method), Some(tr)) = (f.indirect_method, f.object_trait)
             && objects.contains(&(r.unit.as_str(), tr))
         {
             visible.entry((&r.unit, method)).or_insert(Route {

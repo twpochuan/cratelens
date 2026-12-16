@@ -415,19 +415,22 @@ pub(crate) fn written_clause<'tcx>(
     trait_id: DefId,
     position: rustc_span::Span,
 ) -> Option<ty::Clause<'tcx>> {
-    let mut matches =
-        tcx.explicit_clauses_of(owner)
-            .clauses
-            .iter()
-            .filter_map(|&(clause, span)| {
-                (span == position && clause.as_trait_clause()?.def_id() == trait_id)
-                    .then_some(clause)
-            });
+    let item = tcx.def_kind(owner) == DefKind::AssocTy && tcx.trait_of_assoc(owner).is_some();
+    let clauses = if item {
+        tcx.explicit_item_bounds(owner).skip_binder()
+    } else {
+        tcx.explicit_clauses_of(owner).clauses
+    };
+    let mut matches = clauses.iter().filter_map(|&(clause, span)| {
+        (span == position && clause.as_trait_clause()?.def_id() == trait_id).then_some(clause)
+    });
     let first = matches.next()?;
     // A concrete where subject is a separate public position. Substituting
     // that subject into each predicate would count it again through Self.
     let subject = first.as_trait_clause()?.skip_binder().self_ty();
-    (matches!(subject.kind(), ty::Param(_)) && matches.all(|c| c == first)).then_some(first)
+    let declared = item && matches!(subject.kind(), ty::Alias(.., a) if alias_id(a.kind) == owner);
+    ((declared || matches!(subject.kind(), ty::Param(_))) && matches.all(|c| c == first))
+        .then_some(first)
 }
 
 pub(crate) fn trait_target(tcx: TyCtxt<'_>, id: DefId) -> Option<DefId> {

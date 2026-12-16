@@ -124,8 +124,8 @@ construction and macro or derive output count. Raw memory is out of scope.
 
 For exposed trait impls, omit allowed_traits to allow any trait within
 only_from, use [] for none, or list paths such as ["core::convert::From"].
-If allowed_traits depends on an uncertain impl, expect INCOMPLETE and
-no draft from init. A violation of only_from still stands."#,
+If allowed_traits needs an unconfirmed impl, as with Box<dyn Factory>,
+expect INCOMPLETE and no draft. An only_from violation still stands."#,
     ),
     (
         "layers",
