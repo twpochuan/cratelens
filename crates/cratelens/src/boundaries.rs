@@ -2,7 +2,7 @@ mod bindings;
 mod graph;
 mod rules;
 
-use crate::judge::{Reference, matches as path_matches};
+use crate::judge::{CountChecks, Reference, matches as path_matches};
 use crate::report::Finding;
 pub(crate) use bindings::link_bindings;
 pub(crate) use rules::{
@@ -16,7 +16,16 @@ use std::collections::BTreeSet;
 pub(crate) struct BoundaryResult {
     pub findings: Vec<Finding>,
     pub gaps: Vec<String>,
-    pub position_gaps: BTreeSet<String>,
+    pub count_gaps: BTreeSet<String>,
+    counts: CountChecks,
+}
+
+impl BoundaryResult {
+    fn record(&mut self, r: &Reference, mut hit: Finding) {
+        self.counts
+            .hit(&mut hit, r.repeated_site, r.count_evidence.as_ref());
+        self.findings.push(hit);
+    }
 }
 
 fn allowed(patterns: &[String], r: &Reference) -> bool {
@@ -57,12 +66,12 @@ impl BoundaryPolicy {
                         && let Some(hit) = r.denied(&rule.forbid_types, &rule.id, &rule.reason)
                     {
                         if r.uncertain_parameter {
-                            result.position_gaps.insert(format!(
+                            result.count_gaps.insert(format!(
                                 "driver_io_error: {}: cannot match expanded parameters at {}:{}:{} to the public signature. Spell out the parameters and recheck",
                                 rule.id, r.file, r.line, r.column
                             ));
                         }
-                        result.findings.push(hit);
+                        result.record(r, hit);
                     }
                 }
                 continue;
@@ -81,7 +90,7 @@ impl BoundaryPolicy {
                         if let Some(trait_path) = &r.impl_trait {
                             finding.via.push(trait_path.clone());
                         }
-                        result.findings.push(finding);
+                        result.record(r, finding);
                     }
                 }
                 continue;
@@ -91,7 +100,7 @@ impl BoundaryPolicy {
                     && let Some(mut finding) = r.denied(&rule.targets, &rule.id, &rule.reason)
                 {
                     finding.allowed_from = rule.only_from.clone();
-                    result.findings.push(finding);
+                    result.record(r, finding);
                 }
             }
             if !r.is_dependency() {
@@ -110,22 +119,34 @@ impl BoundaryPolicy {
                     if let (Some(a), Some(b)) = (tier(&source), tier(&dest))
                         && a < b
                     {
-                        result.findings.push(r.hit(&rule.id, &rule.reason));
+                        result.record(r, r.hit(&rule.id, &rule.reason));
                     }
                 }
             }
-            self.module_direction(r, &workspace, &mut result.findings);
+            self.module_direction(r, &workspace, &mut result);
         }
         for rule in &self.acyclic {
-            graph::cycles(self, rule, refs, &mut result.findings);
+            graph::cycles(
+                self,
+                rule,
+                refs,
+                &mut result.findings,
+                &mut result.count_gaps,
+            );
         }
+        std::mem::take(&mut result.counts).finish(&mut result.count_gaps);
         result.findings = crate::judge::distinct(result.findings);
         result.gaps.sort();
         result.gaps.dedup();
         result
     }
 
-    fn module_direction(&self, r: &Reference, workspace: &BTreeSet<&str>, out: &mut Vec<Finding>) {
+    fn module_direction(
+        &self,
+        r: &Reference,
+        workspace: &BTreeSet<&str>,
+        out: &mut BoundaryResult,
+    ) {
         let krate = crate_name(&r.source_module);
         let Some(policy) = self.modules.get(krate) else {
             return;
@@ -155,10 +176,13 @@ impl BoundaryPolicy {
             true
         };
         if !permitted {
-            out.push(r.hit(
-                &format!("modules.{krate}"),
-                "The destination owner lies outside the allowed dependency direction.",
-            ));
+            out.record(
+                r,
+                r.hit(
+                    &format!("modules.{krate}"),
+                    "The destination owner lies outside the allowed dependency direction.",
+                ),
+            );
         }
     }
 }

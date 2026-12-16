@@ -1,7 +1,8 @@
 use super::rules::{BoundaryPolicy, CycleRule, Scope};
-use crate::judge::Reference;
+use crate::judge::{Conditional, Copies, Reference};
 use crate::report::{Finding, Hop, Location, Paths};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::rc::Rc;
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct Node {
@@ -13,7 +14,12 @@ struct Node {
 // unrelated conditional imports or impls. Count sites on the logical
 // direction, preserving simultaneous references at the same position.
 type EdgeSite = (Location, String, u64);
-type Sites = BTreeMap<EdgeSite, BTreeSet<(String, String, usize)>>;
+#[derive(Default)]
+struct Occurrences {
+    instances: BTreeSet<(String, String, usize)>,
+    evidence: Vec<Rc<Conditional>>,
+}
+type Sites = BTreeMap<EdgeSite, Occurrences>;
 type Edges = BTreeMap<Node, BTreeMap<Node, Sites>>;
 type Links = BTreeMap<Node, BTreeSet<Node>>;
 
@@ -103,7 +109,12 @@ type Ranks<'a> = BTreeMap<(&'a str, &'a str), BTreeMap<&'a EdgeSite, usize>>;
 // Compute cycles before dropping the unit identity. Otherwise two mutually
 // exclusive directions could form a cycle. Number only the sites in cycles,
 // once per logical edge and in source order regardless of Cargo message order.
-fn cyclic_sites<'a>(parts: &'a [BTreeSet<Node>], edges: &'a Edges) -> Ranks<'a> {
+fn cyclic_sites<'a>(
+    parts: &'a [BTreeSet<Node>],
+    edges: &'a Edges,
+    gaps: &mut BTreeSet<String>,
+) -> Ranks<'a> {
+    let mut guards = BTreeMap::<_, Copies>::new();
     let mut ranks = Ranks::new();
     for part in parts {
         for from in part {
@@ -112,12 +123,23 @@ fn cyclic_sites<'a>(parts: &'a [BTreeSet<Node>], edges: &'a Edges) -> Ranks<'a> 
                     let union = ranks.entry((&from.name, &to.name)).or_default();
                     for (site, at_site) in sites {
                         let largest = union.entry(site).or_default();
-                        *largest = (*largest).max(at_site.len());
+                        *largest = (*largest).max(at_site.instances.len());
+                        for copy in &at_site.evidence {
+                            guards
+                                .entry((&from.name, &to.name, site))
+                                .or_default()
+                                .observe(0, copy);
+                        }
                     }
                 }
             }
         }
     }
+    gaps.extend(
+        guards
+            .into_iter()
+            .filter_map(|((_, _, site), copies)| copies.gap(&site.0)),
+    );
     for sites in ranks.values_mut() {
         let mut offset = 0;
         for rank in sites.values_mut() {
@@ -136,7 +158,7 @@ fn hop(from: &Node, to: &Node, edges: &Edges, ranks: Option<&Ranks<'_>>) -> Hop 
     if let Some(ranks) = ranks {
         let offsets = &ranks[&(from.name.as_str(), to.name.as_str())];
         for (site, at_site) in values {
-            sites.push((offsets[site] + at_site.len(), site.0.clone()));
+            sites.push((offsets[site] + at_site.instances.len(), site.0.clone()));
         }
     }
     Hop {
@@ -147,7 +169,7 @@ fn hop(from: &Node, to: &Node, edges: &Edges, ranks: Option<&Ranks<'_>>) -> Hop 
         },
         source: from.name.clone(),
         target: to.name.clone(),
-        count: values.values().map(BTreeSet::len).sum(),
+        count: values.values().map(|v| v.instances.len()).sum(),
         location: first.0.clone(),
         sites,
     }
@@ -158,6 +180,7 @@ pub(super) fn cycles(
     rule: &CycleRule,
     refs: &[Reference],
     out: &mut Vec<Finding>,
+    gaps: &mut BTreeSet<String>,
 ) {
     let mut units = BTreeSet::new();
     let mut modules = BTreeMap::new();
@@ -201,20 +224,23 @@ pub(super) fn cycles(
         if from == to {
             continue;
         }
-        edges
+        let at_site = edges
             .entry(from.clone())
             .or_default()
             .entry(to.clone())
             .or_default()
             .entry((r.location(), r.kind.clone(), r.occurrence.0))
-            .or_default()
+            .or_default();
+        at_site
+            .instances
             .insert((r.source.clone(), r.target.clone(), r.occurrence.1));
+        at_site.evidence.extend(r.count_evidence.iter().cloned());
         forward.entry(to.clone()).or_default();
         forward.entry(from.clone()).or_default().insert(to.clone());
         reverse.entry(to).or_default().insert(from);
     }
     let parts = components(&forward, &reverse);
-    let ranks = cyclic_sites(&parts, &edges);
+    let ranks = cyclic_sites(&parts, &edges, gaps);
     for component in &parts {
         let path = shortest(component, &forward);
         let hops: Vec<_> = path

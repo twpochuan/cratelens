@@ -1,10 +1,18 @@
-use super::substitutions::{self, Substitutions, call_chain, input_node};
+use super::substitutions::{self, Substitutions, call_chain, emitted_by, input_node};
 use super::templates::{Parameter, Templates, fingerprint};
 use rustc_hir::{self as hir, HirId, def_id::LocalDefId};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::{BytePos, ExpnId, Span, SyntaxContext};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+
+// Either all conditions use one input, or they form one ordered path.
+// A discarded candidate cannot be restored by a later sibling.
+struct BranchInputs {
+    last: (HirId, HirId),
+    unique: Option<u64>,
+    path: Option<u64>,
+}
 
 #[derive(Default)]
 pub(crate) struct Expansions {
@@ -15,7 +23,10 @@ pub(crate) struct Expansions {
     roots: BTreeMap<BytePos, Span>,
     nested: HashMap<SyntaxContext, Vec<Span>>,
     matched: HashMap<HirId, Option<u64>>,
-    templates: Templates,
+    pub(super) conditions: HashMap<HirId, (u64, bool)>,
+    markers: HashMap<ExpnId, BranchInputs>,
+    pub(super) templates: Templates,
+    pub(super) siblings: HashMap<HirId, super::siblings::Siblings>,
     parameters: HashMap<LocalDefId, Vec<Parameter<LocalDefId>>>,
 }
 
@@ -154,9 +165,7 @@ impl Expansions {
                 ))
             })
     }
-}
 
-impl Expansions {
     fn substitutions<'tcx>(
         &mut self,
         tcx: TyCtxt<'tcx>,
@@ -222,6 +231,7 @@ impl Expansions {
             let direct = inputs.get_or_insert_with(|| {
                 self.substitutions(tcx, site.source_callsite(), call).direct
             });
+            // This call supplies the same direct inputs along the whole chain.
             if direct.is_empty() {
                 break;
             }
@@ -259,6 +269,69 @@ impl Expansions {
             .collect()
     }
 
+    fn selector(&mut self, tcx: TyCtxt<'_>, site: Span) -> bool {
+        site.from_expansion() && self.selected(tcx, site) && self.repetition(tcx, site).is_some()
+    }
+
+    // A conditional macro can expand to just a branch and an early return.
+    // Record its input independently of any reference in the branch body.
+    pub(crate) fn branches(&mut self, tcx: TyCtxt<'_>, ids: impl Iterator<Item = HirId>) {
+        for id in ids {
+            let expr = tcx.hir_expect_expr(id);
+            let hir::ExprKind::If(cond, ..) = expr.kind else {
+                continue;
+            };
+            // For debug_assert! the condition belongs to an inner assert!.
+            let selector = call_chain(expr.span)
+                .take_while(|s| s.from_expansion())
+                .map(|s| s.ctxt().outer_expn())
+                .find(|e| self.selector(tcx, e.expn_data().call_site));
+            // The rule can select a different branch body in each build
+            // even when the entire repetition survives.
+            if selector.is_none() && self.repetition(tcx, expr.span).is_none() {
+                continue;
+            }
+            let direct = self
+                .substitutions(tcx, expr.span.source_callsite(), cond.hir_id)
+                .direct;
+            if direct.is_empty() {
+                continue;
+            }
+            let witness = fingerprint(&direct);
+            let selected = selector.is_some() || self.selected(tcx, expr.span);
+            self.conditions.insert(cond.hir_id, (witness, selected));
+            let Some(expn) = selector else { continue };
+            let last = (id, cond.hir_id);
+            self.markers
+                .entry(expn)
+                .and_modify(|m| {
+                    // HIR visits the outer if first. Its input already
+                    // includes subexpressions of the condition itself.
+                    let (parent, condition) = m.last;
+                    let ancestor = std::iter::once(id)
+                        .chain(tcx.hir_parent_id_iter(id))
+                        .take_while(|p| p.owner == id.owner)
+                        .find(|&p| p == condition || p == parent);
+                    if ancestor == Some(condition) {
+                        return;
+                    }
+                    m.last = last;
+                    m.unique = m
+                        .unique
+                        .filter(|&v| parent.owner == id.owner && v == witness);
+                    m.path = m
+                        .path
+                        .filter(|_| ancestor.is_some())
+                        .map(|p| fingerprint(&(p, witness)));
+                })
+                .or_insert(BranchInputs {
+                    last,
+                    unique: Some(witness),
+                    path: Some(witness),
+                });
+        }
+    }
+
     pub(super) fn identify(
         &mut self,
         tcx: TyCtxt<'_>,
@@ -266,14 +339,15 @@ impl Expansions {
         site: Span,
         output: Option<ExpnId>,
         hash: &mut DefaultHasher,
-    ) -> Option<(BTreeSet<BytePos>, Option<ExpnId>)> {
+    ) -> Option<(u64, Option<ExpnId>)> {
         let (repetition, independent) = self.repetition(tcx, site)?;
         let invocation = site.source_callsite();
         let call = input_node(tcx, id);
         let mut anchor = None;
         let mut unmatched = false;
-        // Use only a uniquely matched set of inputs. One span can describe
-        // several active copies. AST and HIR order need not correspond.
+        // Match attributed tokens only where different copies can survive.
+        // An optional sibling in a fixed block could otherwise identify a
+        // group in one build alone and double the proposed allowance.
         for node in std::iter::once(id).chain(tcx.hir_parent_id_iter(id)) {
             let (span, expr) = match tcx.hir_node(node) {
                 hir::Node::Expr(expr) => (expr.span, expr),
@@ -284,6 +358,7 @@ impl Expansions {
                 || !span.source_callsite().source_equal(invocation)
                 || output.is_some_and(|expn| emitted_by(span, expn))
                 || !repetition.contains(span)
+                || !self.selected(tcx, span)
             {
                 continue;
             }
@@ -324,18 +399,14 @@ impl Expansions {
             }
             return None;
         }
-        // A lint can retain attributed tokens without governing whether
-        // the call exists. A missing match alone does not imply ambiguity.
-        let selected = call_chain(site)
-            .take_while(|s| s.from_expansion())
-            .any(|s| self.selected(tcx, s));
-        if unmatched && selected {
+        if unmatched {
             self.ambiguous.insert(hash.finish());
             return None;
         }
         if let Some(expn) = output {
             self.outputs.get(&expn).hash(hash);
-            return None;
+            let inputs = self.markers.get(&expn)?;
+            return Some((inputs.unique.or(inputs.path)?, output));
         }
 
         // Forwarding can erase all attributed tokens. Conditional inputs
@@ -355,7 +426,11 @@ impl Expansions {
             self.outputs.get(&expn).hash(hash);
             enclosing = Some(expn);
         }
-        let mut inputs = self.substitutions(tcx, invocation, call?);
+        let call = call?;
+        let selected = call_chain(site)
+            .take_while(|s| s.from_expansion())
+            .any(|s| self.selected(tcx, s));
+        let mut inputs = self.substitutions(tcx, invocation, call);
         inputs.repeated_subject();
         inputs.uncertain.retain(|p| !inputs.direct.contains(p));
         fingerprint(&inputs.direct).hash(hash);
@@ -367,10 +442,6 @@ impl Expansions {
         if independent && !inputs.direct.is_empty() {
             inputs.uncertain.clear();
         }
-        selected.then_some((inputs.uncertain, enclosing))
+        selected.then(|| (fingerprint(&inputs.uncertain), enclosing))
     }
-}
-
-pub(super) fn emitted_by(span: Span, expn: ExpnId) -> bool {
-    call_chain(span).any(|s| s.from_expansion() && s.ctxt().outer_expn() == expn)
 }

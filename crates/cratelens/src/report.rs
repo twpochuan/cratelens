@@ -74,6 +74,15 @@ pub(crate) struct Finding {
 }
 
 impl Finding {
+    pub fn evidence_key(&self, source: &str, target: &str) -> EvidenceKey {
+        EvidenceKey {
+            source: source.into(),
+            target: target.into(),
+            kind: self.kind.clone(),
+            origin: self.origin.clone(),
+        }
+    }
+
     pub fn display(&self) -> (&str, &str) {
         match &self.paths {
             Some(p) => (&p.source, &p.target),

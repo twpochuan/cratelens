@@ -1,18 +1,19 @@
 mod conditions;
 mod occurrences;
+mod siblings;
 mod substitutions;
 mod templates;
 
 use crate::workspace_paths::WorkspacePaths;
 pub(crate) use occurrences::Expansions;
-use occurrences::emitted_by;
+use rustc_ast::attr::data_structures::CfgEntry;
 use rustc_hir::{self as hir, HirId, def_id::DefId};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::hygiene::{ExpnData, MacroKind};
 use rustc_span::{DUMMY_SP, ExpnId, ExpnKind, LocalExpnId, Span, Symbol};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use substitutions::call_chain;
+use substitutions::{call_chain, emitted_by, receiver, receives};
 use templates::fingerprint;
 
 // The pinned compiler assigns dense, append-only local expansion IDs but has no
@@ -150,11 +151,7 @@ pub(crate) fn occurrence_site(
                 .unwrap_or_else(|| tcx.hir_span_with_body(node));
             // Type macros can provide the argument through another call.
             // A shared caller alone does not identify the receiving slot.
-            if call_chain(site).skip(1).any(|call| {
-                call_chain(span).any(|arg| {
-                    call.ctxt() == arg.ctxt() && call.contains(arg) && !call.source_equal(arg)
-                })
-            }) {
+            if receives(site, span) {
                 return site;
             }
         }
@@ -190,31 +187,112 @@ pub(crate) fn occurrence_site(
 
 // Distinct cfg branches can share an outer call site. Identify the template
 // spans on the way out, using file offsets rather than session-global IDs.
+#[derive(Default)]
 pub(crate) struct Identity {
     pub template: u64,
     pub direct: Option<u64>,
     pub forwarded: Vec<(u64, u64)>,
-    pub conditional: Vec<(u8, u64)>,
+    pub conditional: Vec<((u8, u64), u64)>,
 }
 
 pub(crate) fn template(
     tcx: TyCtxt<'_>,
     id: HirId,
-    mut span: Span,
-    original: Span,
+    (site, original): (Span, Span),
     kind: &str,
+    module: &str,
     sites: &mut Expansions,
     paths: &mut WorkspacePaths,
 ) -> Identity {
-    let template_span = span;
+    // Only a receiving guard gives caller input a new template.
+    // Sibling positions can only disprove a match.
+    let mut template = site.from_expansion().then_some(site);
+    let hash_chain = |paths: &mut WorkspacePaths, mut span: Span, hash: &mut DefaultHasher| {
+        while span.from_expansion() {
+            hash_site(tcx, paths, span, hash);
+            span = span.ctxt().outer_expn_data().call_site;
+        }
+        span
+    };
+    let mut positions = None;
+    let mut branches = Vec::new();
+    let mut ordinary = BTreeMap::<_, DefaultHasher>::new();
+    let (mut path, mut inputs) = (DefaultHasher::new(), DefaultHasher::new());
+    let mut child = id;
+    // A guard on a generated module or impl can also receive a call.
+    // A caller-supplied owner keeps its own body through all such guards.
+    let owner = tcx.hir_span_with_body(id.owner.into());
+    let forwarded =
+        |node: HirId, attr| (node.is_owner() || node.owner != id.owner) && receives(attr, owner);
+    for node in std::iter::once(id).chain(tcx.hir_parent_id_iter(id)) {
+        if node.owner == id.owner {
+            if let Some((span, index)) =
+                siblings::position(tcx, node, site, &mut sites.templates, &mut sites.siblings)
+            {
+                let witness = positions.get_or_insert_with(DefaultHasher::new);
+                hash_chain(paths, span, witness);
+                index.hash(witness);
+            }
+            if node != id
+                && let hir::Node::Expr(e) = tcx.hir_node(node)
+                && let hir::ExprKind::If(cond, ..) = e.kind
+                && e.span.from_expansion()
+                && child != cond.hir_id
+                && let Some(&(input, selected)) = sites.conditions.get(&cond.hir_id)
+            {
+                if selected {
+                    branches.push(input);
+                } else {
+                    // Changing a wrapper definition can change its own
+                    // condition without hiding a comparable outer one.
+                    let mut site = DefaultHasher::new();
+                    hash_chain(paths, e.span, &mut site);
+                    let site = site.finish();
+                    site.hash(&mut path);
+                    input.hash(&mut inputs);
+                    input.hash(ordinary.entry(site).or_default());
+                }
+            }
+            child = node;
+        }
+        if node.is_owner() && (template.is_some() || !owner.from_expansion()) {
+            break;
+        }
+        if template.is_none() {
+            template = receiver(tcx, &mut sites.templates, tcx.hir_attrs(node), site)
+                .filter(|&guard| !forwarded(node, guard));
+        }
+    }
+    let mut conditional = Vec::new();
+    if !branches.is_empty() {
+        conditional.push(((8, 0), fingerprint(&branches)));
+    }
+    // Separate condition totals can hide a swap of their inputs.
+    if ordinary.len() > 1 {
+        conditional.push(((10, path.finish()), inputs.finish()));
+    }
+    for (site, values) in ordinary {
+        conditional.push(((9, site), values.finish()));
+    }
+    if let Some(positions) = positions {
+        conditional.push(((7, 0), positions.finish()));
+    }
+    let Some(template_span) = template else {
+        return Identity {
+            conditional,
+            ..Identity::default()
+        };
+    };
     let output = if kind == "macro" {
         call_chain(tcx.hir_span_with_body(id))
-            .find(|s| s.from_expansion() && s.ctxt().outer_expn_data().call_site == span)
+            .find(|s| s.from_expansion() && s.ctxt().outer_expn_data().call_site == template_span)
             .map(|s| s.ctxt().outer_expn())
     } else {
         None
     };
     let mut hash = DefaultHasher::new();
+    // The same source file can be compiled under several module paths.
+    module.hash(&mut hash);
     let map = tcx.sess.source_map();
     // Direct references inside a function pointer retain their own
     // parameter sites. The public signature still counts the outer slot.
@@ -222,46 +300,78 @@ pub(crate) fn template(
         sites.type_positions(tcx, id, |span| hash_site(tcx, paths, span, &mut hash));
         // Different type macros can feed the same public parameter.
         // A direct reference retains the producer as well as the slot.
-        if original != span {
-            for from in call_chain(original).take_while(|s| s.from_expansion()) {
-                hash_site(tcx, paths, from, &mut hash);
-            }
+        if original != template_span {
+            hash_chain(paths, original, &mut hash);
         }
     }
-    while !span.ctxt().is_root() {
-        hash_site(tcx, paths, span, &mut hash);
-        span = span.ctxt().outer_expn_data().call_site;
-    }
-    let mut optional = None;
-    // Repetitions can substitute different cfg predicates at the same span.
-    // Hash rustc's spelling, not its session-local spans and symbol IDs.
-    // Optional cfg_attr output can vary even when the same call survives.
+    let span = hash_chain(paths, template_span, &mut hash);
+    let mut guards = BTreeSet::new();
+    let mut nested_guards = BTreeSet::new();
+    let mut emitted = BTreeSet::new();
+    // Equal predicates can come from different arguments of a repetition.
+    // Compare their sources without treating each observation as another call.
+    let predicate = |paths: &mut WorkspacePaths, cfg: &CfgEntry, attr: Span| {
+        let mut witness = DefaultHasher::new();
+        hash_site(tcx, paths, attr, &mut witness);
+        cfg.to_string().hash(&mut witness);
+        conditions::predicate_sources(cfg, &mut |input| {
+            if span.contains(input) {
+                (input.lo() - span.lo()).hash(&mut witness);
+            }
+        });
+        witness.finish()
+    };
     for node in std::iter::once(id).chain(tcx.hir_parent_id_iter(id)) {
         let attrs = tcx.hir_attrs(node);
+        if attrs.is_empty() {
+            continue;
+        }
+        let skip =
+            |attr: Span| output.is_some_and(|expn| emitted_by(attr, expn)) || forwarded(node, attr);
+        // A caller may supply a macro invocation instead of a plain
+        // expression. Keep the inner expansion and its receiving site.
+        if let Some(guard) = receiver(tcx, &mut sites.templates, attrs, template_span)
+            && !skip(guard)
+        {
+            // The same inner guard can receive its input from distinct calls.
+            hash_chain(paths, guard, &mut hash);
+        }
+        if let Some(trace) = hir::find_attr!(attrs, CfgAttrTrace(t) => t) {
+            for (cfg, attr) in trace {
+                if !skip(*attr) && sites.templates.repeated_guard(tcx, *attr) {
+                    // An optional inner trace may be absent in one unit.
+                    // Keep it separate from the enclosing predicate.
+                    let nested = trace
+                        .iter()
+                        .any(|(_, outer)| outer.contains(*attr) && !outer.source_equal(*attr));
+                    let group = if nested {
+                        &mut nested_guards
+                    } else {
+                        &mut guards
+                    };
+                    group.insert(predicate(paths, cfg, *attr));
+                }
+            }
+        }
         if let Some(trace) = hir::find_attr!(attrs, CfgTrace(t) => t) {
             for (cfg, attr) in trace {
-                if output.is_some_and(|expn| emitted_by(*attr, expn)) {
+                if skip(*attr) {
                     continue;
                 }
                 // A direct cfg spans the entire #[...] attribute. A cfg
                 // emitted by cfg_attr spans just its inner meta item.
-                if crate::compiler::cfg_attr(attrs)
+                let optional = crate::compiler::cfg_attr(attrs)
                     && map
                         .span_to_snippet(*attr)
-                        .is_ok_and(|text| !text.starts_with('#'))
-                {
-                    // An optional predicate may be absent in another unit.
-                    // Preserve positive evidence separately so conflicting
-                    // substitutions cannot be silently treated as one.
+                        .is_ok_and(|text| !text.starts_with('#'));
+                if optional {
                     if attr.from_expansion() {
-                        let witness = optional.get_or_insert_with(DefaultHasher::new);
-                        let loc = map.lookup_byte_offset(attr.lo());
-                        (loc.pos, cfg.to_string()).hash(witness);
-                        if span.contains(cfg.span()) {
-                            (cfg.span().lo() - span.lo()).hash(witness);
-                        }
+                        emitted.insert(predicate(paths, cfg, *attr));
                     }
                     continue;
+                }
+                if sites.templates.repeated_guard(tcx, *attr) {
+                    guards.insert(predicate(paths, cfg, *attr));
                 }
                 cfg.to_string().hash(&mut hash);
             }
@@ -273,20 +383,22 @@ pub(crate) fn template(
     let template = hash.finish();
     let projection = sites.identify(tcx, id, template_span, output, &mut hash);
     let instance = hash.finish();
-    let mut conditional = Vec::new();
-    if let Some(optional) = optional {
-        conditional.push((0, optional.finish()));
+    // A condition can survive even when cfg_attr did not emit a cfg.
+    // Conflicting predicates disprove a match without granting a new site.
+    for (kind, values) in [(4, &guards), (5, &nested_guards), (0, &emitted)] {
+        if !values.is_empty() {
+            conditional.push(((kind, 0), fingerprint(values)));
+        }
     }
-    let mut emitter = output;
-    if let Some((inputs, enclosing)) = projection {
-        emitter = enclosing;
-        conditional.push((1, fingerprint(&inputs)));
-    }
+    let emitter = projection.map_or(output, |(inputs, enclosing)| {
+        conditional.push(((1, 0), inputs));
+        enclosing
+    });
     let direct = (instance != template).then_some(instance);
     if let Some(expn) = emitter
         && let Some(inputs) = sites.conditional.get(&expn)
     {
-        conditional.push((2, fingerprint(inputs)));
+        conditional.push(((2, 0), fingerprint(inputs)));
     }
     let forwarded = emitter
         .filter(|_| direct.is_some())

@@ -41,6 +41,32 @@ impl Templates {
         }
     }
 
+    // A substituted attribute can be a lint. Require both an actual
+    // conditional trace on the node and a gate in the matching template.
+    pub(super) fn guards(
+        &mut self,
+        tcx: TyCtxt<'_>,
+        attrs: &[hir::Attribute],
+    ) -> impl Iterator<Item = Span> {
+        let wrappers = hir::find_attr!(attrs, CfgAttrTrace(t) => t);
+        let direct = hir::find_attr!(attrs, CfgTrace(t) => t);
+        wrappers
+            .into_iter()
+            .chain(direct)
+            .flatten()
+            .map(|(_, attr)| *attr)
+            .filter(move |a| self.at(tcx, *a).is_some_and(|t| t.can_remove(*a)))
+    }
+
+    // Two written guards can receive a caller expression even without
+    // repetition. Only repeated guards can select different iterations.
+    pub(super) fn repeated_guard(&mut self, tcx: TyCtxt<'_>, attr: Span) -> bool {
+        attr.from_expansion()
+            && self
+                .at(tcx, attr)
+                .is_some_and(|t| t.repetition(attr).is_some() && t.can_remove(attr))
+    }
+
     pub(super) fn at(&mut self, tcx: TyCtxt<'_>, span: Span) -> Option<&Template> {
         let info = span.ctxt().outer_expn_data();
         if !matches!(info.kind, ExpnKind::Macro(MacroKind::Bang, _)) {
@@ -66,6 +92,7 @@ pub(super) struct Template {
     repetitions: Vec<(Span, bool)>,
     inputs: Vec<Span>,
     conditions: Vec<(Span, bool)>,
+    gates: Vec<Span>,
 }
 
 impl Template {
@@ -129,7 +156,7 @@ impl Template {
             {
                 let variable = conditions::has_input(inner);
                 shared |= !repeated && variable;
-                if conditions::gates(inner) {
+                if conditions::gates(inner, &mut self.gates) {
                     *guard.get_or_insert(false) |= variable;
                 }
                 previous = None;
@@ -169,6 +196,11 @@ impl Template {
             .rev()
             .find(|(group, _)| group.contains(span))
             .copied()
+    }
+
+    // A sibling attribute can select a lint on this same statement.
+    pub(super) fn can_remove(&self, attr: Span) -> bool {
+        self.gates.iter().any(|&site| attr.contains(site))
     }
 
     pub(super) fn guarded(&self, outer: Span, call: Span) -> bool {
@@ -229,7 +261,7 @@ impl Groups {
     }
 }
 
-pub(super) fn fingerprint(inputs: &BTreeSet<BytePos>) -> u64 {
+pub(super) fn fingerprint<T: Hash>(inputs: &T) -> u64 {
     let mut hash = DefaultHasher::new();
     inputs.hash(&mut hash);
     hash.finish()

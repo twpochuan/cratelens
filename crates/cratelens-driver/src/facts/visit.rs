@@ -179,6 +179,7 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
         let id = expr.hir_id;
         if let Some(types) = self.types(id) {
             match expr.kind {
+                ExprKind::If(..) if expr.span.from_expansion() => self.branches.push(id),
                 ExprKind::MethodCall(segment, ..) => {
                     if let Some(declared) = types.type_dependent_def_id(id) {
                         let prior = self.references.len();

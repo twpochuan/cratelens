@@ -33,6 +33,9 @@ fn starter(observation: &Observation<'_>) -> Result<(toml::Table, Vec<Waiver>), 
         ..Default::default()
     };
     let observed = rules.evaluate(observation.refs);
+    if let Some(gap) = observed.count_gaps.first() {
+        return Err(gap.clone());
+    }
     let allowances = waivers::draft(&observed.findings, observation.scenario);
     let mut names = BTreeMap::<&str, BTreeSet<&str>>::new();
     for item in observation.refs.iter().filter(|r| r.kind == "module") {

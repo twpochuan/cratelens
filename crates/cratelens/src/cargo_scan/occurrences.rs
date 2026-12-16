@@ -1,6 +1,15 @@
-use crate::judge::{Identity, Reference};
+use crate::judge::{Conditional, Identity, Reference};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
+
+// A library and binary can share their file, module name and call sites.
+// Only observations of the same logical Cargo target can conflict.
+pub(super) fn in_target(target: &str, site: u64) -> u64 {
+    let mut hash = DefaultHasher::new();
+    (target, site).hash(&mut hash);
+    hash.finish()
+}
 
 // A test harness can add a namesake before or after a shared producer.
 // Reconcile only compiler-identified macros in the same Cargo target.
@@ -53,9 +62,8 @@ fn shadows(references: &mut [Reference]) {
 // observation with no forwarded inputs must also participate.
 pub(super) fn reconcile(
     references: &mut [Reference],
-    gaps: &mut Vec<String>,
     observations: Vec<(std::ops::Range<usize>, String)>,
-    ambiguous: BTreeMap<u64, String>,
+    ambiguous: BTreeSet<u64>,
 ) {
     shadows(references);
     let mut routes = BTreeMap::<u64, BTreeSet<u64>>::new();
@@ -73,30 +81,19 @@ pub(super) fn reconcile(
                 .or_insert_with(|| r.forwarded.iter().map(|&(path, _)| path).collect());
         }
     }
-    let mut prior = BTreeMap::new();
-    let mut guards = BTreeMap::<_, (BTreeSet<u64>, usize, String)>::new();
+    let mut repeated = 0;
     for (range, label) in observations {
         let unit = range.start;
         let refs = &mut references[range];
-        let mut local = BTreeMap::<_, BTreeSet<_>>::new();
+        let label: Rc<str> = label.into();
         for r in refs.iter_mut() {
             let template = r.occurrence.0;
             let instance = r.substitution.take();
-            let mut evidence = std::mem::take(&mut r.conditional)
-                .into_iter()
-                .map(|(kind, value)| ((kind, 0), value))
-                .collect::<Vec<_>>();
+            let mut evidence = std::mem::take(&mut r.conditional);
             let mut forwarded = std::mem::take(&mut r.forwarded);
-            if let Some(unit_label) = ambiguous.get(&template) {
-                if prior
-                    .insert(template, unit)
-                    .is_some_and(|other| other != unit)
-                {
-                    gaps.push(format!(
-                        "driver_io_error: {unit_label}: ambiguous conditional macro substitutions across units at {}:{}:{}, showing confirmed minimum counts", r.file, r.line, r.column
-                    ));
-                }
-            } else if let Some(instance) = instance {
+            let mixed = ambiguous.contains(&template);
+            let unresolved = mixed && instance.is_none();
+            if let Some(instance) = instance {
                 // A constant arm can erase the common path of two other
                 // observations. Retain their evidence for conflict checks.
                 forwarded.retain(|&(path, value)| {
@@ -109,7 +106,13 @@ pub(super) fn reconcile(
                 });
                 let mut hash = DefaultHasher::new();
                 (instance, forwarded).hash(&mut hash);
-                r.occurrence.0 = hash.finish();
+                if mixed {
+                    // An unmatched sibling needs the shared count. A rule
+                    // selecting only resolved copies can still compare them.
+                    evidence.push(((6, 0), hash.finish()));
+                } else {
+                    r.occurrence.0 = hash.finish();
+                }
             }
             // A macro can use one argument for several aliases. Keep
             // effective leaf names, never rustc's per-unit binding IDs.
@@ -118,37 +121,30 @@ pub(super) fn reconcile(
                 (r.occurrence.0, leaf).hash(&mut hash);
                 r.occurrence.0 = hash.finish();
             }
-            for (kind, value) in evidence {
-                local
-                    .entry((r.occurrence.0, kind, r.file.clone(), r.line, r.column))
-                    .or_default()
-                    .insert(value);
+            // Keep conflicting evidence local to each observation until
+            // the rule has selected the references it actually combines.
+            if unresolved || !evidence.is_empty() {
+                r.count_evidence = Some(Rc::new(Conditional {
+                    unit,
+                    label: label.clone(),
+                    unresolved,
+                    inputs: evidence,
+                }));
             }
         }
-        for (key, observed) in local {
-            let (all, largest, name) = guards.entry(key).or_default();
-            *largest = (*largest).max(observed.len());
-            all.extend(observed);
-            if name.is_empty() || label < *name {
-                name.clone_from(&label);
-            }
-        }
-        // Two references in one unit can have the same displayed location
-        // and different routes. Preserve both before combining units.
-        // Rank by the paths available to selectors. A private compiler
-        // index can change between a normal build and its test harness.
+        // Preserve every copy for cycle edges. A rule can select only
+        // some routes, so give each repeated site a scan-local group
+        // for numbering its matches independently in this unit.
         refs.sort_unstable_by(|a, b| site(a).cmp(&site(b)).then_with(|| a.via.cmp(&b.via)));
         for group in refs.chunk_by_mut(|a, b| site(a) == site(b)) {
+            if group.len() < 2 {
+                continue;
+            }
+            repeated += 1;
             for (rank, r) in group.iter_mut().enumerate() {
+                r.repeated_site = Some(repeated);
                 r.occurrence.1 = rank;
             }
-        }
-    }
-    for ((_, _, file, line, column), (all, largest, label)) in guards {
-        if all.len() > largest {
-            gaps.push(format!(
-                "driver_io_error: {label}: incompatible conditional macro evidence across units at {file}:{line}:{column}, split the call sites and recheck"
-            ));
         }
     }
 }

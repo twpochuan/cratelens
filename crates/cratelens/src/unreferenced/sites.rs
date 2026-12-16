@@ -1,6 +1,7 @@
-use crate::judge::{Reference, ScanName};
+use crate::judge::{Conditional, Copies, Reference, ScanName};
 use crate::report::Location;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 // Unit IDs distinguish crate targets and applied configurations during graph traversal.
 // The source identity below reconciles the same declaration across those compilations.
@@ -23,7 +24,53 @@ pub(super) fn item_key(def: &Reference) -> ItemKey {
     }
 }
 
-#[derive(Eq, PartialEq, Ord, PartialOrd)]
+pub(super) type ConditionalItem = (Site, bool, Rc<Conditional>);
+
+// An actual use can hide a different declaration across scenarios.
+// Counts for entirely unused declarations have separate scenario budgets.
+pub(super) fn declaration_gaps<'a>(
+    rule: &str,
+    runs: impl Iterator<Item = &'a Vec<ConditionalItem>> + Clone,
+) -> Vec<String> {
+    let live: BTreeSet<_> = runs
+        .clone()
+        .flatten()
+        .filter_map(|(site, used, _)| used.then_some(site))
+        .collect();
+    let mut groups = BTreeMap::<_, (bool, Copies)>::new();
+    for (scenario, items) in runs.enumerate() {
+        let local: BTreeSet<_> = items
+            .iter()
+            .filter_map(|(site, used, _)| used.then_some(site))
+            .collect();
+        for (site, used, copy) in items {
+            // A normal unit can establish use for its test build. Compare
+            // across scenarios only when a scenario needs another's use.
+            let mut observe = |budget, missing| {
+                let (needed, copies) = groups.entry((site, budget)).or_default();
+                *needed |= missing;
+                copies.observe(scenario, copy);
+            };
+            observe(Some(scenario), !used);
+            if live.contains(site) {
+                observe(None, !local.contains(site));
+            }
+        }
+    }
+    let mut gaps = BTreeSet::new();
+    for ((site, _), (needed, copies)) in groups {
+        if needed && copies.conflict().is_some() {
+            let loc = &site.0.location;
+            gaps.insert(format!(
+                "{rule}: conflicting conditional macro declarations at {}:{}:{}, showing confirmed minimum counts. Give them distinct names or source sites and recheck.",
+                loc.file, loc.line, loc.column
+            ));
+        }
+    }
+    gaps.into_iter().collect()
+}
+
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum Anchor {
     Derived(ItemKey),
     Written(Vec<ItemKey>),

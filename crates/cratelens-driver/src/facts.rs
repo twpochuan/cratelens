@@ -85,7 +85,7 @@ pub(crate) struct Reference {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     forwarded: Vec<(u64, u64)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    conditional: Vec<(u8, u64)>,
+    conditional: Vec<((u8, u64), u64)>,
 }
 
 impl Reference {
@@ -113,6 +113,7 @@ pub(crate) struct Collector<'a, 'tcx> {
     macros_seen: HashMap<ExpnId, (Vec<u32>, Vec<u32>)>,
     declarations: Vec<(usize, DefId)>,
     guarded: HashMap<BytePos, Span>,
+    branches: Vec<HirId>,
     templates: Vec<(usize, HirId, Span, Span)>,
     indexed_modules: HashSet<LocalDefId>,
     prelude_bindings: HashMap<(Symbol, DefId), String>,
@@ -135,6 +136,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             macros_seen: HashMap::new(),
             declarations: Vec::new(),
             guarded: HashMap::new(),
+            branches: Vec::new(),
             templates: Vec::new(),
             indexed_modules: HashSet::new(),
             import_leaves: HashMap::new(),
@@ -266,15 +268,21 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             |id, def, span| self.record(id, def, span, "macro", Vec::new()),
         );
         // References are append-only until the sort, including those from reconciliation.
-        let ids = self
-            .templates
-            .iter()
-            .filter_map(|&(index, id, ..)| (self.references[index].kind != "macro").then_some(id));
+        let ids = self.templates.iter().filter_map(|&(index, id, site, _)| {
+            (site.from_expansion() && self.references[index].kind != "macro").then_some(id)
+        });
         sites.outputs(self.tcx, ids);
-        for (index, id, site, original) in self.templates.drain(..) {
+        sites.branches(self.tcx, self.branches.drain(..));
+        for &(index, id, site, original) in &self.templates {
             let r = &mut self.references[index];
             let key = crate::macro_sites::template(
-                self.tcx, id, site, original, r.kind, sites, self.paths,
+                self.tcx,
+                id,
+                (site, original),
+                r.kind,
+                &r.source_module,
+                sites,
+                self.paths,
             );
             r.occurrence.0 = key.template;
             r.substitution = key.direct;
@@ -333,9 +341,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         via.retain(|path| path != &target);
         via.sort();
         via.dedup();
-        if !site.ctxt().is_root() {
-            self.templates.push((self.references.len(), id, site, span));
-        }
+        self.templates.push((self.references.len(), id, site, span));
         let unit = self.tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE);
         self.references.push(Reference {
             occurrence: (0, 0),

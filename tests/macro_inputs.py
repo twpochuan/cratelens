@@ -2,6 +2,7 @@
 
 import json
 import tomllib
+from macro_receivers import received_inputs
 from review_waivers import reviewed
 
 
@@ -207,3 +208,4 @@ only_from=[]
     policy = config.read_text(encoding="utf-8").replace(";features=;", ";features=extra;")
     config.write_text(policy, encoding="utf-8")
     verify_counts([*check, "--features", "extra"], 2)
+    received_inputs(ws, cli, run)

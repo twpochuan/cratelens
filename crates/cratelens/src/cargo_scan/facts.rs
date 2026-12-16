@@ -1,4 +1,5 @@
 use super::build::{Artifact, Build, Package};
+use super::occurrences::in_target;
 use super::unit::{Pool, Unit, load, trusted_inputs};
 use crate::judge::{Identity, Reference};
 use crate::launcher::Toolchain;
@@ -228,7 +229,7 @@ pub(super) fn reconcile(
     let mut owners = BTreeMap::<String, Rc<str>>::new();
     let mut inputs = BTreeMap::<String, BTreeSet<PathBuf>>::new();
     let mut observations = Vec::new();
-    let mut ambiguous = BTreeMap::<u64, String>::new();
+    let mut ambiguous = BTreeSet::new();
     for artifact in &build.artifacts {
         let Some(package) = packages.get(&artifact.package_id) else {
             continue;
@@ -265,7 +266,13 @@ pub(super) fn reconcile(
                             "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
                         )
                     });
+                let logical = scope(&package.name, artifact);
+                let scoped = |site| in_target(&logical, site);
                 let normalized = unit.refs.iter_mut().all(|r| {
+                    if r.occurrence.0 != 0 {
+                        r.occurrence.0 = scoped(r.occurrence.0);
+                        r.substitution = r.substitution.map(scoped);
+                    }
                     r.publishable_api = public_library;
                     r.test_unit = artifact.profile.test;
                     if let Some(path) = crate::workspace_paths::reported(&r.file) {
@@ -306,16 +313,10 @@ pub(super) fn reconcile(
                     ));
                 }
                 if normalized && unit.refs.iter().all(valid_reference) {
-                    for template in unit.ambiguous_templates {
-                        let name = ambiguous.entry(template).or_default();
-                        if name.is_empty() || label < *name {
-                            name.clone_from(&label);
-                        }
-                    }
+                    ambiguous.extend(unit.ambiguous_templates.into_iter().map(scoped));
                     // Test harnesses and normal builds of the same Cargo
                     // target share approvals. Sibling targets never do.
                     if let Some(first) = unit.refs.first() {
-                        let logical = scope(&package.name, artifact);
                         if owners.get(&first.unit).is_some_and(|old| **old != logical)
                             || unit.refs.iter().any(|r| r.unit != first.unit)
                         {
@@ -375,7 +376,7 @@ pub(super) fn reconcile(
             .and_then(|unit| owners.get(unit))
             .cloned();
     }
-    super::occurrences::reconcile(&mut scan.refs, &mut scan.gaps, observations, ambiguous);
+    super::occurrences::reconcile(&mut scan.refs, observations, ambiguous);
     if pool.values().any(|units| !units.is_empty()) {
         scan.gaps.push(
             "driver_io_error: workspace facts do not match the current Cargo artifacts".into(),

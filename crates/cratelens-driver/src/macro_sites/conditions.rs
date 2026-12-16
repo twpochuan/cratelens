@@ -12,19 +12,25 @@ pub(super) fn has_input(tokens: &TokenStream) -> bool {
 }
 
 // A lint selected by cfg_attr has no effect on whether a call exists.
-pub(super) fn gates(tokens: &TokenStream) -> bool {
+pub(super) fn gates(tokens: &TokenStream, sites: &mut Vec<Span>) -> bool {
     let mut items = tokens.iter();
     match (items.next(), items.next()) {
         // An attribute supplied by the caller may itself be a cfg.
-        (Some(TokenTree::Token(name, _)), _) if name.kind == TokenKind::Dollar => true,
+        (Some(TokenTree::Token(name, _)), _)
+            if name.kind == TokenKind::Dollar || name.is_ident_named(sym::cfg) =>
+        {
+            sites.push(name.span);
+            true
+        }
         (Some(TokenTree::Token(name, _)), Some(TokenTree::Delimited(_, _, _, args))) => {
-            name.is_ident_named(sym::cfg) || name.is_ident_named(sym::cfg_attr) && has_cfg(args)
+            name.is_ident_named(sym::cfg_attr) && has_cfg(args, sites)
         }
         _ => false,
     }
 }
 
-fn has_cfg(args: &TokenStream) -> bool {
+fn has_cfg(args: &TokenStream, sites: &mut Vec<Span>) -> bool {
+    let start = sites.len();
     // Each attribute follows a top-level comma. A predicate (even a
     // metavariable called `$cfg`) cannot by itself remove the site.
     let mut items = args.iter();
@@ -32,18 +38,16 @@ fn has_cfg(args: &TokenStream) -> bool {
         if matches!(token, TokenTree::Token(t, _) if t.kind == TokenKind::Comma)
             && let Some(TokenTree::Token(name, _)) = items.next()
         {
-            if name.kind == TokenKind::Dollar {
-                return true;
-            }
-            if (name.is_ident_named(sym::cfg) || name.is_ident_named(sym::cfg_attr))
+            if name.kind == TokenKind::Dollar || name.is_ident_named(sym::cfg) {
+                sites.push(name.span);
+            } else if name.is_ident_named(sym::cfg_attr)
                 && let Some(TokenTree::Delimited(_, _, _, inner)) = items.next()
-                && (name.is_ident_named(sym::cfg) || has_cfg(inner))
             {
-                return true;
+                has_cfg(inner, sites);
             }
         }
     }
-    false
+    sites.len() > start
 }
 
 fn trace(attr: &ast::Attribute) -> Option<&CfgEntry> {
@@ -75,7 +79,7 @@ pub(super) fn parameter_sources(attrs: &[ast::Attribute], bindings: &mut Vec<Spa
 
 // A compound predicate can be written in a template with the
 // substituted condition inside it. rustc supplies the argument span.
-fn predicate_sources(cfg: &CfgEntry, visit: &mut impl FnMut(Span)) {
+pub(super) fn predicate_sources(cfg: &CfgEntry, visit: &mut impl FnMut(Span)) {
     if cfg.span().ctxt().is_root() {
         visit(cfg.span());
         return;

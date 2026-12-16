@@ -167,21 +167,25 @@ pub(super) fn analyze(
                 // Auxiliary visibility edges are not direct references or rule targets.
                 scan.refs
                     .retain(|r| !matches!(r.kind.as_str(), "usage_export" | "usage_signature"));
-                raw.extend(judge::direct(&p.forbid, &scan.refs));
-                let findings = p.boundaries.evaluate(&scan.refs);
+                let mut findings = p.boundaries.evaluate(&scan.refs);
+                raw.extend(judge::direct(
+                    &p.forbid,
+                    &scan.refs,
+                    &mut findings.count_gaps,
+                ));
                 raw.extend(findings.findings);
                 r.coverage
                     .gaps
                     .extend(findings.gaps.iter().map(|g| Diagnostic::parse(g)));
-                // Missing position evidence changes an API count. The
-                // complete type set still establishes usage and rule health.
+                // Uncertain multiplicity still establishes the existence
+                // of a reference for usage and rule health.
                 state.usage_ready = r.coverage.gaps.is_empty() && r.configuration_errors.is_empty();
                 if state.usage_ready {
                     raw.extend(p.health(&scan.refs));
                 }
                 r.coverage
                     .gaps
-                    .extend(findings.position_gaps.iter().map(|g| Diagnostic::parse(g)));
+                    .extend(findings.count_gaps.iter().map(|g| Diagnostic::parse(g)));
             }
             if observe_modules {
                 state.observed_refs = scan.refs;

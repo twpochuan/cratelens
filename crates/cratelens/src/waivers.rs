@@ -64,25 +64,17 @@ pub(crate) fn in_scenario(
     Ok(applicable)
 }
 
-fn key(f: &Finding, source: &str, target: &str) -> EvidenceKey {
-    EvidenceKey {
-        source: source.into(),
-        target: target.into(),
-        kind: f.kind.clone(),
-        origin: f.origin.clone(),
-    }
-}
 type Counts = BTreeMap<(String, EvidenceKey), usize>;
 
 fn occurrences(f: &Finding) -> Vec<(EvidenceKey, usize)> {
     if f.edges.is_empty() {
-        vec![(key(f, &f.source, &f.target), 1)]
+        vec![(f.evidence_key(&f.source, &f.target), 1)]
     } else {
         f.edges
             .iter()
             .map(|e| {
                 (
-                    key(f, &e.source, &e.target),
+                    f.evidence_key(&e.source, &e.target),
                     e.sites.last().expect("ranked cycle edge").0,
                 )
             })
@@ -218,7 +210,7 @@ pub(crate) fn apply(
             return true;
         }
         if f.edges.is_empty() {
-            let id = (f.rule.clone(), key(f, &f.source, &f.target));
+            let id = (f.rule.clone(), f.evidence_key(&f.source, &f.target));
             let balance = remaining.entry(id).or_default();
             let open = *balance == 0;
             *balance = balance.saturating_sub(1);

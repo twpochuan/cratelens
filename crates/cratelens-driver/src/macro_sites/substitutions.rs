@@ -2,7 +2,7 @@ use super::templates::{Parameter, Templates};
 use rustc_hir::intravisit::{self, Visitor};
 use rustc_hir::{self as hir, HirId, def_id::LocalDefId};
 use rustc_middle::ty::TyCtxt;
-use rustc_span::{BytePos, Span, SyntaxContext};
+use rustc_span::{BytePos, ExpnId, Span, SyntaxContext};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(super) fn call_chain(span: Span) -> impl Iterator<Item = Span> {
@@ -10,6 +10,33 @@ pub(super) fn call_chain(span: Span) -> impl Iterator<Item = Span> {
         s.from_expansion()
             .then(|| s.ctxt().outer_expn_data().call_site)
     })
+}
+
+pub(super) fn emitted_by(span: Span, expn: ExpnId) -> bool {
+    call_chain(span).any(|s| s.from_expansion() && s.ctxt().outer_expn() == expn)
+}
+
+// A macro can receive an expression or a whole item through another
+// expansion. Compare them before both collapse to the outermost call.
+pub(super) fn receives(outer: Span, input: Span) -> bool {
+    call_chain(outer).skip(1).any(|call| {
+        call_chain(input)
+            .any(|arg| call.ctxt() == arg.ctxt() && call.contains(arg) && !call.source_equal(arg))
+    })
+}
+
+// Use the outer guard on each receiving node. A nested cfg_attr
+// may be present in only one build. The call cannot receive itself.
+pub(super) fn receiver(
+    tcx: TyCtxt<'_>,
+    templates: &mut Templates,
+    attrs: &[hir::Attribute],
+    site: Span,
+) -> Option<Span> {
+    templates
+        .guards(tcx, attrs)
+        .filter(|a| receives(*a, site))
+        .max_by_key(|a| a.hi() - a.lo())
 }
 
 // A reference and its emitting macro must use the same inputs. A
