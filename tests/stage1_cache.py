@@ -39,7 +39,7 @@ def main():
         instrumented = temp / cli.name
         copy_or_link(cli, instrumented)
         copy_or_link(shim, temp / ("cratelens-driver" + EXE))
-        env.update(CARGO=str(shim), RUSTC=str(native / ("rustc" + EXE)), BOUNDARY_LOG=str(log),
+        env.update(CARGO_TERM_COLOR="always", CARGO=str(shim), RUSTC=str(native / ("rustc" + EXE)), BOUNDARY_LOG=str(log),
                    BOUNDARY_CARGO=str(native / ("cargo" + EXE)), BOUNDARY_DRIVER=str(cli.with_name("cratelens-driver" + EXE)),
                    BOUNDARY_SCRIPT=str(HERE / "stage1_boundary.py"), BOUNDARY_PYTHON=sys.executable,
                    CRATELENS_CACHE_DIR=str(temp / "cache"))
@@ -130,6 +130,9 @@ def main():
         before = lockfile.read_bytes()
         dep_manifest = temp / "external/Cargo.toml"
         dep_manifest.write_text(dep_manifest.read_text().replace('version = "0.1.0"', 'version = "0.2.0"'))
+        assert "compile_failed" in check(instrumented, ws, old, 2, *flags)
+        assert lockfile.read_bytes() == before
+        assert not any(r["role"] in ("version", "private-lock") for r in records(log))
         command([native / ("cargo" + EXE), "generate-lockfile", "--offline"], ws, env)
         after = lockfile.read_bytes()
         assert after != before

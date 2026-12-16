@@ -236,7 +236,8 @@ pub(crate) fn validate_selection(root: &Path, selection: &Selection) -> Result<(
         // Cargo resolves inherited and configured profiles. Dry-run these settings against
         // an empty, owned directory, without invoking any build or deleting any file.
         result(run(probe()
-            .args(["clean", "--dry-run", "--locked", "--profile"])
+            .args(["clean", "--dry-run", "--locked", "--color=never"])
+            .arg("--profile")
             .arg(&selection.profile)
             .arg("--target-dir")
             .arg(&target_dir))?)?;

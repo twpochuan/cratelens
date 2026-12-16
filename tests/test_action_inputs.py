@@ -92,7 +92,7 @@ class ActionInputs(unittest.TestCase):
             self.invoke("check", CL_SCENARIO="release,dev", change=replace_named, expected=2)
 
     def test_installation_resolves_the_compiler_again(self):
-        env = {"RUSTC": "unrelated", "CL_TOOLCHAIN": "other"}
+        env = {"RUSTC": "unrelated", "RUSTUP_TOOLCHAIN": "other"}
         manifest = {"toolchain": "test", "rustc_commit": "commit", "target": "host"}
         steps = [subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0),
                  subprocess.CompletedProcess([], 0, stdout="installed rustc\n"),
@@ -117,6 +117,14 @@ class ActionInputs(unittest.TestCase):
             env = {"CL_COMMAND": "check", "CL_WORKDIR": folder, "CL_TAG": "v0.1.0", "RUNNER_TEMP": folder,
                    "CL_TOOLCHAIN": "other", "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)}
             manifest = {"toolchain": "pin", "rustc_commit": "commit", "target": "host"}
+            with patch.dict(os.environ, {**env, "CL_TOOLCHAIN": "-invalid"}, clear=True), \
+                 patch.object(install, "install", return_value=(Path(folder), manifest)), \
+                 patch("subprocess.run") as run, patch("sys.stderr", new_callable=io.StringIO) as errors:
+                self.assertEqual(install.main(), 3)
+                self.assertIn("Invalid rustup toolchain", errors.getvalue())
+                run.assert_not_called()
+                self.assertFalse(output.exists() or summary.exists())
+
             ok = subprocess.CompletedProcess([], 0, stdout="selected rustc\n")
             missing = subprocess.CompletedProcess([], 1)
             install_error = subprocess.CalledProcessError(1, ["rustup", "toolchain", "install", "pin"])
@@ -131,6 +139,8 @@ class ActionInputs(unittest.TestCase):
                     self.assertEqual(install.main(), 1)
                     self.assertIn("toolchain setup failed", errors.getvalue())
                     self.assertIn(str(steps[-1]), errors.getvalue())
+                    self.assertIn("other", errors.getvalue())
+                    self.assertIn("pin", errors.getvalue())
                     self.assertTrue(all(c.args[0][0] == "rustup" for c in run.call_args_list))
                     self.assertFalse(output.exists() or summary.exists())
 

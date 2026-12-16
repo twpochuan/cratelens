@@ -330,8 +330,7 @@ pub(super) fn clear_workspace_products(
     let command = || {
         let mut cmd = cargo();
         cmd.current_dir(root)
-            .arg("clean")
-            .arg("--profile")
+            .args(["clean", "--color=never", "--profile"])
             .arg(&selection.profile)
             .arg("--target-dir")
             .arg(build_dir)

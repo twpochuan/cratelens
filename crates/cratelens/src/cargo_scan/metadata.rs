@@ -13,7 +13,7 @@ pub(crate) fn selected_metadata<T: DeserializeOwned>(
         let mut command = cargo();
         command
             .current_dir(root)
-            .args(["metadata", "--format-version=1"]);
+            .args(["metadata", "--format-version=1", "--color=never"]);
         command
             .arg("--filter-platform")
             .arg(selection.target.as_deref().unwrap_or(host));

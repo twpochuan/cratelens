@@ -225,7 +225,7 @@ rustup run VERSION cratelens doctor
 rustup run VERSION cratelens check --config cratelens.toml
 ```
 
-**Keep your own Rust version.** Use `rustup run VERSION` to select the analyzer toolchain for a single command. Leave the project's toolchain file, edition, MSRV and normal builds unchanged. Check for a conflicting `RUSTC` override if `doctor` reports a different compiler. When the project has no lockfile, clear any old `CARGO` override. CrateLens needs stable Cargo 1.97 or later to resolve dependencies with a temporary lockfile. On a project without a policy yet, start with the next section.
+**Keep your own Rust version.** Use `rustup run VERSION` to select the analyzer toolchain for a single command. Leave the project's toolchain file, edition, MSRV and normal builds unchanged. Check for a conflicting `RUSTC` override if `doctor` reports a different compiler. Clear old `CARGO` overrides. Use stable Cargo 1.97 or later for a missing lockfile or a custom `resolver.lockfile-path`. Older Cargo can ignore the custom path and read a different lockfile. On a project without a policy yet, start with the next section.
 
 ### Try it on your project
 

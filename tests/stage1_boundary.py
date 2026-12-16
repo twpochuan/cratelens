@@ -359,7 +359,7 @@ def run(cli: Path):
         driver_shim.unlink()
         check(instrumented, workspace, env, 3, "--all-features", "--features", "switch")
         check(instrumented, workspace, env, 3, "--features", "missing_feature")
-        check(instrumented, workspace, env, 3, "--profile", "missing_profile")
+        check(instrumented, workspace, {**env, "CARGO_TERM_COLOR": "always"}, 3, "--profile", "missing_profile")
     print("Verified compiler identity, wrapper isolation, selection and mixed coverage.")
 
 

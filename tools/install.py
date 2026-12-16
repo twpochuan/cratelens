@@ -113,10 +113,7 @@ def rustup_binary(env, workspace, channel, name):
 
 
 def select_compiler(env, workspace, manifest):
-    selected = env.get("CL_TOOLCHAIN") or env.get("RUSTUP_TOOLCHAIN") or manifest["toolchain"]
-    if selected.startswith("-") or not selected:
-        raise ValueError("Invalid rustup toolchain")
-    env["RUSTUP_TOOLCHAIN"] = selected
+    selected = env["RUSTUP_TOOLCHAIN"]
     env["RUSTC"] = rustup_binary(env, workspace, selected, "rustc")
     identity = subprocess.check_output([env["RUSTC"], "-vV"], cwd=workspace, env=env, encoding="utf-8").splitlines()
     expected = {"release": manifest["toolchain"], "host": manifest["target"], "commit": manifest["rustc_commit"]}
@@ -153,11 +150,16 @@ def main():
     cli = binary / ("cratelens.exe" if os.name == "nt" else "cratelens")
     command = env["CL_COMMAND"]
     if command == "check":
+        selected = env.get("CL_TOOLCHAIN") or env.get("RUSTUP_TOOLCHAIN") or manifest["toolchain"]
+        if not selected or selected.startswith("-"):
+            print("Invalid rustup toolchain. Supply a toolchain name without a leading dash.", file=sys.stderr)
+            return 3
+        env["RUSTUP_TOOLCHAIN"] = selected
         try:
             expected = select_compiler(env, workspace, manifest)
         except (OSError, subprocess.CalledProcessError) as error:
             print(f"CrateLens toolchain setup failed: {error}\nCheck the working directory and rustup. "
-                  f"Verify rustc and cargo for {env['RUSTUP_TOOLCHAIN']} and the archive toolchain "
+                  f"Verify rustc and cargo for {selected} and the archive toolchain "
                   f"{manifest['toolchain']}.", file=sys.stderr)
             return 1
         args = [cli, "check"]
