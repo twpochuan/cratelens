@@ -1,6 +1,6 @@
 use crate::symbols::{api_kind, definition_path};
 use rustc_hir::def::DefKind;
-use rustc_hir::def_id::{DefId, LOCAL_CRATE, LocalDefId};
+use rustc_hir::def_id::{DefId, LOCAL_CRATE};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::ty::fast_reject::DeepRejectCtxt;
 use rustc_middle::ty::{self, Ty, TyCtxt};
@@ -22,7 +22,7 @@ pub(crate) struct Declaration {
     pub generated_by: Vec<(String, u32)>,
     pub exposed_by: Option<u32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub inherited_by: Vec<(u32, bool)>,
+    pub parents: Vec<Parent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inferred_in: Option<u32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -83,12 +83,20 @@ pub(crate) fn instance<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<u128> {
         return None;
     };
     if arguments.is_empty()
-        || !arguments.iter().all(|a| {
-            a.as_type().is_some_and(|arg| match arg.kind() {
-                ty::Adt(_, args) => args.is_empty(),
-                ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) => true,
-                _ => false,
-            })
+        || !ty.walk().all(|part| match part.kind() {
+            ty::GenericArgKind::Type(t) => matches!(
+                t.kind(),
+                ty::Adt(..)
+                    | ty::Tuple(..)
+                    | ty::Array(..)
+                    | ty::Bool
+                    | ty::Char
+                    | ty::Int(_)
+                    | ty::Uint(_)
+                    | ty::Float(_)
+            ),
+            ty::GenericArgKind::Const(c) => matches!(c.kind(), ty::ConstKind::Value(..)),
+            _ => false,
         })
     {
         return None;
@@ -116,12 +124,17 @@ fn local_input(ty: Ty<'_>) -> Option<Ty<'_>> {
 // A public subtrait can expose an implementation of an unnameable
 // supertrait. Ask rustc about the actual, already checked child impl.
 // A generic bound alone identifies the trait, not a particular impl.
-pub(crate) type Parents = HashMap<DefId, HashMap<LocalDefId, bool>>;
+#[derive(Serialize, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct Parent {
+    child: (String, u32),
+    member: (String, u32),
+    proven: bool,
+}
 
-pub(crate) fn parents(tcx: TyCtxt<'_>) -> Parents {
-    let mut parents = Parents::new();
+fn parents(tcx: TyCtxt<'_>, member: &impl Fn(DefId) -> bool) -> Vec<Parent> {
+    let mut parents = HashMap::new();
     for (&child, impls) in tcx.all_local_trait_impls(()) {
-        if !child.is_local() || !tcx.visibility(child).is_public() {
+        if !member(child) || !tcx.visibility(child).is_public() {
             continue;
         }
         for &id in impls {
@@ -134,26 +147,22 @@ pub(crate) fn parents(tcx: TyCtxt<'_>) -> Parents {
                 .skip_norm_wip();
             for parent in ty::elaborate::supertraits(tcx, ty::Binder::dummy(tr)) {
                 let def = parent.def_id();
-                if def == child || !def.is_local() || !tcx.visibility(def).is_public() {
+                if def == child || !member(def) || !tcx.visibility(def).is_public() {
                     continue;
                 }
                 let env = ty::TypingEnv::non_body_analysis(tcx, id);
                 let (cx, params) = tcx.infer_ctxt().build_with_typing_env(env);
-                let child = child.expect_local();
                 cx.enter_forall(parent, |bound| {
                     let goal = Obligation::new(tcx, ObligationCause::dummy(), params, bound);
                     if let Ok(Some(ImplSource::UserDefined(data))) =
                         SelectionContext::new(&cx).select(&goal)
                     {
-                        parents
-                            .entry(data.impl_def_id)
-                            .or_default()
-                            .insert(child, true);
+                        parents.insert((child, data.impl_def_id), true);
                         return;
                     }
                     // An unresolved obligation may only exclude impossible
                     // impls. Matching inputs do not prove applicability.
-                    for &candidate in tcx.local_trait_impls(def) {
+                    for candidate in tcx.all_impls(def).filter(|&id| member(id)) {
                         let tr = tcx
                             .impl_trait_ref(candidate)
                             .instantiate_identity()
@@ -161,45 +170,59 @@ pub(crate) fn parents(tcx: TyCtxt<'_>) -> Parents {
                         if DeepRejectCtxt::relate_infer_infer(tcx)
                             .args_may_unify(bound.args, tr.args)
                         {
-                            parents
-                                .entry(candidate.to_def_id())
-                                .or_default()
-                                .entry(child)
-                                .or_insert(false);
+                            parents.entry((child, candidate)).or_insert(false);
                         }
                     }
                 });
             }
         }
     }
-    parents
+    // The child impl can be in a third crate. Keep the proof in that unit.
+    let mut edges = Vec::new();
+    for ((child, implementation), proven) in parents {
+        for item in tcx.associated_items(implementation).in_definition_order() {
+            edges.push(Parent {
+                child: symbol(tcx, child),
+                member: symbol(tcx, item.def_id),
+                proven,
+            });
+        }
+    }
+    edges.sort_unstable();
+    edges
+}
+
+fn symbol(tcx: TyCtxt<'_>, owner: DefId) -> (String, u32) {
+    (
+        format!("{:?}", tcx.stable_crate_id(owner.krate)),
+        owner.index.as_u32(),
+    )
+}
+
+#[derive(Serialize, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct FactoryTrait {
+    path: String,
+    // Method and trait indices in the current unit when the trait is not exported.
+    indirect: Option<(u32, u32)>,
 }
 
 // The implementation belongs to the parent trait. A visible subtrait
 // can make it callable, but does not change which trait must be allowed.
-pub(crate) fn construct_trait(
-    tcx: TyCtxt<'_>,
-    mut definition: DefId,
-    parents: &Parents,
-) -> Option<String> {
+pub(crate) fn construct_trait(tcx: TyCtxt<'_>, mut definition: DefId) -> Option<FactoryTrait> {
     while tcx.def_kind(definition) != DefKind::Mod {
         if let Some(implementation) = tcx.impl_of_assoc(definition)
             && tcx.impl_is_of_trait(implementation)
         {
             api_kind(tcx, definition.as_local()?)?;
             let id = tcx.impl_trait_id(implementation);
-            let vis = tcx.effective_visibilities(());
-            if let Some(local) = id.as_local()
-                && !vis.is_exported(local)
-                && !parents.get(&implementation).is_some_and(|children| {
-                    children
-                        .iter()
-                        .any(|(&child, &proven)| proven && vis.is_exported(child))
-                })
-            {
-                return None;
-            }
-            return Some(definition_path(tcx, id));
+            let indirect = id
+                .as_local()
+                .filter(|&local| !tcx.effective_visibilities(()).is_exported(local))
+                .map(|_| (definition.index.as_u32(), id.index.as_u32()));
+            return Some(FactoryTrait {
+                path: definition_path(tcx, id),
+                indirect,
+            });
         }
         definition = tcx.opt_parent(definition)?;
     }
@@ -209,7 +232,7 @@ pub(crate) fn construct_trait(
 pub(crate) fn declaration<'tcx>(
     tcx: TyCtxt<'tcx>,
     id: DefId,
-    parents: &Parents,
+    member_unit: &impl Fn(DefId) -> bool,
     mut route: impl FnMut(rustc_span::ExpnId),
 ) -> Option<Declaration> {
     let local = id.as_local()?;
@@ -251,19 +274,17 @@ pub(crate) fn declaration<'tcx>(
             roots.push("exported-symbol");
         }
     }
-    let symbol = |owner: DefId| {
-        (
-            format!("{:?}", tcx.stable_crate_id(owner.krate)),
-            owner.index.as_u32(),
-        )
-    };
+    let symbol = |owner| symbol(tcx, owner);
     let receiver = tcx.impl_of_assoc(id).map(|implementation| {
         tcx.type_of(implementation)
             .instantiate_identity()
             .skip_norm_wip()
     });
     let owner_type = if let Some(ty) = receiver {
-        ty.ty_adt_def().map(|adt| adt.did())
+        match ty.kind() {
+            ty::Dynamic(bounds, _) => bounds.principal().map(|bound| bound.def_id()),
+            _ => ty.ty_adt_def().map(|adt| adt.did()),
+        }
     } else {
         tcx.opt_parent(id).filter(|p| {
             matches!(
@@ -279,15 +300,6 @@ pub(crate) fn declaration<'tcx>(
         .opt_associated_item(id)
         .and_then(|a| a.trait_item_def_id());
     let trait_member = member.map(symbol);
-    let mut inherited_by: Vec<_> = tcx
-        .impl_of_assoc(id)
-        .filter(|_| public)
-        .and_then(|imp| parents.get(&imp))
-        .into_iter()
-        .flatten()
-        .map(|(&child, &proven)| (child.local_def_index.as_u32(), proven))
-        .collect();
-    inherited_by.sort_unstable();
     let local_receiver = receiver.and_then(local_input);
     let input = local_receiver.or_else(|| {
         let member = member?;
@@ -409,7 +421,11 @@ pub(crate) fn declaration<'tcx>(
         trait_member,
         owner_type: owner_type.map(symbol),
         exposed_by,
-        inherited_by,
+        parents: if local.to_def_id().is_crate_root() {
+            parents(tcx, member_unit)
+        } else {
+            Vec::new()
+        },
         inferred_in,
         linked,
         hidden: api == Some("api_hidden"),

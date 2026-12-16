@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 mod api;
 mod bindings;
 mod bounds;
+mod paths;
 mod visit;
 
 fn source_site(span: Span) -> Option<Span> {
@@ -44,7 +45,9 @@ pub(crate) struct Reference {
     target_module: String,
     unit: String,
     target_unit: String,
-    impl_trait: Option<String>,
+    impl_trait: Option<crate::usage::FactoryTrait>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    returned_object: bool,
     origin: String,
     origin_unit: Option<String>,
     #[serde(skip_serializing_if = "Identity::plain")]
@@ -114,7 +117,6 @@ impl Reference {
 pub(crate) struct Collector<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     names: Names<'tcx>,
-    parents: crate::usage::Parents,
     paths: &'a mut WorkspacePaths,
     macros_seen: HashMap<ExpnId, (Route, Route)>,
     declarations: Vec<(usize, DefId)>,
@@ -135,7 +137,6 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
     pub(crate) fn new(tcx: TyCtxt<'tcx>, paths: &'a mut WorkspacePaths) -> Self {
         Self {
             names: Names::new(tcx),
-            parents: crate::usage::parents(tcx),
             prelude_bindings: crate::compiler::prelude_bindings(tcx),
             tcx,
             paths,
@@ -261,7 +262,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         let routes = std::mem::take(&mut self.macros_seen);
         for (index, target) in self.declarations.drain(..) {
             let hit = &mut self.references[index];
-            hit.usage = crate::usage::declaration(tcx, target, &self.parents, |id| {
+            hit.usage = crate::usage::declaration(tcx, target, &member, |id| {
                 if let Some((known, possible)) = routes.get(&id) {
                     hit.route.extend(known.iter().cloned());
                     hit.possible_route.extend(possible.iter().cloned());
@@ -375,7 +376,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             target_unit,
             unit: format!("{:?}", self.tcx.stable_crate_id(hir::def_id::LOCAL_CRATE)),
             impl_trait: if kind == "construct" {
-                crate::usage::construct_trait(self.tcx, id.owner.to_def_id(), &self.parents)
+                crate::usage::construct_trait(self.tcx, id.owner.to_def_id())
             } else {
                 None
             },
@@ -392,6 +393,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             origin,
             import_leaf: None,
             restricted_trait: false,
+            returned_object: false,
             uncertain_parameter: false,
             unresolved_projection: false,
             route: Vec::new(),

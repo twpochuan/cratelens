@@ -173,8 +173,10 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
             graph.entry(source).or_default().insert(target);
         }
         let caller = if r.usage.is_some() { target } else { source };
-        for (unit, link) in &r.route {
-            graph.entry(caller).or_default().insert((unit, *link));
+        if !r.is_export() {
+            for (unit, link) in &r.route {
+                graph.entry(caller).or_default().insert((unit, *link));
+            }
         }
         alternatives.extend(
             r.possible_route
@@ -191,15 +193,20 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
     let mut possible_roots = Vec::new();
     for r in selected.filter(|r| r.is_export()) {
         if let Some(route) = visible.get(&(r.unit.as_str(), r.module_index)) {
+            // A group or glob can share one owner. Activate only the
+            // selected leaf's upstream producers along each public path.
+            let producers = std::iter::once((r.unit.as_str(), r.source_index))
+                .chain(r.route.iter().map(|(unit, i)| (unit.as_str(), *i)));
             if route.uncertain {
-                possible_roots.push((r.unit.as_str(), r.source_index));
+                possible_roots.extend(producers);
                 continue;
             }
-            // Follow the producer of the export as well as the exported item.
-            entries
-                .entry((&r.unit, r.source_index))
-                .or_default()
-                .insert("public-binding".into());
+            for producer in producers {
+                entries
+                    .entry(producer)
+                    .or_default()
+                    .insert("public-binding".into());
+            }
             entries
                 .entry((r.target_unit.as_str(), r.target_index))
                 .or_default()

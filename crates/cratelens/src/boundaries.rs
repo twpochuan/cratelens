@@ -38,6 +38,7 @@ fn allowed(patterns: &[String], r: &Reference) -> bool {
 impl BoundaryPolicy {
     pub(crate) fn evaluate(&self, refs: &[Reference]) -> BoundaryResult {
         let mut result = BoundaryResult::default();
+        let mut constructors = None;
         let workspace: BTreeSet<_> = refs
             .iter()
             .filter(|r| r.kind == "module")
@@ -65,20 +66,41 @@ impl BoundaryPolicy {
             }
             if r.kind == "construct" {
                 for rule in &self.construct {
-                    if rule.ty == r.target
-                        && (!allowed(&rule.only_from, r)
-                            || r.impl_trait
-                                .as_ref()
-                                .zip(rule.allowed_traits.as_ref())
-                                .is_some_and(|(t, list)| !list.iter().any(|a| path_matches(a, t))))
-                    {
-                        let mut finding = r.hit(&rule.id, &rule.reason);
-                        finding.allowed_from = rule.only_from.clone();
-                        if let Some(trait_path) = &r.impl_trait {
-                            finding.via.push(trait_path.clone());
-                        }
-                        result.record(r, finding);
+                    if rule.ty != r.target {
+                        continue;
                     }
+                    let route = r.impl_trait.as_ref().and_then(|factory| {
+                        let access = match factory.indirect {
+                            None => interface::Route::default(),
+                            Some((method, _)) => *constructors
+                                .get_or_insert_with(|| interface::constructors(refs))
+                                .get(&(r.unit.as_str(), method))?,
+                        };
+                        Some((&factory.path, access.uncertain))
+                    });
+                    if allowed(&rule.only_from, r) {
+                        let Some(((name, uncertain), list)) =
+                            route.zip(rule.allowed_traits.as_ref())
+                        else {
+                            continue;
+                        };
+                        if list.iter().any(|a| path_matches(a, name)) {
+                            continue;
+                        }
+                        if uncertain {
+                            result.count_gaps.insert(format!(
+                                "driver_io_error: {}: cannot confirm the exposed implementation of {name} at {}:{}:{}. Expose a concrete factory and recheck",
+                                rule.id, r.file, r.line, r.column
+                            ));
+                            continue;
+                        }
+                    }
+                    let mut finding = r.hit(&rule.id, &rule.reason);
+                    finding.allowed_from = rule.only_from.clone();
+                    if let Some((name, false)) = route {
+                        finding.via.push(name.clone());
+                    }
+                    result.record(r, finding);
                 }
                 continue;
             }

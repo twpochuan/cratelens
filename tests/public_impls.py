@@ -111,6 +111,7 @@ use hidden::*;
         (anonymous + extra, "More", True, True),
         (anonymous + "impl Family<Local> for u32 {}", "1u32", False, False),
         (anonymous + "pub struct More; impl Family<Other> for &More {}", "(&More)", True, True),
+        (anonymous + "impl Family<Local,u8> for u32 {}", "1u32", False, False),
         (anonymous + "impl<T> Family<T> for Vec<T> {} pub fn value() -> Other { Other }",
          "vec![value()]", True, True),
         (anonymous + "mod inner {pub struct More;} impl Family<Other> for inner::More {}"
@@ -228,6 +229,8 @@ use std::ops::Add;
 pub fn late<'a>(v: &'a Receiver<u8>) -> <&'a Receiver<u8> as Add<Key>>::Output { v + Key }
 pub fn early<'a: 'a>(v: &'a Receiver<u8>) -> <&'a Receiver<u8> as Add<Key>>::Output { v + Key }
 pub fn fixed(v: &'static Receiver<u8>) -> <&'static Receiver<u8> as Add<Key>>::Output { v + Key }
+pub fn callback() -> for<'a> fn(&'a Receiver<u8>) -> <&'a Receiver<u8> as Add<Key>>::Output { late }
+pub fn object() -> &'static dyn for<'a> Fn(&'a Receiver<u8>) -> <&'a Receiver<u8> as Add<Key>>::Output { &late }
 pub fn generic<T:Add<Key>>(v: T) -> T::Output { v + Key }
 pub fn hidden() -> impl Sized { peer::Blocked }
 """)
@@ -235,12 +238,15 @@ pub fn hidden() -> impl Sized { peer::Blocked }
         let _: peer::Blocked = late(v);
         let _: peer::Blocked = early(v);
         let _: peer::Blocked = fixed(&peer::Receiver(2));
+        let _: peer::Blocked = callback()(v);
+        let _: peer::Blocked = object()(v);
         let _: peer::Blocked = generic(v);""")
     hits = check(root, 1)["findings"]
-    assert sorted(f["paths"]["source"] for f in hits) == ["demo::early", "demo::fixed", "demo::late"], hits
+    assert sorted((f["paths"]["source"], f["paths"]["target"]) for f in hits) == [
+        ("demo::" + name, "peer::Blocked") for name in ("callback", "early", "fixed", "late", "object")], hits
 
 
-def constructors(ws, check):
+def constructors(ws, cli, check):
     lib = library(ws, "demo")
     caller = library(ws, "client", '[dependencies]\ndemo={path="../demo"}\n')
     root = lib.parents[1]
@@ -275,6 +281,37 @@ mod inside {
     for name, status in [("Service", 1), ("inside::Factory", 0)]:
         config.write_text(policy.replace("[]", f'["demo::{name}"]'))
         check(root, status)
+
+    dynamic = """pub struct Record { value:u32 }
+pub struct Maker;
+mod inside {
+    pub trait Factory { fn make(&self) -> crate::Record; }
+    impl Factory for crate::Maker { fn make(&self) -> crate::Record { crate::Record { value:0 } } }
+}
+pub fn view() -> &'static dyn inside::Factory { &Maker }
+"""
+    for source, call in [
+        (code + child + "impl<T:inside::Factory> Service for T {}", indirect),
+        (dynamic, "let _: Record = view().make();"),
+    ]:
+        lib.write_text(source)
+        consume(caller, call)
+        config.write_text(policy)
+        report = check(root, 2)
+        gap, = report["coverage"]["gaps"]
+        assert gap["code"] == "driver_io_error" and "record:" in gap["detail"], gap
+        assert "demo::inside::Factory" in gap["detail"] and not report["findings"], report
+        draft = subprocess.run([cli, "init"], cwd=root, capture_output=True)
+        assert draft.returncode == 2 and not draft.stdout, draft
+        config.write_text(policy.replace("[]", '["demo::inside::Factory"]'))
+        check(root, 0)
+        config.write_text(policy.replace('["demo::inside"]', "[]"))
+        hit, = check(root, 1)["findings"]
+        assert hit["rule"] == "record" and hit["paths"]["target"] == "demo::Record"
+    config.write_text(policy)
+    lib.write_text(dynamic.replace("pub fn view", "fn view"))
+    consume(caller, "let _: Record = view().make();", b"E0425")
+    check(root, 0)
 
 
 def limited_bounds(ws, check):

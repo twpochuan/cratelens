@@ -118,14 +118,14 @@ only_from = ["app::domain::**"]
 allowed_traits = []
 ```
 
-Use one exact type. The permitted source modules or items can construct
-it directly. An empty only_from permits none. Consumers may receive a
-Ticket from an authorized factory. Struct updates, enum construction and
-macro or derive output count. Raw memory operations are outside this rule.
+Use one exact type. only_from lists authorized modules or items. An empty
+list permits none. Receiving a Ticket is allowed. Struct updates, enum
+construction and macro or derive output count. Raw memory is out of scope.
 
-For construction in trait impls, allowed_traits adds a second restriction.
-Omit it to permit any trait within only_from, use [] for none, or supply
-trait paths such as ["core::convert::From"]."#,
+For exposed trait impls, omit allowed_traits to allow any trait within
+only_from, use [] for none, or list paths such as ["core::convert::From"].
+If allowed_traits depends on an uncertain impl, expect INCOMPLETE and
+no draft from init. A violation of only_from still stands."#,
     ),
     (
         "layers",

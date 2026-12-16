@@ -1,14 +1,11 @@
-use super::{Collector, Export, source_site};
-use crate::compiler;
+use super::{Collector, source_site};
 use crate::symbols::definition_path;
-use rustc_hir::def::{DefKind, Namespace, Res};
-use rustc_hir::def_id::DefId;
+use rustc_hir::def::DefKind;
 use rustc_hir::intravisit::{self, Visitor};
 use rustc_hir::{self as hir, ExprKind, HirId, ItemKind, Node, PatKind, QPath};
 use rustc_middle::hir::nested_filter;
 use rustc_middle::ty;
-use rustc_span::{Span, kw};
-use std::collections::HashSet;
+use rustc_span::Span;
 
 impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
     type NestedFilter = nested_filter::All;
@@ -102,6 +99,19 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
             && let Some(krate) = self.tcx.extern_mod_stmt_cnum(item.owner_id.def_id)
         {
             self.record(id, krate.as_def_id(), name.span, "import", Vec::new());
+            let def = item.owner_id.def_id;
+            if name.name != rustc_span::kw::Underscore
+                && let Some(kind) = crate::symbols::api_kind(self.tcx, def)
+            {
+                self.api_reexport(
+                    id,
+                    (definition_path(self.tcx, def.to_def_id()), name.span),
+                    krate.as_def_id(),
+                    kind,
+                    std::iter::empty(),
+                    Vec::new(),
+                );
+            }
         }
         intravisit::walk_item(self, item);
     }
@@ -290,160 +300,5 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
             }
         }
         intravisit::walk_pat(self, pat);
-    }
-}
-
-impl<'tcx> Collector<'_, 'tcx> {
-    fn record_resolved(
-        &mut self,
-        id: HirId,
-        mut target: DefId,
-        span: Span,
-        mut kind: &'static str,
-        mut via: Vec<String>,
-    ) {
-        if let Node::Expr(expr) = self.tcx.hir_node(id)
-            && let Node::Expr(parent) = self.tcx.parent_hir_node(id)
-            && let ExprKind::Call(callee, _) = parent.kind
-            && callee.hir_id == id
-            && let Some(types) = self.types(id)
-            && let Some((declared, args)) = crate::compiler::function(types.expr_ty(expr))
-        {
-            kind = "call";
-            via.push(definition_path(self.tcx, self.nominal(target)));
-            via.push(definition_path(self.tcx, self.nominal(declared)));
-            target = args.map_or(declared, |args| self.dispatch(id, declared, args));
-        }
-        self.record(id, target, span, kind, via);
-    }
-
-    // Method syntax has no written trait path. rustc retains the
-    // transitive import IDs for each candidate at this expression.
-    fn trait_route(&mut self, id: HirId, declared: DefId, prior: usize) {
-        if let Some(owner) = self.tcx.trait_of_assoc(declared)
-            && let Some(traits) = self.tcx.in_scope_traits(id)
-            && let Some(selected) = traits.iter().find(|t| t.def_id == owner)
-            && let Some(types) = self.types(id)
-            && let Some(hit) = self.references.get_mut(prior)
-        {
-            let used = selected
-                .import_ids
-                .iter()
-                .copied()
-                .filter(|i| types.used_trait_imports.contains(i));
-            hit.import_route(self.tcx, used);
-        }
-    }
-
-    fn referred_path(
-        &mut self,
-        path: &hir::Path<'tcx>,
-        id: HirId,
-        import: Option<(&'static str, &compiler::Import<'tcx>)>,
-    ) {
-        let Some((target, span, inferred_kind)) = self.path_target(path, id) else {
-            return;
-        };
-        let kind = import.map(|(kind, _)| kind);
-        let leaf = import.map(|(_, leaf)| leaf);
-        let prefix = leaf.map_or(&[][..], |i| i.prefix.as_slice());
-        let public = leaf.filter(|i| self.tcx.visibility(i.def).is_public());
-        let mut exports = public.map_or_else(Vec::new, |i| self.glob_members(i, target));
-        // The type and its constructor count as one nominal import, but
-        // they can reach the leaf through different globs. Store each
-        // export's own route before combining paths on the import itself.
-        let constructor = leaf.and_then(|i| i.path.res.value_ns).filter(|res| {
-            path.res.ns() == Some(Namespace::TypeNS)
-                && matches!(res, Res::Def(DefKind::Ctor(..), ctor) if self.tcx.parent(*ctor) == target)
-        });
-        let mut via = Vec::new();
-        let mut upstream = Vec::new();
-        let mut used = HashSet::new();
-        for res in std::iter::once(path.res).chain(constructor) {
-            let selected = hir::Path {
-                span: path.span,
-                res,
-                segments: path.segments,
-            };
-            let mut links = Vec::new();
-            let mut route = HashSet::new();
-            let paths = self.provenance(&selected, prefix, id, &mut route, &mut links);
-            if let Some(public) = public {
-                self.api_import(public, res.opt_def_id().unwrap_or(target), &route, &links);
-                let module = definition_path(self.tcx, self.tcx.parent_module(id).to_def_id());
-                let alias = match public.alias {
-                    Some(a) if a.name == kw::Underscore => None,
-                    Some(a) => Some(format!("{module}::{}", a.name)),
-                    None => Some(module), // The consumer appends the selected glob member.
-                };
-                exports.push(Export {
-                    key: self.binding_key(public.def.to_def_id(), res.ns()),
-                    paths: paths
-                        .iter()
-                        .cloned()
-                        .chain(alias)
-                        .chain([definition_path(self.tcx, self.nominal(target))])
-                        .collect(),
-                    upstream: links.clone(),
-                });
-            }
-            if leaf.is_none() {
-                used = route;
-            }
-            if res == path.res {
-                via = paths;
-                upstream = links;
-            } else {
-                via.extend(paths);
-                upstream.extend(links);
-            }
-        }
-        let prior = self.references.len();
-        self.record_resolved(id, target, span, kind.unwrap_or(inferred_kind), via);
-        if let Some(reference) = self.references.get_mut(prior) {
-            upstream.sort();
-            upstream.dedup();
-            reference.upstream = upstream;
-            reference.import_route(self.tcx, used.into_iter());
-            if let Some(leaf) = leaf {
-                let label = leaf.label(path.res.ns());
-                reference.source_key = reference.source_key.imported(&reference.source, &label);
-                let inputs: Vec<_> = leaf
-                    .inputs()
-                    .filter(|s| !s.is_dummy())
-                    .filter_map(|s| self.paths.location(self.tcx.sess.source_map(), s))
-                    .collect();
-                reference.import_leaf = Some(format!("{label} {inputs:?}"));
-            }
-            reference.exports = exports;
-        }
-    }
-
-    fn import(&mut self, import: crate::compiler::Import<'tcx>) {
-        let crate::compiler::Import { id, def, path, .. } = import;
-        let kind = if self.tcx.visibility(def).is_public() {
-            "reexport"
-        } else {
-            "import"
-        };
-        let mut seen = HashSet::new();
-        // A type and its constructor share one nominal import. Keep the
-        // type canonical regardless of rustc's namespace iteration order.
-        let resolutions = [path.res.type_ns, path.res.value_ns, path.res.macro_ns];
-        for res in resolutions.into_iter().flatten() {
-            if let Some(target) = res.opt_def_id()
-                && seen.insert(self.nominal(target))
-            {
-                self.referred_path(
-                    &hir::Path {
-                        span: path.span,
-                        res,
-                        segments: path.segments,
-                    },
-                    id,
-                    Some((kind, &import)),
-                );
-            }
-        }
     }
 }

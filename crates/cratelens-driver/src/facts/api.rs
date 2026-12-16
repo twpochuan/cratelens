@@ -81,6 +81,7 @@ impl<'tcx> Collector<'_, 'tcx> {
                 continue;
             };
             hit.restricted_trait |= types.restricted;
+            hit.returned_object = types.returned_object == Some(target);
             hit.unresolved_projection = types.unresolved.contains(&target);
             if parts.is_empty() {
                 continue;
@@ -93,27 +94,34 @@ impl<'tcx> Collector<'_, 'tcx> {
                     .type_of(param.def_id)
                     .instantiate_identity()
                     .skip_norm_wip()
-                && default.has_non_region_param()
                 && default.ty_adt_def().is_some_and(|adt| adt.did() == target)
                 && let Some(index) = tcx
                     .generics_of(def)
                     .param_def_id_to_index(tcx, param.def_id.to_def_id())
             {
                 hit.trait_default = true;
-                hit.api_instances = tcx
-                    .all_impls(def)
-                    .map(|imp| {
-                        let tr = tcx
-                            .impl_trait_ref(imp)
-                            .instantiate_identity()
-                            .skip_norm_wip();
-                        let arg = tr.args.type_at(index as usize);
-                        if arg.ty_adt_def()?.did() != target {
-                            return None;
-                        }
-                        crate::usage::instance(tcx, arg)
-                    })
-                    .collect();
+                let mut instances = Vec::new();
+                let concrete = tcx.all_impls(def).all(|imp| {
+                    let tr = tcx
+                        .impl_trait_ref(imp)
+                        .instantiate_identity()
+                        .skip_norm_wip();
+                    let arg = tr.args.type_at(index as usize);
+                    if arg.has_non_region_param() || arg.has_aliases() {
+                        return false;
+                    }
+                    instances.extend(arg.walk().filter_map(|part| {
+                        let ty = part.as_type()?;
+                        (ty.ty_adt_def()?.did() == target).then_some(ty)
+                    }));
+                    true
+                });
+                if concrete {
+                    hit.api_instances = instances
+                        .into_iter()
+                        .map(|ty| crate::usage::instance(tcx, ty))
+                        .collect();
+                }
             } else {
                 // Returning Self does not open new specializations.
                 hit.api_instances = parts
@@ -331,7 +339,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         }
     }
 
-    fn api_reexport(
+    pub(super) fn api_reexport(
         &mut self,
         id: HirId,
         (source, span): (String, Span),

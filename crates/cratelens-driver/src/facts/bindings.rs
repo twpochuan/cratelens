@@ -334,7 +334,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         seen
     }
 
-    fn trace_imports(
+    pub(super) fn trace_imports(
         &mut self,
         mut imports: Vec<(LocalDefId, Symbol, DefId, String)>,
         seen: &mut HashSet<LocalDefId>,

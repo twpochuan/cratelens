@@ -238,7 +238,7 @@ def verify(cli, check):
         public_impls.concrete_defaults(top / "concrete", check)
         public_impls.parents(top / "parents", check)
         public_impls.borrowed_projections(top / "borrowed", check)
-        public_impls.constructors(top / "construct", check)
+        public_impls.constructors(top / "construct", cli, check)
         public_impls.limited_bounds(top / "limits", check)
 
 
@@ -309,7 +309,7 @@ pub fn receiver() -> Receiver<u8> { Receiver(1) }
         ("std::pin::Pin<Box<R>>", "Box::pin(@)"), ("Option<R>", "Some(@)"),
         ("Vec<R>", "vec![@]"), ("(R,)", "(@,)"), ("&[R]", "&[@][..]"),
     ]
-    calls = "".join(f"let _ = {call} + Default::default();" for _, call in forms).replace("@", "service::receiver()")
+    calls = "\n".join(f"let _ = {call} + Default::default();" for _, call in forms).replace("@", "service::receiver()")
     for receiver, argument, source, error in [
         ("u8", "", linked + visible, ""),
         ("u16", "", linked + visible, "E0369"),
@@ -332,10 +332,16 @@ pub fn receiver() -> Receiver<u8> { Receiver(1) }
 }}
 """
         (ws / "adapter/src/lib.rs").write_text(items)
-        (client / "src/lib.rs").write_text("pub fn run(){" + calls + "}")
-        run = subprocess.run(["cargo", "check", "--offline", "--quiet", "--target-dir", top / "build"],
-                             cwd=client, capture_output=True)
-        assert bool(run.returncode) == bool(error) and error.encode() in run.stderr, run.stderr
+        (client / "src/lib.rs").write_text("pub fn run(){\n" + calls + "\n}")
+        run = subprocess.run(["cargo", "check", "--offline", "--message-format=json",
+                              "--target-dir", top / "build"], cwd=client, capture_output=True)
+        assert bool(run.returncode) == bool(error), run.stderr
+        if error:
+            messages = [json.loads(line) for line in run.stdout.splitlines()]
+            lines = {s["line_start"] for m in messages if m["reason"] == "compiler-message"
+                     and m["target"]["name"] == "client" and m["message"]["level"] == "error"
+                     and error in m["message"]["rendered"] for s in m["message"]["spans"] if s["is_primary"]}
+            assert lines == set(range(2, 2 + len(forms))), (error, lines, run.stdout)
         report = check(ws, 0 if error else 1)
         assert "Downstream inference" in report["analysis_scope"]
         hits = report["findings"]

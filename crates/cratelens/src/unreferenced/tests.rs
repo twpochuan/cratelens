@@ -277,10 +277,20 @@ fn an_uncertain_inherited_route_cannot_prove_use_or_absence() {
     let mut implementation = declaration("lib", "lib::get", false);
     let item = implementation.usage.as_mut().unwrap();
     item.trait_member = Some(("lib".into(), index("lib::Parent::get")));
-    item.inherited_by.push((child.target_index, false));
+    item.exposed_by = Some(index("lib::Parent::get"));
+    let mut root = declaration("lib", "lib", false);
+    root.kind = "module".into();
+    let d = root.usage.as_mut().unwrap();
+    d.candidate = false;
+    d.parents.push(crate::judge::Parent {
+        child: ("lib".into(), child.target_index),
+        member: ("lib".into(), implementation.target_index),
+        proven: false,
+    });
     // Isolate the inherited edge. An ordinary local dispatch route
     // or an explicit call can independently prove the same use.
     let mut refs = vec![
+        root,
         child,
         implementation,
         call("lib", "lib::get", "lib", "lib::helper"),

@@ -14,7 +14,7 @@ pub(crate) type Node<'a> = (&'a str, u32);
 
 // Re-exports belong to the destination module, not to a callable item.
 pub(super) fn owner(r: &Reference) -> Node<'_> {
-    let index = if r.categories.0 == "use" {
+    let index = if r.is_export() || r.categories.0 == "use" {
         r.module_index
     } else {
         r.source_index
@@ -62,16 +62,24 @@ pub(crate) fn exposed<'a>(
     include_hidden: bool,
 ) -> BTreeMap<Node<'a>, Route<'a>> {
     let mut links = Links::new();
-    let mut roots = Vec::new();
+    let seeds: Vec<_> = seeds.collect();
     let mut linked = BTreeMap::new();
+    let mut inherited = BTreeMap::new();
     for r in refs
         .clone()
         .filter(|r| r.kind == "module" && !r.target.contains("::"))
     {
         if let Some(d) = &r.usage {
             let root = (r.target_unit.as_str(), r.target_index);
-            roots.push(root);
             linked.insert(root.0, &d.linked);
+            for edge in &d.parents {
+                let target = (edge.member.0.as_str(), edge.member.1);
+                let child = (edge.child.0.as_str(), edge.child.1);
+                inherited
+                    .entry(target)
+                    .or_insert_with(Vec::new)
+                    .push((child, root.0, edge.proven));
+            }
         }
     }
     for r in refs {
@@ -111,13 +119,12 @@ pub(crate) fn exposed<'a>(
                     }
                 }
             }
-            for &(child, _) in &d.inherited_by {
-                links
-                    .entry((target.0, child))
-                    .or_default()
-                    .push((target, r, None));
-            }
             let Some(parent) = d.exposed_by else { continue };
+            if let Some(edges) = inherited.get(&target) {
+                for &(child, _, _) in edges {
+                    links.entry(child).or_default().push((target, r, None));
+                }
+            }
             let required = d
                 .receivers
                 .iter()
@@ -135,10 +142,11 @@ pub(crate) fn exposed<'a>(
         }
     }
 
-    let names = named(&links, roots);
+    let names = named(&links, seeds.clone());
     let mut exposed = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut pending: VecDeque<_> = seeds
+        .into_iter()
         .map(|node| (node, None, Route::default(), node.0, Access::Named))
         .collect();
     while let Some((node, instance, route, root, access)) = pending.pop_front() {
@@ -153,29 +161,30 @@ pub(crate) fn exposed<'a>(
             continue;
         };
         for &(target, r, required) in edges {
-            // Re-exporting a trait can expose an inferred impl only
-            // when the checked compilation actually loaded its crate.
-            if r.usage.is_some()
-                && target.0 != node.0
-                && target.0 != root
-                && !linked
-                    .get(root)
-                    .is_some_and(|deps| deps.iter().any(|d| d == target.0))
-            {
+            let loaded = |unit: &str| {
+                unit == root
+                    || linked
+                        .get(root)
+                        .is_some_and(|deps| deps.iter().any(|d| d == unit))
+            };
+            if r.usage.is_some() && target.0 != node.0 && !loaded(target.0) {
                 continue;
             }
             let mut next_route = route;
             if let Some(d) = &r.usage
                 && let Some((unit, index)) = &d.trait_member
-                && unit == target.0
+                && linked.contains_key(unit.as_str())
                 && !names.contains(&(unit.as_str(), *index))
             {
-                // Only a proven subtrait relationship exposes this specific
-                // implementation without an independent import of the trait.
-                let Some(&(_, proven)) = d
-                    .inherited_by
-                    .iter()
-                    .find(|&&(child, _)| node == (target.0, child))
+                // A reachable child is sufficient only in a crate that loaded
+                // the implementation providing the supertrait obligation.
+                let Some(proven) = inherited
+                    .get(&target)
+                    .into_iter()
+                    .flatten()
+                    .filter(|&&(child, provider, _)| child == node && loaded(provider))
+                    .map(|&(_, _, proven)| proven)
+                    .max()
                 else {
                     continue;
                 };
@@ -228,4 +237,30 @@ pub(crate) fn exposed<'a>(
         }
     }
     exposed
+}
+
+// A hidden trait can be reached through a checked subtrait or a returned
+// object. The latter does not establish the concrete receiver.
+pub(super) fn constructors(refs: &[Reference]) -> BTreeMap<Node<'_>, Route<'_>> {
+    let seeds = refs
+        .iter()
+        .filter(|r| r.kind == "module" && !r.target.contains("::"))
+        .map(|r| (r.target_unit.as_str(), r.target_index));
+    let mut visible = exposed(refs.iter(), seeds, true);
+    let objects: BTreeSet<_> = refs
+        .iter()
+        .filter(|r| r.returned_object && !r.restricted_trait && visible.contains_key(&owner(r)))
+        .map(|r| (r.target_unit.as_str(), r.target_index))
+        .collect();
+    for r in refs {
+        if let Some((method, tr)) = r.impl_trait.as_ref().and_then(|f| f.indirect)
+            && objects.contains(&(r.unit.as_str(), tr))
+        {
+            visible.entry((&r.unit, method)).or_insert(Route {
+                entry: None,
+                uncertain: true,
+            });
+        }
+    }
+    visible
 }

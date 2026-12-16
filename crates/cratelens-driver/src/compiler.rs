@@ -407,3 +407,35 @@ pub(crate) fn prelude_bindings(tcx: TyCtxt<'_>) -> HashMap<(Symbol, DefId), Stri
     }
     prelude_bindings
 }
+
+// Use the instantiated clause only when rustc can tie it to this written bound.
+pub(crate) fn written_clause<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner: DefId,
+    trait_id: DefId,
+    position: rustc_span::Span,
+) -> Option<ty::Clause<'tcx>> {
+    let mut matches =
+        tcx.explicit_clauses_of(owner)
+            .clauses
+            .iter()
+            .filter_map(|&(clause, span)| {
+                (span == position && clause.as_trait_clause()?.def_id() == trait_id)
+                    .then_some(clause)
+            });
+    let first = matches.next()?;
+    // A concrete where subject is a separate public position. Substituting
+    // that subject into each predicate would count it again through Self.
+    let subject = first.as_trait_clause()?.skip_binder().self_ty();
+    (matches!(subject.kind(), ty::Param(_)) && matches.all(|c| c == first)).then_some(first)
+}
+
+pub(crate) fn trait_target(tcx: TyCtxt<'_>, id: DefId) -> Option<DefId> {
+    let lang = tcx.lang_items();
+    let implicit = [
+        lang.sized_trait(),
+        lang.meta_sized_trait(),
+        lang.pointee_sized_trait(),
+    ];
+    (!implicit.contains(&Some(id))).then_some(id)
+}

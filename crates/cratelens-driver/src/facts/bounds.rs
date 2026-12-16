@@ -16,6 +16,7 @@ pub(super) struct Exposures<'tcx> {
     pub unresolved: HashSet<DefId>,
     // A direct leak remains reportable even without a callable path through it.
     pub restricted: bool,
+    pub returned_object: Option<DefId>,
 }
 
 impl Exposures<'_> {
@@ -25,18 +26,9 @@ impl Exposures<'_> {
             definitions: HashMap::new(),
             unresolved: HashSet::new(),
             restricted: false,
+            returned_object: None,
         }
     }
-}
-
-fn trait_target(tcx: TyCtxt<'_>, id: DefId) -> Option<DefId> {
-    let lang = tcx.lang_items();
-    let implicit = [
-        lang.sized_trait(),
-        lang.meta_sized_trait(),
-        lang.pointee_sized_trait(),
-    ];
-    (!implicit.contains(&Some(id))).then_some(id)
 }
 
 // The lowered predicates include implicit sizing traits. Keep a
@@ -84,7 +76,7 @@ fn clauses<'tcx>(
                 // Keep this distinction even within a single tuple position.
                 let object = matches!(t.self_ty().kind(), ty::Dynamic(..));
                 let id = t.trait_ref.def_id;
-                if let Some(id) = trait_target(tcx, id) {
+                if let Some(id) = crate::compiler::trait_target(tcx, id) {
                     symbols.definitions.entry(id).or_default();
                 }
                 if tcx.visibility(id).is_public() && inspected.insert((id, object)) {
@@ -153,6 +145,9 @@ impl<'tcx> DefIdVisitor<'tcx> for Privacy<'tcx> {
 
 pub(super) fn result_types<'tcx>(tcx: TyCtxt<'tcx>, owner: DefId, ty: Ty<'tcx>) -> Exposures<'tcx> {
     let mut symbols = signature_types(tcx, owner, ty);
+    if let ty::Dynamic(bounds, _) = ty.peel_refs().kind() {
+        symbols.returned_object = bounds.principal().map(|p| p.def_id());
+    }
     symbols.restricted = symbols
         .definitions
         .keys()
@@ -164,6 +159,7 @@ pub(super) fn result_types<'tcx>(tcx: TyCtxt<'tcx>, owner: DefId, ty: Ty<'tcx>) 
 fn gather<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, symbols: &mut Exposures<'tcx>) {
     let mut pending = vec![ty];
     let mut expanded = HashSet::new();
+    let mut objects = HashSet::new();
     let mut projections = HashSet::new();
     while let Some(current) = pending.pop() {
         let mut parts = current.walk();
@@ -183,7 +179,7 @@ fn gather<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, symbols: &mut Exposures<'tcx>) 
                         continue;
                     };
                     let principal = reference.def_id();
-                    if expanded.insert(principal) {
+                    if objects.insert(part) {
                         let root = reference.with_self_ty(tcx, part).upcast(tcx);
                         clauses(tcx, [root], symbols, &mut pending);
                     }
@@ -200,6 +196,8 @@ fn gather<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, symbols: &mut Exposures<'tcx>) 
                             symbols.definitions.entry(id).or_default();
                             // A concrete projection can expose the implementation's
                             // associated value. Preserve opaque representation privacy.
+                            // A callback can bind a lifetime outside this projection.
+                            let part = ty::fold_regions(tcx, part, |_, _| tcx.lifetimes.re_erased);
                             if matches!(alias.kind, ty::AliasTyKind::Projection { .. })
                                 && !part.has_non_region_param()
                                 && !part.has_non_region_infer()
@@ -276,31 +274,34 @@ fn collect<'tcx>(
         return;
     };
     symbols.definitions.entry(id).or_default();
-    let supplied = arguments(tcx, args, symbols);
-    // The supplied types already contribute their symbols. An omitted
-    // default can contribute new ones, for example Wrapper in Wrapper<T>.
-    let generics = tcx.generics_of(id);
-    for param in generics
-        .own_params
-        .iter()
-        .filter(|p| matches!(p.kind, ty::GenericParamDefKind::Type { .. }))
-        .skip(supplied + usize::from(generics.has_self))
-    {
-        if let ty::GenericParamDefKind::Type {
-            has_default: true, ..
-        } = param.kind
-        {
-            gather(
-                tcx,
-                tcx.type_of(param.def_id)
-                    .instantiate_identity()
-                    .skip_norm_wip(),
-                symbols,
-            );
-        }
-    }
+    let root = crate::compiler::written_clause(tcx, symbols.owner, id, bound.span())
+        .unwrap_or_else(|| {
+            let supplied = arguments(tcx, args, symbols);
+            // The supplied types already contribute their symbols. An omitted
+            // default can contribute new ones, for example Wrapper in Wrapper<T>.
+            let generics = tcx.generics_of(id);
+            for param in generics
+                .own_params
+                .iter()
+                .filter(|p| matches!(p.kind, ty::GenericParamDefKind::Type { .. }))
+                .skip(supplied + usize::from(generics.has_self))
+            {
+                if let ty::GenericParamDefKind::Type {
+                    has_default: true, ..
+                } = param.kind
+                {
+                    gather(
+                        tcx,
+                        tcx.type_of(param.def_id)
+                            .instantiate_identity()
+                            .skip_norm_wip(),
+                        symbols,
+                    );
+                }
+            }
+            ty::TraitRef::identity(tcx, id).upcast(tcx)
+        });
     let mut pending = Vec::new();
-    let root = ty::TraitRef::identity(tcx, id).upcast(tcx);
     clauses(tcx, [root], symbols, &mut pending);
     for ty in pending {
         gather(tcx, ty, symbols);
