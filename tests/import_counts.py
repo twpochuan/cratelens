@@ -147,6 +147,7 @@ pub mod nested {
         (statements, "z=>other,a=>z", 2),
         (statements.replace("})+", "};)+"), "a=>z,z=>other", 2),
         (removable, "test,a=>a,all(),z=>z,all(),a=>a", 0),
+        (removable.replace("#[cfg($g)]", "#[$g]"), "allow(unused),z=>other,allow(unused),a=>z", 2),
         (code, "z=>other,a=>z", 2),
         (code.replace("})+", "};)+"), "a=>z,z=>other", 2),
         (code.replace("$({", "$(#[cfg_attr(test, allow(unused))] {"), "z=>other,a=>z", 2),

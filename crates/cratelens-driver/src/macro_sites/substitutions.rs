@@ -73,12 +73,21 @@ impl Siblings {
                     .push(e.hir_id);
             }
         }
-        for (span, ids) in groups {
-            if templates.at(tcx, span).is_some_and(|t| t.projects(span))
-                && ids
-                    .iter()
-                    .any(|&id| guards(tcx, templates, tcx.hir_attrs(id)).next().is_none())
-            {
+        for (span, mut ids) in groups {
+            let Some(template) = templates.at(tcx, span) else {
+                continue;
+            };
+            let projects = template.projects(span);
+            let variable = template.selects_iteration(span);
+            // An interpolated attribute can be an ordinary lint. Skip
+            // removable siblings without shifting the fixed ones.
+            let mut stable = false;
+            ids.retain(|&id| {
+                let fixed = guards(tcx, templates, tcx.hir_attrs(id)).next().is_none();
+                stable |= fixed;
+                fixed || !variable
+            });
+            if projects && stable {
                 *result.receivers.entry(span.ctxt()).or_default() += 1;
             }
             if ids.len() > 1 {
@@ -114,7 +123,7 @@ pub(super) fn block_position(
     };
     let template = templates.at(tcx, span)?;
     let repeated = template.repetition(span).is_some();
-    if repeated && (block.stmts.is_empty() || template.selects_iteration(span)) {
+    if repeated && block.stmts.is_empty() {
         return Some((span, None));
     }
     if !repeated && !(template.projects(span) && receives(span, site)) {

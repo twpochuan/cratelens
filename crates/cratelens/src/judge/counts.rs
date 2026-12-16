@@ -60,7 +60,8 @@ impl Copies {
             .iter()
             .filter_map(|(k, c)| (c.total == total).then_some(*k))
             .collect::<BTreeSet<_>>();
-        if common.is_empty() || guards.len() < 2 {
+        const BLOCK: (u8, u64) = (7, 0);
+        if guards.len() < 2 || (common.is_empty() && !guards.contains_key(&BLOCK)) {
             return None;
         }
         let mut rows = Counts::default();
@@ -78,13 +79,28 @@ impl Copies {
                 row.sort_unstable();
                 // Compare each surviving guard only within its row.
                 // A copy without this guard adds neither a value nor capacity.
+                let block = copy
+                    .inputs
+                    .iter()
+                    .find(|(k, _)| *k == BLOCK && !common.contains(k));
                 for &(key, value) in &copy.inputs {
-                    if !common.contains(&key) {
+                    if common.contains(&key) {
+                        continue;
+                    }
+                    let mut observe = |position| {
                         *partial
-                            .entry((row.clone(), key))
+                            .entry((row.clone(), key, position))
                             .or_default()
                             .entry(value)
                             .or_default() += 1;
+                    };
+                    observe(None);
+                    // A call outside the repetition can lack both fields.
+                    // Keep the pairs that still have a block and a guard.
+                    if key != BLOCK
+                        && let Some(&(_, site)) = block
+                    {
+                        observe(Some(site));
                     }
                 }
                 *local.entry(row).or_default() += 1;
@@ -265,6 +281,43 @@ fn compare_surviving_guards_within_shared_positions() {
                 }
             }
             assert_eq!(copies.conflict().is_some(), conflict, "{units:?}");
+        }
+    }
+}
+
+#[test]
+fn sparse_positions_keep_pairs_but_do_not_impute_missing_values() {
+    let a = ((7, 0), 1);
+    let b = ((7, 0), 2);
+    let x = ((4, 0), 3);
+    let y = ((4, 0), 4);
+    let u = ((3, 1), 5);
+    for (next, conflict) in [
+        ([vec![u, x, a], vec![b, y]], false),
+        ([vec![u, y, a], vec![b, x]], true),
+    ] {
+        for shared in [false, true] {
+            let mut copies = Copies::default();
+            for (unit, pair) in [[vec![a, x], vec![b, y, u]], next.clone()]
+                .into_iter()
+                .enumerate()
+            {
+                for mut inputs in pair.into_iter().chain([vec![u], vec![u]]) {
+                    if shared {
+                        inputs.push(((1, 0), 6));
+                    }
+                    copies.observe(
+                        0,
+                        &Rc::new(Conditional {
+                            unit,
+                            inputs,
+                            unresolved: false,
+                            label: "build".into(),
+                        }),
+                    );
+                }
+            }
+            assert_eq!(copies.conflict().is_some(), conflict);
         }
     }
 }

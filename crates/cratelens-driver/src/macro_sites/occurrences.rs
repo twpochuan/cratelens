@@ -273,8 +273,10 @@ impl Expansions {
     ) -> Option<u64> {
         // A selector may wrap another expansion. For example, the
         // condition of debug_assert! lives in its inner assert!.
-        let (start, expn) = branches.iter().enumerate().find_map(|(i, &(span, _))| {
-            call_chain(span)
+        let mut branches = branches.into_iter().peekable();
+        let mut path = Vec::new();
+        while let Some((span, cond)) = branches.next() {
+            let Some(expn) = call_chain(span)
                 .take_while(|s| s.from_expansion())
                 .find_map(|s| {
                     let expn = s.ctxt().outer_expn();
@@ -282,40 +284,43 @@ impl Expansions {
                     (caller.from_expansion()
                         && self.selected(tcx, caller)
                         && self.repetition(tcx, caller).is_some())
-                    .then_some((i, expn))
+                    .then_some(expn)
                 })
-        })?;
-        let mut inputs = BTreeSet::new();
-        for (span, cond) in branches.into_iter().skip(start) {
-            if !emitted_by(span, expn) {
-                break;
+            else {
+                continue;
+            };
+            // A nested selector can have a constant input. Keep walking
+            // the actual branch path to any enclosing selector.
+            let mut inputs = BTreeSet::new();
+            let rest = std::iter::from_fn(|| branches.next_if(|&(s, _)| emitted_by(s, expn)));
+            for (span, cond) in std::iter::once((span, cond)).chain(rest) {
+                if let Some(witness) = self.conditions.get(&cond) {
+                    inputs.extend(*witness);
+                } else {
+                    let direct = self.substitutions(tcx, span.source_callsite(), cond).direct;
+                    let witness = (!direct.is_empty()).then(|| fingerprint(&direct));
+                    self.conditions.insert(cond, witness);
+                    inputs.extend(witness);
+                }
             }
-            if let Some(witness) = self.conditions.get(&cond) {
-                inputs.extend(*witness);
-            } else {
-                let direct = self.substitutions(tcx, span.source_callsite(), cond).direct;
-                let witness = (!direct.is_empty()).then(|| fingerprint(&direct));
-                self.conditions.insert(cond, witness);
-                inputs.extend(witness);
+            if inputs.is_empty() {
+                continue;
+            }
+            let witness = fingerprint(&inputs);
+            path.push(witness);
+            // An invocation can use only its own unique branch input.
+            if !marker {
+                self.markers
+                    .entry(expn)
+                    .and_modify(|old| {
+                        if *old != Some(witness) {
+                            *old = None;
+                        }
+                    })
+                    .or_insert(Some(witness));
             }
         }
-        if inputs.is_empty() {
-            return None;
-        }
-        let witness = fingerprint(&inputs);
-        // Only a unique input from the invocation's own references can
-        // identify that invocation. An inner marker is not a new source.
-        if !marker {
-            self.markers
-                .entry(expn)
-                .and_modify(|old| {
-                    if *old != Some(witness) {
-                        *old = None;
-                    }
-                })
-                .or_insert(Some(witness));
-        }
-        Some(witness)
+        (!path.is_empty()).then(|| fingerprint(&path))
     }
 
     pub(super) fn identify(

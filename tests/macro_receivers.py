@@ -132,6 +132,22 @@ pub mod calls {
             verify(program.replace("ROWS", values), 2, dict.fromkeys(("call", "macro"), (1, 1, 0)))
         verify(program.replace("ROWS", "all=>a,all=>b"), 1, dict.fromkeys(("call", "macro"), (2, 1, 1)))
 
+    # A constant inner branch cannot hide the outer selector.
+    layers = """pub mod infra { pub fn write() {} }
+pub mod calls {
+    macro_rules! send { ($flag:expr, $e:expr) => {{ if $flag { $e; } }} }
+    macro_rules! layer { ($e:expr; $($g:meta => $flag:expr),+) => {{
+        $( #[cfg_attr($g, cfg(any()))] send!($flag, $e); )+
+    }} }
+    pub fn run(a: bool, b: bool) { layer!(layer!(crate::infra::write(); INNER); OUTER); }
+}
+"""
+    for varied, fixed in [("INNER", "OUTER"), ("OUTER", "INNER")]:
+        code = layers.replace(fixed, "any()=>true")
+        accept(code.replace(varied, "any()=>a"), ["infra::write"])
+        verify(code.replace(varied, "test=>a,not(test)=>b"), 2, {"call": (1, 1, 0)})
+        verify(code.replace(varied, "any()=>a,any()=>b"), 1, {"call": (2, 1, 1)})
+
 
 def repeated_blocks(accept, verify):
     # Both the inner and outer positions separately look like {0, 1}
@@ -176,6 +192,17 @@ pub mod calls {
     verify(selected.replace("ROWS", "z=>z,a=>other"), 2, first)
     fixed = selected.replace("cfg_attr($skip", "cfg_attr(any()")
     verify(fixed.replace("ROWS", "z=>z,a=>other"), 0, first)
+    # A removable sibling can precede or separate two fixed linted
+    # receivers. Only the fixed receivers supply a relative position.
+    mixed = selected.replace("$skip:meta; ", "").replace("$($l:ident", "$($g:meta; $l:ident")
+    mixed = mixed.replace("#[cfg_attr($skip,cfg(any()))]", "#[$g]").replace("any(); dispatch", "dispatch")
+    for rows, status in [
+        ("cfg(test);a=>a,allow(unused);a=>other,allow(unused);z=>z", 0),
+        ("allow(unused);z=>z,cfg(test);a=>a,allow(unused);a=>other", 0),
+        ("allow(unused);z=>other,cfg(test);a=>a,allow(unused);a=>z", 2),
+        ("cfg(test);a=>a,allow(unused);a=>z,allow(unused);z=>other", 2),
+    ]:
+        verify(mixed.replace("ROWS", rows), status, first)
     # Only the ordinary unit hits other. No cross-unit decision is needed.
     accept(switch, ["infra::other"])
 
@@ -275,12 +302,18 @@ pub mod calls {
 }
 """
     # An extra method with a lint instead of a guard must not erase a swap.
-    for spare, suffix, n in [
-        ("", "", 2),
-        (",allow(unused)=>Z", ";Other=>Other,First", 3),
-        (",allow(unused)=>First", "", 4),
+    # An extra row outside the repeated blocks can have no position.
+    # X has a guard while Z has none. Neither can cancel the inner pairs.
+    outside = "type X = First; type Y = Other; type Z = Other; $e;"
+    for spare, suffix, extra, n in [
+        ("", "", "", 2),
+        (",allow(unused)=>Z", ";Other=>Other,First", "", 3),
+        (",allow(unused)=>First", "", "", 4),
+        (",allow(unused)=>Z", ";Other=>Other,First", outside, 4),
+        (",allow(unused)=>Z", "", "type X = Other; type Y = Other; type Z = First; $e; $e;", 4),
     ]:
         program = pairs.replace("SPARE", spare).replace("ROWS", "ROWS" + suffix)
+        program = program.replace("})+ }} }", "})+ " + extra + " }} }")
         stable = program.replace("ROWS", "First=>First,Other;Other=>Other,Other")
         accept(stable, ["calls::First::write"])
         verify(stable, 0, {"method": (n, n, 0)})
