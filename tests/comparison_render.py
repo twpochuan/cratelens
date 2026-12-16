@@ -14,13 +14,13 @@ def verify(ws, run, git):
     source.write_text("pub fn blocked() {}\npub fn call() { blocked(); }\n")
     (ws / "cratelens.toml").write_text("""version=1
 [[rules.forbid]]
-id="ban"
+id="_ban_"
 from="demo::**"
 to=["demo::blocked"]
 [limits]
-include=["lib/*.rs","assets/**/*.rs"]
+include=["generated/*test*.rs","generated/test.rs","assets/**/*.rs"]
 warn_file_lines=20
-[scenarios.local]
+[scenarios._local_]
 """)
     git(ws, "init", "-q")
     git(ws, "add", "src/lib.rs")
@@ -34,7 +34,7 @@ warn_file_lines=20
 
     # Simulate a compiler move with a new key in an otherwise identical build.
     changed = deepcopy(base)
-    execution = changed["scenarios"]["local"]["execution"]
+    execution = changed["scenarios"]["_local_"]["execution"]
     compiler = execution["compiler"]
     compiler["commit"] = "a" * 40
     caution = "The analysis compiler changed."
@@ -68,8 +68,14 @@ warn_file_lines=20
         assert output.count(note) == 1 and note in output[:8000]
         assert "Evidence keys with more open findings: 2" in output
         assert key in output and "rust1&#91;" not in output
-        for missing in ["lib/*.rs", "assets/**/*.rs"]:
-            assert f"rule_target_absent for `{missing}` in `local`" in output, output
+        for missing in ["generated/*test*.rs", "generated/test.rs", "assets/**/*.rs"]:
+            assert f"rule_target_absent for `{missing}` in `_local_`" in output, output
+    # The comparison and the check table render the same values independently.
+    table = md.decode().split("| Rule | Source | Target | Location | Evidence |")[1]
+    for target in [r"generated/\*test\*.rs", "generated/test.rs"]:
+        row, = [line for line in table.splitlines() if f"| {target} |" in line]
+        assert r"Scenario \_local\_" in row
+    assert any(line.startswith("- `_ban_` (") and line.endswith(" in `_local_`") for line in table.splitlines())
     assert note in compare(ws, run, head, base, "markdown")
     mixed = compare(ws, run, changed, head, "markdown")
     assert mixed.count(caution) == 1 and note not in mixed and "identity_changed" in mixed
@@ -81,13 +87,15 @@ warn_file_lines=20
 
     # Early reports could omit build information. Two absent fields cannot
     # establish that the host and configuration are the same.
-    for missing in ("host", "configuration", "commit"):
+    for missing in ("host", "configuration", "commit", "profile", "target"):
         partial = deepcopy(legacy)
-        execution = partial["scenarios"]["local"]["execution"]
+        execution = partial["scenarios"]["_local_"]["execution"]
         if missing == "configuration":
             execution[missing] = None
+        elif missing in ("profile", "target"):
+            del execution["configuration"][missing]
         else:
             del execution["compiler"][missing]
         later = deepcopy(partial)
-        later["scenarios"]["local"]["execution"]["compiler"]["commit"] = "b" * 40
+        later["scenarios"]["_local_"]["execution"]["compiler"]["commit"] = "b" * 40
         assert caution not in compare(ws, run, partial, later, "markdown")
