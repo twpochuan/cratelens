@@ -46,28 +46,25 @@ pub fn extension() { get().faux(); }
                   f'only_from=[{allowed}]\n')
     report = check(ws, rules, 1)
     findings = report["findings"]
-    moved = report["execution"]["compiler"]["release"] == "1.100.1"
-    current = CURRENT if moved else OLD
     for rule, name in [("extension", "faux"), ("blocked", "faux"), ("read", "kind")]:
         hit, = [f for f in findings if f["rule"] == rule]
-        assert hit["kind"] == "method" and current + "Error::" + name in hit["via"], hit
+        assert hit["kind"] == "method" and CURRENT + "Error::" + name in hit["via"], hit
         if name == "faux":
             assert hit["paths"]["target"].startswith("demo::") and hit["target"].endswith("::faux"), hit
-        if moved:
-            assert OLD + "Error::" + name not in hit["via"]
+        assert OLD + "Error::" + name not in hit["via"]
     for rule in ("wide", "io", "exact", "both"):
         leaks = [f for f in findings if f["rule"] == rule]
         assert sorted(f["paths"]["source"] for f in leaks) == [
-            f"<{current}Error as demo::Extra>::faux", "demo::direct", "demo::leak"], leaks
-        assert all(f["paths"]["target"] == current + "Error" for f in leaks), leaks
+            f"<{CURRENT}Error as demo::Extra>::faux", "demo::direct", "demo::leak"], leaks
+        assert all(f["paths"]["target"] == CURRENT + "Error" for f in leaks), leaks
     direct, = [f for f in findings if f["rule"] == "direct"]
-    assert direct["paths"]["target"] == "demo::Alias" and current + "Error" in direct["via"], direct
+    assert direct["paths"]["target"] == "demo::Alias" and CURRENT + "Error" in direct["via"], direct
     alias, = [f for f in findings if f["rule"] == "leak"]
-    assert alias["paths"]["target"] == current + "Result", alias
+    assert alias["paths"]["target"] == CURRENT + "Result", alias
     assert not any(f["rule"] in ("alias", "allowed") for f in findings)
     for f in findings:
         notices = [l["message"] for l in f.get("related", []) if "previous compiler path" in l["message"]]
-        assert bool(notices) == (moved and f["rule"] != "both"), f
+        assert bool(notices) == (f["rule"] != "both"), f
     check_counts(report)
 
     # Same spelling, different compiler identity. Include a genuine core

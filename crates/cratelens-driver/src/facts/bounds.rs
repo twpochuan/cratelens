@@ -273,9 +273,6 @@ pub(super) fn input_types<'tcx>(
         .filter(|p| p.kind.is_synthetic())
         .map(|p| (ty::ParamTy::for_def(p), p.def_id.expect_local()))
         .collect();
-    #[cfg(not(rustc_100))]
-    let predicates = tcx.explicit_predicates_of(def).predicates;
-    #[cfg(rustc_100)]
     let predicates = tcx.explicit_clauses_of(def).clauses;
     while let Some(ty) = pending.pop() {
         symbols.extend(signature_types(tcx, ty));

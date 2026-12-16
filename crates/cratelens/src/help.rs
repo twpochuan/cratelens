@@ -215,10 +215,14 @@ If the driver cannot load or the compiler does not match
   Keep cratelens and cratelens-driver from the same archive together.
   Check 'rustc -vV' and any RUSTC override. Use rustup to select the required
   toolchain for each command, or set RUSTUP_TOOLCHAIN for the session.
+  The CLI honors an explicit RUSTC. The Action binds RUSTC to its
+  toolchain input, RUSTUP_TOOLCHAIN or the archive pin, in that order.
+  Keep your project's own compiler for its compatibility builds. The
+  workspace and its dependencies must also compile on the analyzer pin.
 
-  rustup toolchain install 1.97.1 --component rustc-dev,llvm-tools-preview
-  rustup run 1.97.1 cratelens doctor
-  rustup run 1.97.1 cratelens check --config cratelens.toml
+  rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools-preview
+  rustup run 1.100.1 cratelens doctor
+  rustup run 1.100.1 cratelens check --config cratelens.toml
 
 Exit 0 means the installation or probe worked. Use the check above to
 analyze your workspace. Exit 2 means setup or probe failure. Exit 3 means

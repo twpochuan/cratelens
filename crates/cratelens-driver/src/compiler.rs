@@ -1,12 +1,5 @@
-// Normalize differences between the two supported rustc_private interfaces.
-// Policy decisions and reference counting stay with the shared visitors.
-#[cfg(rustc_100)]
+// Keep rustc import and type queries together for compiler upgrades.
 pub(crate) use rustc_attr_ir::LangItem;
-#[cfg(not(rustc_100))]
-pub(crate) use rustc_hir::LangItem;
-#[cfg(not(rustc_100))]
-pub(crate) use rustc_middle::metadata::{ModChild, Reexport};
-#[cfg(rustc_100)]
 pub(crate) use rustc_middle::middle::resolve::{ModChild, Reexport};
 
 use rustc_hir::def::{DefKind, Namespace, Res};
@@ -17,17 +10,11 @@ use rustc_span::{Ident, Symbol, kw};
 use std::collections::HashMap;
 
 pub(crate) fn constant(kind: DefKind) -> bool {
-    #[cfg(rustc_100)]
-    return matches!(kind, DefKind::Const | DefKind::AssocConst);
-    #[cfg(not(rustc_100))]
-    matches!(kind, DefKind::Const { .. } | DefKind::AssocConst { .. })
+    matches!(kind, DefKind::Const | DefKind::AssocConst)
 }
 
 pub(crate) fn cfg_attr(attrs: &[hir::Attribute]) -> bool {
-    #[cfg(rustc_100)]
-    return hir::find_attr!(attrs, CfgAttrTrace(..));
-    #[cfg(not(rustc_100))]
-    hir::find_attr!(attrs, CfgAttrTrace)
+    hir::find_attr!(attrs, CfgAttrTrace(..))
 }
 
 pub(crate) fn conditional(attrs: &[hir::Attribute]) -> bool {
@@ -49,11 +36,7 @@ pub(crate) fn function(ty: ty::Ty<'_>) -> Option<(DefId, Option<ty::GenericArgsR
     let ty::FnDef(def, args) = *ty.kind() else {
         return None;
     };
-    #[cfg(rustc_100)]
-    let args = args.no_bound_vars();
-    #[cfg(not(rustc_100))]
-    let args = Some(args);
-    Some((def, args))
+    Some((def, args.no_bound_vars()))
 }
 
 #[derive(Clone)]
@@ -87,29 +70,9 @@ impl Import<'_> {
     }
 }
 
-#[cfg(not(rustc_100))]
-pub(crate) fn imports<'tcx>(item: &'tcx hir::Item<'tcx>) -> Vec<Import<'tcx>> {
-    let ItemKind::Use(path, kind) = item.kind else {
-        return vec![];
-    };
-    let alias = match kind {
-        UseKind::Single(name) => Some(name),
-        UseKind::Glob => None,
-        UseKind::ListStem => return vec![],
-    };
-    vec![Import {
-        id: item.hir_id(),
-        def: item.owner_id.def_id,
-        path,
-        alias,
-        prefix: Vec::new(),
-    }]
-}
-
 // Rust 1.100 keeps intermediate prefixes on the use tree. HIR parent
 // links can jump straight to the root and lose a module such as "mem"
 // in std::{mem::{forget as dispose}}.
-#[cfg(rustc_100)]
 pub(crate) fn imports<'tcx>(item: &'tcx hir::Item<'tcx>) -> Vec<Import<'tcx>> {
     fn collect<'tcx>(
         tree: &hir::UseTree<'tcx>,

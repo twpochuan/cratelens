@@ -29,7 +29,19 @@ class Delivery(unittest.TestCase):
         before = delivery.bundle(base_verdict, env["CRATELENS_BASE_SHA"])[0]
         after = delivery.bundle(verdict, env["CRATELENS_HEAD_SHA"], env["CRATELENS_BASE_SHA"], base_verdict)
 
-        def check(args, cwd, env, stdout):
+        def check(args, cwd, env, stdout=None, **kwargs):
+            self.assertNotIn("RUSTUP_TOOLCHAIN", env)
+            self.assertNotIn("CARGO", env)
+            if args[:2] == ["rustup", "component"]:
+                self.assertNotIn("RUSTC_BOOTSTRAP", env)
+                self.assertNotIn("RUSTC", env)
+                return subprocess.CompletedProcess(args, 0)
+            self.assertEqual(env["RUSTC"], str(cwd / "bin/rustc"))
+            self.assertEqual(env["PATH"].split(os.pathsep)[0], str(cwd / "bin"))
+            if args[:2] == ["cargo", "build"]:
+                expected = "cratelens_driver" if args[-1] == "cratelens-driver" else None
+                self.assertEqual(env.get("RUSTC_BOOTSTRAP"), expected)
+                return subprocess.CompletedProcess(args, 0)
             self.assertIn("--strict-waivers", args)
             self.assertEqual(args[args.index("--config") + 1], "cratelens.toml")
             if cwd == base:
@@ -43,9 +55,12 @@ class Delivery(unittest.TestCase):
                 damage(stage)
             return subprocess.CompletedProcess(args, after[0]["exit_code"], stdout=after[1].encode())
 
-        with patch.dict(os.environ, env), patch.object(pr_check, "cli", return_value="cratelens"), \
+        env.update(CARGO="wrong", RUSTC="wrong", RUSTUP_TOOLCHAIN="unrelated", RUSTC_BOOTSTRAP="1")
+        answers = [env["CRATELENS_BASE_SHA"], env["CRATELENS_HEAD_SHA"],
+                   str(base / "bin/rustc"), str(head / "bin/rustc")]
+        with patch.dict(os.environ, env), \
              patch("subprocess.run", side_effect=check), patch("sys.stderr") as errors, \
-             patch("subprocess.check_output", side_effect=[env["CRATELENS_BASE_SHA"], env["CRATELENS_HEAD_SHA"]]):
+             patch("subprocess.check_output", side_effect=answers):
             code = pr_check.main(base, head, out)
             if damage and after[0]["exit_code"]:
                 errors.buffer.write.assert_called_once_with(after[1].encode())

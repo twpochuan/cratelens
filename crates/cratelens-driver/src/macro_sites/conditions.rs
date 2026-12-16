@@ -1,8 +1,4 @@
 use rustc_ast::ast;
-#[cfg(not(rustc_100))]
-use rustc_ast::ast::EarlyParsedAttribute as Trace;
-#[cfg(rustc_100)]
-use rustc_ast::ast::SyntheticAttr as Trace;
 use rustc_ast::attr::data_structures::CfgEntry;
 use rustc_ast::token::TokenKind;
 use rustc_ast::tokenstream::{TokenStream, TokenTree};
@@ -50,18 +46,13 @@ fn has_cfg(args: &TokenStream) -> bool {
     false
 }
 
-fn trace(attr: &ast::Attribute) -> Option<&Trace> {
-    #[cfg(not(rustc_100))]
-    if let ast::AttrKind::Normal(data) = &attr.kind
-        && let ast::AttrItemKind::Parsed(t) = &data.item.args
-    {
-        return Some(t);
-    }
-    #[cfg(rustc_100)]
-    if let ast::AttrKind::Synthetic(t) = &attr.kind {
-        return Some(t);
-    }
-    None
+fn trace(attr: &ast::Attribute) -> Option<&CfgEntry> {
+    use ast::SyntheticAttr::{CfgAttrTrace, CfgTrace};
+    let ast::AttrKind::Synthetic(t) = &attr.kind else {
+        return None;
+    };
+    let (CfgTrace(cfg) | CfgAttrTrace(cfg)) = &**t;
+    Some(cfg)
 }
 
 pub(super) fn conditional(attrs: &[ast::Attribute]) -> bool {
@@ -77,14 +68,7 @@ pub(super) fn parameter_sources(attrs: &[ast::Attribute], bindings: &mut Vec<Spa
                 .iter()
                 .any(|a| a.span.contains(attr.span) && !a.span.source_equal(attr.span))
         {
-            let cfg = match guard {
-                Trace::CfgTrace(cfg) => cfg,
-                #[cfg(rustc_100)]
-                Trace::CfgAttrTrace(cfg) => cfg,
-                #[cfg(not(rustc_100))]
-                Trace::CfgAttrTrace => continue,
-            };
-            predicate_sources(cfg, &mut |s| bindings.push(s));
+            predicate_sources(guard, &mut |s| bindings.push(s));
         }
     }
 }

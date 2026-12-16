@@ -9,16 +9,23 @@ import tempfile
 import report_bundle
 
 
-def cli(root):
-    subprocess.run(["rustup", "component", "add", "rustc-dev", "llvm-tools-preview"], cwd=root, check=True)
-    subprocess.run(["cargo", "build", "--locked", "-p", "cratelens"], cwd=root, check=True)
-    subprocess.run(["cargo", "build", "--locked", "-p", "cratelens-driver"], cwd=root, check=True,
-                   env={**os.environ, "RUSTC_BOOTSTRAP": "1"})
+def cli(root, env):
+    subprocess.run(["rustup", "component", "add", "rustc-dev", "llvm-tools-preview"], cwd=root, env=env, check=True)
+    rustc = subprocess.check_output(["rustup", "which", "rustc"], cwd=root, env=env, encoding="utf-8").strip()
+    env.update(RUSTC=rustc, PATH=str(Path(rustc).parent) + os.pathsep + env["PATH"])
+    subprocess.run(["cargo", "build", "--locked", "-p", "cratelens"], cwd=root, env=env, check=True)
+    env["RUSTC_BOOTSTRAP"] = "cratelens_driver"
+    subprocess.run(["cargo", "build", "--locked", "-p", "cratelens-driver"], cwd=root, env=env, check=True)
     return root / "target/debug/cratelens"
 
 
 def analyze(base, head, out):
-    env = {**os.environ, "RUSTC_BOOTSTRAP": "cratelens_driver"}
+    # Let rustup read each checkout's own pin, including across a compiler upgrade.
+    env = os.environ.copy()
+    env.pop("RUSTC_BOOTSTRAP", None)
+    env.pop("RUSTUP_TOOLCHAIN", None)
+    env.pop("RUSTC", None)
+    env.pop("CARGO", None)
     for root, name in [(base, "BASE"), (head, "HEAD")]:
         actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
         if actual != env[f"CRATELENS_{name}_SHA"]:
@@ -34,14 +41,15 @@ def analyze(base, head, out):
     else:
         required = (base / "cratelens.toml").is_file()
         policy = ["--config", "cratelens.toml"] if required else []
+        base_env = env.copy()
         with (out / "base.json").open("wb") as file:
-            p = subprocess.run([cli(base), "check", *policy, "--strict-waivers", "--format", "json"],
-                               cwd=base, env=env, stdout=file)
+            p = subprocess.run([cli(base, base_env), "check", *policy, "--strict-waivers", "--format", "json"],
+                               cwd=base, env=base_env, stdout=file)
         baseline = json.loads((out / "base.json").read_bytes())
         report_bundle.verify_result(baseline, p.returncode, required)
         if baseline["execution"]["checked_sha"] != env["CRATELENS_BASE_SHA"]:
             raise ValueError("Wrong revision in the baseline")
-    p = subprocess.run([cli(head), "check", "--config", "cratelens.toml", "--strict-waivers", "--format", "markdown",
+    p = subprocess.run([cli(head, env), "check", "--config", "cratelens.toml", "--strict-waivers", "--format", "markdown",
                         "--base", out / "base.json", "--base-sha", env["CRATELENS_BASE_SHA"], "--report-dir", out],
                        cwd=head, env=env, stdout=subprocess.PIPE)
     try:

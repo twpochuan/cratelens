@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tomllib
 
 from install import VERSION_TAG
 
@@ -20,7 +21,6 @@ def version_tag(version):
 
 
 def workspace_tag():
-    import tomllib
     with Path("Cargo.toml").open("rb") as manifest:
         return version_tag(tomllib.load(manifest)["workspace"]["package"]["version"])
 
@@ -73,12 +73,49 @@ def changelog_section(tag):
     return section + "\n"
 
 
+def release_notes(tag, repo):
+    with Path("rust-toolchain.toml").open("rb") as manifest:
+        rust = tomllib.load(manifest)["toolchain"]["channel"]
+    return changelog_section(tag) + f"""
+## Run locally
+
+Verify the archive against `SHA256SUMS` from this release. Keep both executables together on `PATH`.
+
+```sh
+rustup toolchain install {rust} --profile minimal --component rustc-dev,llvm-tools-preview
+rustup run {rust} cratelens doctor
+rustup run {rust} cratelens check --config cratelens.toml
+```
+
+## Optional GitHub Actions workflow
+
+Commit the reviewed policy and save this as `.github/workflows/architecture.yml`.
+
+```yaml
+name: Architecture
+on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  architecture:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: {repo}@{tag}
+        with:
+          toolchain: '{rust}'
+          config: cratelens.toml
+          strict-waivers: 'true'
+```
+"""
+
+
 def publish(tag, candidates, sums):
     expected, archives = checksums(candidates, tag)
     if sums.read_bytes() != expected:
         raise ValueError("Archive bytes differ from the checksums used by the four native smoke jobs")
-    notes = changelog_section(tag)
     repo = os.environ["GITHUB_REPOSITORY"]
+    notes = release_notes(tag, repo)
     releases = subprocess.check_output(["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"])
     if any(release["tag_name"] == tag for page in json.loads(releases) for release in page):
         raise ValueError(f"A release or draft for {tag} already exists")

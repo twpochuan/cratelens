@@ -49,6 +49,16 @@ class DocumentationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "flags differ"):
                 docs["check_flags"](wrong, help_text)
 
+    def test_current_installation_examples(self):
+        page = ("https://github.com/twpochuan/cratelens/releases/latest\n"
+                "cratelens-TAG-aarch64-apple-darwin.tar.gz\nuses: twpochuan/cratelens@TAG\n"
+                "Older releases through v0.1.3 used different waiver defaults.")
+        docs["check_installation"](page)
+        for bad in (page.replace("-TAG-", "-v0.1.2-"), page.replace("@TAG", "@main"),
+                    page.replace("@TAG", "@v0.1.2"), page.replace("/latest", "/tag/v0.1.2")):
+            with self.subTest(text=bad), self.assertRaisesRegex(ValueError, "TAG placeholders"):
+                docs["check_installation"](bad)
+
     def test_waiver_example_rejects_an_increase(self):
         page = Path(__file__).resolve().parents[1] / "docs/CHECKING.md"
         sample = "```python\npass\n```\n" + page.read_text(encoding="utf-8")

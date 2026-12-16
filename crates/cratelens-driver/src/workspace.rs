@@ -64,28 +64,8 @@ impl Callbacks for Capture {
         self.reads.install(config);
     }
     fn after_expansion<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
-        #[cfg(not(rustc_100))]
-        {
-            let resolved = tcx.resolver_for_lowering().borrow();
-            self.sites.expanded(&resolved.1, |id| {
-                resolved
-                    .0
-                    .owners
-                    .get(&id)
-                    .map(|o| (o.def_id, &o.node_id_to_def_id))
-            });
-        }
-        #[cfg(rustc_100)]
-        {
-            let (resolver, krate) = tcx.resolver_for_lowering();
-            let resolved = resolver.borrow();
-            self.sites.expanded(&krate.borrow(), |id| {
-                resolved
-                    .owners
-                    .get(&id)
-                    .map(|o| (o.def_id, &o.node_id_to_def_id))
-            });
-        }
+        let (resolver, krate) = tcx.resolver_for_lowering();
+        self.sites.expanded(&krate.borrow(), &resolver.borrow());
         Compilation::Continue
     }
     fn after_analysis<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {

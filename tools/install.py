@@ -101,6 +101,46 @@ def install(tag, base, parent):
         raise
 
 
+def rustup_binary(env, workspace, channel, name):
+    which = ["rustup", "which", "--toolchain", channel, name]
+    result = subprocess.run(which, cwd=workspace, env=env, capture_output=True, encoding="utf-8")
+    if result.returncode:
+        subprocess.run(["rustup", "toolchain", "install", channel, "--no-self-update",
+                        "--profile", "minimal"], cwd=workspace, env=env, check=True)
+        result = subprocess.run(which, cwd=workspace, env=env, stdout=subprocess.PIPE,
+                                encoding="utf-8", check=True)
+    return result.stdout.strip()
+
+
+def select_compiler(env, workspace, manifest):
+    selected = env.get("CL_TOOLCHAIN") or env.get("RUSTUP_TOOLCHAIN") or manifest["toolchain"]
+    if selected.startswith("-") or not selected:
+        raise ValueError("Invalid rustup toolchain")
+    env["RUSTUP_TOOLCHAIN"] = selected
+    env["RUSTC"] = rustup_binary(env, workspace, selected, "rustc")
+    identity = subprocess.check_output([env["RUSTC"], "-vV"], cwd=workspace, env=env, encoding="utf-8").splitlines()
+    expected = {"release": manifest["toolchain"], "host": manifest["target"], "commit": manifest["rustc_commit"]}
+    matches = all(f"{key}: {expected[field]}" in identity
+                  for key, field in [("release", "release"), ("host", "host"), ("commit-hash", "commit")])
+    # Cargo can resolve features before the driver reports a compiler mismatch.
+    # An older Cargo may ignore the private lock path and write to the checkout.
+    env["CARGO"] = rustup_binary(env, workspace, selected if matches else manifest["toolchain"], "cargo")
+    if matches:
+        # A loadable driver can be part of basic rustc on some hosts. Ask
+        # rustup for the documented components even on such installations.
+        installed = subprocess.check_output(["rustup", "component", "list", "--installed",
+                                             "--toolchain", selected], cwd=workspace, env=env,
+                                            encoding="utf-8").splitlines()
+        names = {line.removesuffix("-" + manifest["target"]) for line in installed}
+        missing = [] if "rustc-dev" in names else ["rustc-dev"]
+        if not names.intersection({"llvm-tools", "llvm-tools-preview"}):
+            missing.append("llvm-tools-preview")
+        if missing:
+            subprocess.run(["rustup", "component", "add", *missing, "--toolchain", selected],
+                           cwd=workspace, env=env, check=True)
+    return expected if matches else None
+
+
 def main():
     env = os.environ.copy()
     strict = env.get("CL_STRICT_WAIVERS", "false")
@@ -113,29 +153,7 @@ def main():
     cli = binary / ("cratelens.exe" if os.name == "nt" else "cratelens")
     command = env["CL_COMMAND"]
     if command == "check":
-        selected = env.get("CL_TOOLCHAIN") or env.get("RUSTUP_TOOLCHAIN") or manifest["toolchain"]
-        if not selected or selected.startswith("-"):
-            raise ValueError("Invalid rustup toolchain")
-        env["RUSTUP_TOOLCHAIN"] = selected
-        compiler = subprocess.run(["rustup", "which", "--toolchain", selected, "rustc"],
-                                  cwd=workspace, env=env, capture_output=True)
-        if compiler.returncode:
-            subprocess.run(["rustup", "toolchain", "install", selected, "--no-self-update",
-                            "--profile", "minimal"], cwd=workspace, env=env, check=True)
-        identity = subprocess.check_output(["rustc", "-vV"], cwd=workspace, env=env, text=True)
-        if f"commit-hash: {manifest['rustc_commit']}" in identity.splitlines():
-            # A loadable driver can be part of basic rustc on some hosts. Ask
-            # rustup for the documented components even on such installations.
-            installed = subprocess.check_output(["rustup", "component", "list", "--installed",
-                                                 "--toolchain", selected], cwd=workspace, env=env,
-                                                encoding="utf-8").splitlines()
-            names = {line.removesuffix("-" + manifest["target"]) for line in installed}
-            missing = [] if "rustc-dev" in names else ["rustc-dev"]
-            if not names.intersection({"llvm-tools", "llvm-tools-preview"}):
-                missing.append("llvm-tools-preview")
-            if missing:
-                subprocess.run(["rustup", "component", "add", *missing, "--toolchain", selected],
-                               cwd=workspace, env=env, check=True)
+        expected = select_compiler(env, workspace, manifest)
         args = [cli, "check"]
         for option in ["base", "config"]:
             if value := env.get("CL_" + option.upper()):
@@ -165,6 +183,9 @@ def main():
         try:
             report, markdown, _ = report_bundle.read(
                 reports, result, env["CL_FORMAT"], bool(env.get("CL_CONFIG")), selected_names)
+            for run in report["scenarios"].values() or [report]:
+                if run["exit_code"] < 2 and run["execution"]["compiler"] != expected:
+                    raise ValueError("Completed check used a different compiler than the selected release")
             if env.get("CL_BASE"):
                 base = env.get("CL_BASE_SHA") or env.get("CRATELENS_BASE_SHA")
                 comparison = report["comparison"]
