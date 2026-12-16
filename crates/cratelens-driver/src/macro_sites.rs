@@ -240,8 +240,9 @@ pub(crate) fn template(
                 && let hir::ExprKind::If(cond, ..) = e.kind
                 && e.span.from_expansion()
                 && child != cond.hir_id
+                && let Some(&input) = sites.conditions.get(&cond.hir_id)
             {
-                branches.push((e.span, cond.hir_id));
+                branches.push(input);
             }
             child = node;
         }
@@ -254,8 +255,8 @@ pub(crate) fn template(
         }
     }
     let mut conditional = Vec::new();
-    if let Some(input) = sites.branch_input(tcx, branches, kind == "macro") {
-        conditional.push((8, input));
+    if !branches.is_empty() {
+        conditional.push((8, fingerprint(&branches)));
     }
     if let Some(blocks) = blocks {
         conditional.push((7, blocks.finish()));

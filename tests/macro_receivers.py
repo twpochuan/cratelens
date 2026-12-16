@@ -132,6 +132,73 @@ pub mod calls {
             verify(program.replace("ROWS", values), 2, dict.fromkeys(("call", "macro"), (1, 1, 0)))
         verify(program.replace("ROWS", "all=>a,all=>b"), 1, dict.fromkeys(("call", "macro"), (2, 1, 1)))
 
+    # Inlining send leaves the if in the selected repetition itself.
+    inline = caller.replace("send!($v,$s)", "if !$v { $s; }")
+    accept(inline.replace("ROWS", "all=>a"), ["infra::write"])
+    verify(inline.replace("ROWS", "base=>a,test=>b"), 2, {"call": (1, 1, 0)})
+    verify(inline.replace("ROWS", "all=>a,all=>b"), 1, {"call": (2, 1, 1)})
+
+    # A branch need not contain a reference to identify its own invocation.
+    early = """pub mod calls {
+    macro_rules! guard { ($flag:expr) => {{ if !$flag { return false; } }} }
+    macro_rules! batch { ($($skip:meta => $flag:expr),+) => {{
+        $( #[cfg_attr($skip,cfg(any()))] guard!($flag); )+
+    }} }
+    pub fn run(a: bool, b: bool) -> bool { batch!(ROWS); true }
+}
+"""
+    accept(early.replace("ROWS", "any()=>a"), ["calls::guard"])
+    verify(early.replace("ROWS", "test=>a,not(test)=>b"), 2, {"macro": (1, 1, 0)})
+    verify(early.replace("ROWS", "any()=>a,any()=>b"), 1, {"macro": (2, 1, 1)})
+
+    # The two builds can retain exactly the same inputs in reverse order.
+    ordered = """pub mod infra { pub fn write() {} }
+pub mod calls {
+    macro_rules! send { ($x:expr,$y:expr) => {{ if !$x { if $y { crate::infra::write(); } } }} }
+    macro_rules! batch { ($($skip:meta => $x:expr,$y:expr);+) => {{
+        $( #[cfg_attr($skip,cfg(any()))] send!($x,$y); )+
+    }} }
+    macro_rules! grid { ($a:expr,$b:expr) => { batch!(ROWS) } }
+    pub fn run(a: bool, b: bool) { grid!(a,b); }
+}
+"""
+    accept(ordered.replace("ROWS", "any()=>$a,$b"), ["calls::send", "infra::write"])
+    same = dict.fromkeys(("call", "macro"), (1, 1, 0))
+    verify(ordered.replace("ROWS", "any()=>$a,$b;all()=>$b,$a"), 0, same)
+    for rows in ("test=>$a,$b;not(test)=>$b,$a", "not(test)=>$b,$a;test=>$a,$b"):
+        verify(ordered.replace("ROWS", rows), 2, same)
+    verify(ordered.replace("ROWS", "any()=>$a,$b;any()=>$b,$a"), 1,
+           dict.fromkeys(("call", "macro"), (2, 1, 1)))
+
+    # Repeated inputs must advance the path too. An if inside another
+    # condition belongs to that input, with or without a block.
+    for body in [
+        "if $x {} if $x { return; }",
+        "if $x { if $x { if $y { return; } } }",
+        "if if $x { $y } else { false } { return; }",
+        "if { if $x { $y } else { false } } { return; }",
+        "if $x && $y {} if if $x { $y } else { false } {}",
+        "if if $x { $y } else { false } {} if $x && $y {}",
+    ]:
+        code = ordered.replace("if !$x { if $y { crate::infra::write(); } }", body)
+        accept(code.replace("ROWS", "any()=>$a,$b"), ["calls::send"])
+        verify(code.replace("ROWS", "test=>$a,$b;not(test)=>$b,$b"), 2, {"macro": (1, 1, 0)})
+
+    # Changing which flag follows a shared call in a condition does
+    # not place the call inside the arm controlled by that flag.
+    in_condition = """pub mod infra { pub fn write() {} }
+pub mod calls {
+    #[cfg(test)] macro_rules! send { ($x:expr,$y:expr,$e:expr) => { if { $e; $x } {} } }
+    #[cfg(not(test))] macro_rules! send { ($x:expr,$y:expr,$e:expr) => { if { $e; $y } {} } }
+    macro_rules! batch { ($e:expr; $($skip:meta => $x:expr,$y:expr);+) => {{
+        $( #[cfg_attr($skip,cfg(any()))] send!($x,$y,$e); )+
+    }} }
+    pub fn run(a: bool, b: bool) { batch!(crate::infra::write(); any()=>a,b); }
+}
+"""
+    accept(in_condition, ["infra::write"])
+    verify(in_condition, 0, {"call": (1, 1, 0)})
+
     # A constant inner branch cannot hide the outer selector.
     layers = """pub mod infra { pub fn write() {} }
 pub mod calls {

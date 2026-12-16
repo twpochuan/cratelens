@@ -113,6 +113,7 @@ pub(crate) struct Collector<'a, 'tcx> {
     macros_seen: HashMap<ExpnId, (Vec<u32>, Vec<u32>)>,
     declarations: Vec<(usize, DefId)>,
     guarded: HashMap<BytePos, Span>,
+    branches: Vec<HirId>,
     templates: Vec<(usize, HirId, Span, Span)>,
     indexed_modules: HashSet<LocalDefId>,
     prelude_bindings: HashMap<(Symbol, DefId), String>,
@@ -135,6 +136,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             macros_seen: HashMap::new(),
             declarations: Vec::new(),
             guarded: HashMap::new(),
+            branches: Vec::new(),
             templates: Vec::new(),
             indexed_modules: HashSet::new(),
             import_leaves: HashMap::new(),
@@ -270,27 +272,22 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             (site.from_expansion() && self.references[index].kind != "macro").then_some(id)
         });
         sites.outputs(self.tcx, ids);
-        // A macro can use the branch evidence of its own references.
-        for marker in [false, true] {
-            for &(index, id, site, original) in &self.templates {
-                let r = &mut self.references[index];
-                if (r.kind == "macro") != marker {
-                    continue;
-                }
-                let key = crate::macro_sites::template(
-                    self.tcx,
-                    id,
-                    (site, original),
-                    r.kind,
-                    &r.source_module,
-                    sites,
-                    self.paths,
-                );
-                r.occurrence.0 = key.template;
-                r.substitution = key.direct;
-                r.forwarded = key.forwarded;
-                r.conditional = key.conditional;
-            }
+        sites.branches(self.tcx, self.branches.drain(..));
+        for &(index, id, site, original) in &self.templates {
+            let r = &mut self.references[index];
+            let key = crate::macro_sites::template(
+                self.tcx,
+                id,
+                (site, original),
+                r.kind,
+                &r.source_module,
+                sites,
+                self.paths,
+            );
+            r.occurrence.0 = key.template;
+            r.substitution = key.direct;
+            r.forwarded = key.forwarded;
+            r.conditional = key.conditional;
         }
         missing
     }

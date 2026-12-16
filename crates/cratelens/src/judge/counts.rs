@@ -60,8 +60,8 @@ impl Copies {
             .iter()
             .filter_map(|(k, c)| (c.total == total).then_some(*k))
             .collect::<BTreeSet<_>>();
-        const BLOCK: (u8, u64) = (7, 0);
-        if guards.len() < 2 || (common.is_empty() && !guards.contains_key(&BLOCK)) {
+        let position = |&(kind, _): &(u8, u64)| matches!(kind, 7 | 8);
+        if guards.len() < 2 || (common.is_empty() && !guards.keys().any(position)) {
             return None;
         }
         let mut rows = Counts::default();
@@ -79,10 +79,12 @@ impl Copies {
                 row.sort_unstable();
                 // Compare each surviving guard only within its row.
                 // A copy without this guard adds neither a value nor capacity.
-                let block = copy
+                let positions = copy
                     .inputs
                     .iter()
-                    .find(|(k, _)| *k == BLOCK && !common.contains(k));
+                    .filter(|(k, _)| position(k) && !common.contains(k))
+                    .copied()
+                    .collect::<Vec<_>>();
                 for &(key, value) in &copy.inputs {
                     if common.contains(&key) {
                         continue;
@@ -95,12 +97,12 @@ impl Copies {
                             .or_default() += 1;
                     };
                     observe(None);
-                    // A call outside the repetition can lack both fields.
-                    // Keep the pairs that still have a block and a guard.
-                    if key != BLOCK
-                        && let Some(&(_, site)) = block
-                    {
-                        observe(Some(site));
+                    // Keep each observed block or branch paired with
+                    // this guard, even when both columns are sparse.
+                    for &site in &positions {
+                        if site.0 != key {
+                            observe(Some(site));
+                        }
                     }
                 }
                 *local.entry(row).or_default() += 1;
@@ -287,37 +289,39 @@ fn compare_surviving_guards_within_shared_positions() {
 
 #[test]
 fn sparse_positions_keep_pairs_but_do_not_impute_missing_values() {
-    let a = ((7, 0), 1);
-    let b = ((7, 0), 2);
-    let x = ((4, 0), 3);
-    let y = ((4, 0), 4);
-    let u = ((3, 1), 5);
-    for (next, conflict) in [
-        ([vec![u, x, a], vec![b, y]], false),
-        ([vec![u, y, a], vec![b, x]], true),
-    ] {
-        for shared in [false, true] {
-            let mut copies = Copies::default();
-            for (unit, pair) in [[vec![a, x], vec![b, y, u]], next.clone()]
-                .into_iter()
-                .enumerate()
-            {
-                for mut inputs in pair.into_iter().chain([vec![u], vec![u]]) {
-                    if shared {
-                        inputs.push(((1, 0), 6));
+    for position in [7, 8] {
+        let a = ((position, 0), 1);
+        let b = ((position, 0), 2);
+        let x = ((4, 0), 3);
+        let y = ((4, 0), 4);
+        let u = ((3, 1), 5);
+        for (next, conflict) in [
+            ([vec![u, x, a], vec![b, y]], false),
+            ([vec![u, y, a], vec![b, x]], true),
+        ] {
+            for shared in [false, true] {
+                let mut copies = Copies::default();
+                for (unit, pair) in [[vec![a, x], vec![b, y, u]], next.clone()]
+                    .into_iter()
+                    .enumerate()
+                {
+                    for mut inputs in pair.into_iter().chain([vec![u], vec![x]]) {
+                        if shared {
+                            inputs.push(((1, 0), 6));
+                        }
+                        copies.observe(
+                            0,
+                            &Rc::new(Conditional {
+                                unit,
+                                inputs,
+                                unresolved: false,
+                                label: "build".into(),
+                            }),
+                        );
                     }
-                    copies.observe(
-                        0,
-                        &Rc::new(Conditional {
-                            unit,
-                            inputs,
-                            unresolved: false,
-                            label: "build".into(),
-                        }),
-                    );
                 }
+                assert_eq!(copies.conflict().is_some(), conflict);
             }
-            assert_eq!(copies.conflict().is_some(), conflict);
         }
     }
 }

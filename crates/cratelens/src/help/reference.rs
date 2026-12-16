@@ -383,10 +383,11 @@ An uncertain declaration can also prevent unreferenced from proving
 whether an item is unused. Give the declarations distinct names or sites.
 
 A guard directly on a nested call such as #[cfg($condition)] via!();
-or #[cfg($condition)] assert!(ENABLED); can disappear. If copies then
-look identical across builds, the report and draft can undercount
-calls even in strict mode. Check the expected static count. If unsure,
-split the call sites or avoid a waiver."#,
+or #[cfg($condition)] assert!(ENABLED); can disappear. Several independent
+branches can also leave no unique input for a macro invocation. If copies
+look identical across builds, the report and draft can undercount calls
+even in strict mode. Check the expected static count. If unsure, split
+the call sites or avoid a waiver."#,
     ),
     (
         "reports",
