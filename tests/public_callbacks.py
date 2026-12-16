@@ -310,8 +310,9 @@ macro_rules! slots { ($t:ty; $($c:meta => $name:ident),*) => {
 slots!(Row; all()=>_old);
 pub struct Packet<T> { pub _a:T, pub _b:T }
 macro_rules! fields { ($t:ty; $($c:meta => $name:ident),*) => {
-    pub fn named($(#[cfg($c)] Packet{$name:_,..}:Packet<$t>),*) {}
+    pub fn named($(#[cfg(all($c))] Packet{#[cfg(all())] $name:_,..}:Packet<$t>),*) {}
     pub fn unpack($(Packet{#[cfg(test)] _a:$name,..}:Packet<$t>),*) {}
+    pub fn retained($(Packet{#[cfg_attr(test,cfg(test))] _a:$name,..}:Packet<$t>),*) {}
 } }
 fields!(Row; all()=>_a);
 """
@@ -331,6 +332,7 @@ fields!(Row; all()=>_a);
     source.write_text(initial.replace("_: pick!()", "_: a::pick!(), _: b::pick!()")
                       .replace("_: $t", "#[cfg(test)] _: $t, #[cfg(not(test))] _: $t")
                       .replace("#[cfg(test)] _a:", "_a:")
+                      .replace("#[cfg_attr(test,cfg(test))] _a:", "_a:")
                       .replace("all()=>_a", "test=>_a, not(test)=>_b")
                       .replace("all()=>_old", "test=>_same, not(test)=>_same")
                       .replace("all()=>A", "test=>A, not(test)=>B"))
@@ -341,7 +343,7 @@ fields!(Row; all()=>_a);
                          (rule, "Callback", "type")})
     expected.update((rule, name, "api" if rule == "api" else "type")
                     for name in ("accept", "send", "destructure", "later", "project", "embedded",
-                                 "nested", "Store", "named", "unpack")
+                                 "nested", "Store", "named", "unpack", "retained")
                     for rule in ("api", "deny", "gate"))
     size = len(expected)
     assert len(changed["waiver_counts"]) == size + 1

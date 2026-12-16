@@ -1,14 +1,13 @@
+use super::conditions;
 use rustc_ast::ast::{self, MacroDef};
 use rustc_ast::token::{Delimiter, TokenKind};
-use rustc_ast::tokenstream::{
-    AttrTokenStream, AttrTokenTree, LazyAttrTokenStream, TokenStream, TokenTree,
-};
+use rustc_ast::tokenstream::{AttrTokenStream, AttrTokenTree, LazyAttrTokenStream, TokenTree};
 use rustc_ast::visit;
 use rustc_hir::{self as hir, def::DefKind, def_id::DefId};
 use rustc_metadata::creader::{CStore, LoadedMacro};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::hygiene::{ExpnKind, MacroKind};
-use rustc_span::{BytePos, Span, sym};
+use rustc_span::{BytePos, Span};
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -128,9 +127,9 @@ impl Template {
             if previous == Some(TokenKind::Pound)
                 && let TokenTree::Delimited(_, _, Delimiter::Bracket, inner) = token
             {
-                let variable = has_input(inner);
+                let variable = conditions::has_input(inner);
                 shared |= !repeated && variable;
-                if gates(inner) {
+                if conditions::gates(inner) {
                     *guard.get_or_insert(false) |= variable;
                 }
                 previous = None;
@@ -195,48 +194,6 @@ impl Template {
     }
 }
 
-fn has_input(tokens: &TokenStream) -> bool {
-    tokens.iter().any(|tree| match tree {
-        TokenTree::Token(t, _) => t.kind == TokenKind::Dollar,
-        TokenTree::Delimited(_, _, _, inner) => has_input(inner),
-    })
-}
-
-// A lint selected by cfg_attr has no effect on whether a call exists.
-fn gates(tokens: &TokenStream) -> bool {
-    let mut items = tokens.iter();
-    match (items.next(), items.next()) {
-        // An attribute supplied by the caller may itself be a cfg.
-        (Some(TokenTree::Token(name, _)), _) if name.kind == TokenKind::Dollar => true,
-        (Some(TokenTree::Token(name, _)), Some(TokenTree::Delimited(_, _, _, args))) => {
-            name.is_ident_named(sym::cfg) || name.is_ident_named(sym::cfg_attr) && has_cfg(args)
-        }
-        _ => false,
-    }
-}
-
-fn has_cfg(args: &TokenStream) -> bool {
-    // Each attribute follows a top-level comma. A predicate (even a
-    // metavariable called `$cfg`) cannot by itself remove the site.
-    let mut items = args.iter();
-    while let Some(token) = items.next() {
-        if matches!(token, TokenTree::Token(t, _) if t.kind == TokenKind::Comma)
-            && let Some(TokenTree::Token(name, _)) = items.next()
-        {
-            if name.kind == TokenKind::Dollar {
-                return true;
-            }
-            if (name.is_ident_named(sym::cfg) || name.is_ident_named(sym::cfg_attr))
-                && let Some(TokenTree::Delimited(_, _, _, inner)) = items.next()
-                && (name.is_ident_named(sym::cfg) || has_cfg(inner))
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 #[derive(Default)]
 pub(super) struct Groups {
     pub(super) inputs: Vec<BTreeSet<BytePos>>,
@@ -293,6 +250,7 @@ fn parameter(p: &ast::Param) -> Parameter<ast::NodeId> {
         bindings: Vec::new(),
         impl_traits: Vec::new(),
     };
+    conditions::parameter_sources(&p.attrs, &mut input.bindings);
     input.visit_pat(&p.pat);
     input.visit_ty(&p.ty);
     input
@@ -313,14 +271,7 @@ impl<'a> visit::Visitor<'a> for Parameter<ast::NodeId> {
 
     fn visit_pat_field(&mut self, field: &'a ast::PatField) {
         // A selected field can disappear while the parameter remains.
-        #[cfg(not(rustc_100))]
-        let optional = field.attrs.iter().any(|a| a.has_name(sym::cfg_trace));
-        #[cfg(rustc_100)]
-        let optional = field.attrs.iter().any(|a| {
-            matches!(&a.kind,
-            ast::AttrKind::Synthetic(attr) if matches!(**attr, ast::SyntheticAttr::CfgTrace(_)))
-        });
-        if !optional {
+        if !conditions::conditional(&field.attrs) {
             self.bindings.push(field.ident.span);
             visit::walk_pat_field(self, field);
         }
