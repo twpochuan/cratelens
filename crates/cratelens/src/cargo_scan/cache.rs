@@ -9,6 +9,7 @@ use std::{
 };
 
 const RETAINED_BYTES: u64 = 1024 * 1024 * 1024;
+const DIRECTORY: &str = "cratelens-cargo-v1";
 const OWNER: &str = "CrateLens dependency cache 1\n";
 
 pub(super) struct Cache {
@@ -18,28 +19,48 @@ pub(super) struct Cache {
     _lock: fs::File,
 }
 
-fn cache_base() -> Option<PathBuf> {
+fn cache_base() -> Option<(&'static str, PathBuf)> {
     if let Some(p) = env::var_os("CRATELENS_CACHE_DIR") {
-        return Some(PathBuf::from(p));
+        return Some(("CRATELENS_CACHE_DIR", p.into()));
     }
     if cfg!(windows) {
-        return env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        return env::var_os("LOCALAPPDATA").map(|p| ("LOCALAPPDATA", p.into()));
     }
     if let Some(p) = env::var_os("XDG_CACHE_HOME") {
-        return Some(p.into());
+        return Some(("XDG_CACHE_HOME", p.into()));
     }
-    env::var_os("HOME").map(|home| {
-        PathBuf::from(home).join(if cfg!(target_os = "macos") {
-            "Library/Caches"
-        } else {
-            ".cache"
-        })
-    })
+    let home = PathBuf::from(env::var_os("HOME")?);
+    let folder = if cfg!(target_os = "macos") {
+        "Library/Caches"
+    } else {
+        ".cache"
+    };
+    Some(("HOME", home.join(folder)))
+}
+
+fn validate(dir: &Path) -> io::Result<()> {
+    if !dir.symlink_metadata()?.is_dir()
+        || !dir
+            .join("owner")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == OWNER.len() as u64)
+        || fs::read(dir.join("owner"))? != OWNER.as_bytes()
+    {
+        return Err(io::Error::other(
+            "cache directory is not owned by CrateLens",
+        ));
+    }
+    for name in ["lock", "identity"] {
+        if fs::symlink_metadata(dir.join(name)).is_ok_and(|m| !m.is_file()) {
+            return Err(io::Error::other("unexpected cache control file"));
+        }
+    }
+    Ok(())
 }
 
 fn owned_directory(base: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(base)?;
-    let dir = base.join("cratelens-cargo-v1");
+    let dir = base.join(DIRECTORY);
     let builder = &mut fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -51,15 +72,11 @@ fn owned_directory(base: &Path) -> io::Result<PathBuf> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
         Err(e) => return Err(e),
     }
-    if !dir.symlink_metadata()?.is_dir() || fs::read(dir.join("owner"))? != OWNER.as_bytes() {
-        return Err(io::Error::other(
-            "cache directory is not owned by CrateLens",
-        ));
-    }
+    validate(&dir)?;
     Ok(dir)
 }
 
-fn use_key(root: &Path, selection: &Selection, tc: &Toolchain) -> String {
+fn use_key(root: &Path, selection: &Selection, tc: &Toolchain, bootstrap_digest: &[u8]) -> String {
     let mut hash = Sha256::new();
     let mut field = |bytes: &[u8]| {
         hash.update((bytes.len() as u64).to_le_bytes());
@@ -71,6 +88,8 @@ fn use_key(root: &Path, selection: &Selection, tc: &Toolchain) -> String {
     field(tc.host.as_bytes());
     field(selection.target.as_deref().unwrap_or(&tc.host).as_bytes());
     field(selection.profile.as_bytes());
+    // Always include this field so slots created before this check cannot match.
+    field(bootstrap_digest);
     // Cargo fingerprints the actual dependency graph, including features and lockfile inputs.
     let flags: std::collections::BTreeMap<_, _> = env::vars_os()
         .filter(|(k, _)| {
@@ -112,21 +131,71 @@ fn evict(path: &Path) -> io::Result<()> {
     }
 }
 
+fn is_slot(entry: &fs::DirEntry) -> io::Result<bool> {
+    let name = entry.file_name();
+    let Some(digest) = name.to_str().and_then(|s| s.strip_prefix("slot-")) else {
+        return Ok(false);
+    };
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(false);
+    }
+    if !entry.file_type()?.is_dir() {
+        return Err(io::Error::other("invalid Cargo cache slot"));
+    }
+    Ok(true)
+}
+
+// Inspect only managed artifacts. An active build can change them while
+// doctor is reading. Never open, lock or evict the cache to diagnose it.
+fn usage(directory: &Path) -> io::Result<u64> {
+    validate(directory)?;
+    let mut remaining = u64::MAX;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if is_slot(&entry)? && size_over(&entry.path(), &mut remaining)? {
+            return Err(io::Error::other("cache size overflow"));
+        }
+    }
+    Ok(u64::MAX - remaining)
+}
+
+pub(crate) fn describe_cache() {
+    println!(
+        "cache retention: {} MiB across projects",
+        RETAINED_BYTES / (1024 * 1024)
+    );
+    let Some((source, base)) = cache_base() else {
+        println!("cache: no cache base available, using temporary builds");
+        return;
+    };
+    if !base.is_absolute() {
+        println!("cache: {source} must be absolute, using temporary builds");
+        return;
+    }
+    let dir = base.join(DIRECTORY);
+    println!("cache directory ({source}): {}", dir.display());
+    if dir
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    {
+        println!("cache size: directory not created");
+        return;
+    }
+    match usage(&dir) {
+        Ok(bytes) => println!("cache size: {bytes} bytes in managed slots at inspection"),
+        Err(e) => println!("cache size: unknown ({e})"),
+    }
+    println!("A busy or unusable cache falls back to a temporary build.");
+}
+
 // Preserve the active slot first, then the most recently modified other slots that fit.
 // Only directories with the private slot naming convention are eligible for eviction.
 fn retain_slots(directory: &Path, active: &Path, mut remaining: u64) -> io::Result<()> {
     let mut slots = Vec::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
-        let name = entry.file_name();
-        let Some(digest) = name.to_str().and_then(|name| name.strip_prefix("slot-")) else {
+        if !is_slot(&entry)? {
             continue;
-        };
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-            continue;
-        }
-        if !entry.file_type()?.is_dir() {
-            return Err(io::Error::other("invalid Cargo cache slot"));
         }
         let path = entry.path();
         slots.push((
@@ -148,17 +217,17 @@ fn retain_slots(directory: &Path, active: &Path, mut remaining: u64) -> io::Resu
 }
 
 impl Cache {
-    pub(super) fn open(root: &Path, selection: &Selection, tc: &Toolchain) -> Option<Self> {
-        let base = cache_base()?;
+    pub(super) fn open(
+        root: &Path,
+        selection: &Selection,
+        tc: &Toolchain,
+        bootstrap_digest: &[u8],
+    ) -> Option<Self> {
+        let (_, base) = cache_base()?;
         if !base.is_absolute() {
             return None;
         }
         let dir = owned_directory(&base).ok()?;
-        for name in ["owner", "lock", "identity"] {
-            if fs::symlink_metadata(dir.join(name)).is_ok_and(|m| !m.is_file()) {
-                return None;
-            }
-        }
         let lock = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -168,7 +237,10 @@ impl Cache {
             .ok()?;
         // A concurrent invocation uses an independent temporary build.
         lock.try_lock().ok()?;
-        let build = dir.join(format!("slot-{}", use_key(root, selection, tc)));
+        let build = dir.join(format!(
+            "slot-{}",
+            use_key(root, selection, tc, bootstrap_digest)
+        ));
         // Retire the previous single-slot layout under the same ownership and lock.
         evict(&dir.join("build")).ok()?;
         retain_slots(&dir, &build, RETAINED_BYTES).ok()?;

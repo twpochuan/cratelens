@@ -8,6 +8,7 @@ mod occurrences;
 mod unit;
 use crate::{launcher::Toolchain, selection::Selection};
 use build::{build, clear_workspace_products, packages};
+pub(crate) use cache::describe_cache;
 use facts::Scan;
 use invocation::RunDir;
 pub(crate) use invocation::{Error, validate_selection, workspace_root};
@@ -34,14 +35,25 @@ pub(crate) fn scan(root: &Path, selection: &Selection, tc: &Toolchain) -> Result
         .map_err(std::io::Error::other)
         .and_then(|data| fs::write(run.0.join("members.json"), data))
         .map_err(|e| Error::Incomplete(format!("driver_io_error: write member sources: {e}")))?;
-    let cache = cache::Cache::open(root, selection, tc);
+    let wrapper = std::env::current_exe()
+        .map_err(|e| Error::Incomplete(format!("driver_io_error: locate launcher: {e}")))?;
+    let compiler = build::verified_compiler(root, tc, &run, &wrapper)?;
+    let cache = cache::Cache::open(root, selection, tc, &compiler.bootstrap_digest);
     let mut build_dir = run.0.join("build");
     if let Some(c) = &cache
         && clear_workspace_products(root, &packages, selection, tc, &c.build, &run)
     {
         build_dir = c.build.clone();
     }
-    let build = build(root, selection, tc, &run, &build_dir)?;
+    let build = build(
+        root,
+        selection,
+        tc,
+        &run,
+        &build_dir,
+        &wrapper,
+        &compiler.path,
+    )?;
     Ok(facts::reconcile(
         build,
         &packages,

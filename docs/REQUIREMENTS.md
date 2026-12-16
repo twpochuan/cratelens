@@ -77,7 +77,7 @@ For a failed Cargo check, give a diagnostic command with the analysis compiler, 
 | `INCOMPLETE` reason | What the report identifies |
 |---|---|
 | `compile_failed` | The build unit that failed, its configuration and the Cargo or rustc diagnostic. Include the error or lint code, up to two primary workspace locations and short guidance when available. Show up to five distinct Cargo package minimum Rust requirements and indicate how many more were omitted. |
-| `toolchain_mismatch` | The required and observed compiler, driver, target or missing sysroot component. |
+| `toolchain_mismatch` | The required and observed compiler, driver or target, a missing sysroot component, or a Cargo version that cannot be verified for private lockfile resolution. |
 | `unowned_module` | A required module with no owner under a policy that requires explicit ownership. |
 | `uncovered_cfg` | A required file, target, feature or conditional region the run did not observe, with the attempted configurations. |
 | `driver_io_error` | Missing, truncated, unreadable or mismatched facts, or failed report I/O. Identify the affected unit or file. |
@@ -105,6 +105,12 @@ Capture qualified paths inside bodies, inferred methods, function items used as 
 Check policies against their declared scopes. An observation without a configured scope defaults to the host, workspace library, binary and test targets, and Cargo's default features. State the build boundary on both configured and observational reports. Show the compiler host, target, profile and requested feature options for each build. Sample inactive items reported by rustc in verified workspace inputs. Report the location, unit and a coarse condition category. Keep custom predicate names and values out of this sample. Show at most two examples per build in text and Markdown. JSON `execution.inactive_items` and SARIF carry up to twelve distinct samples per build and a truncation flag. Samples can omit entire regions, including inline statements, and an empty list establishes no extra coverage. Their presence, movement or truncation does not affect scope comparison, waivers or verdicts. A confirmed exclusion carries its predicate and reason. A missing expected unit cannot become an automatic exclusion or waiver.
 
 Use Cargo's ordinary cache for reusable builds. A Cargo freshness hit may skip the driver, so the checker must also possess matching complete facts. Recompile if those facts are absent or stale. Return an incomplete verdict if fresh facts cannot be obtained. Never credit an earlier candidate's findings as evidence for a failed build.
+
+Use an absolute `CRATELENS_CACHE_DIR` as the parent of `cratelens-cargo-v1`. When unset, use `LOCALAPPDATA` on Windows, otherwise `XDG_CACHE_HOME`, falling back to `~/Library/Caches` on macOS or `~/.cache` on Linux. Retain at most 1 GiB of dependency artifacts between successful cleanups across all projects sharing the directory. An unavailable, relative or busy cache uses a temporary build. No cache is required for a complete result.
+
+Separate dependency artifacts by the effective `RUSTC_BOOTSTRAP` observed by the existing Cargo compiler probe, including Cargo configuration overrides. Do not reuse slots that predate this check. Do not report the setting. External builds still rely on Cargo to track other dependency inputs.
+
+Default `doctor` reports the cache source, directory and approximate logical size of managed slots when available. Inspect without creating, locking or cleaning the cache. Distinguish a missing directory, zero usage and unreadable data. Inspection does not guarantee reuse or change the installation verdict, probe output or portable reports.
 
 The analysis child uses an isolated `CARGO_TARGET_DIR` such as `target/cratelens`. Resolve or clear inherited `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` settings in that child before installing the workspace wrapper. Preserve the caller's environment and keep third-party dependency builds outside the driver.
 
@@ -300,7 +306,7 @@ CrateLens serves the maintainer's own projects first and is shared as open sourc
 
 Qualify each archive on a runner of its target architecture and publish the tested runtime baseline, including the Linux LTS glibc baseline.
 
-The stable `cratelens` executable launches the separately built `cratelens-driver`. It queries the selected compiler using `rustc --print sysroot` and verifies its host and exact rustc commit against the driver manifest. `doctor` should work even when the driver runtime is missing. The Action provisions or locates matching rustc and `rustc-dev` before analysis.
+The stable `cratelens` executable launches the separately built `cratelens-driver`. Before starting the driver, reject a different rustc release with both versions and a command to check the required toolchain. For a matching release, verify the selected host and exact rustc commit against the driver identity. `doctor` should work even when the driver runtime is missing. The Action provisions or locates matching rustc and `rustc-dev` before analysis.
 
 Track the latest stable Rust release. The launcher has its own Cargo minimum version. The driver requires the exact analysis compiler. Each CrateLens release supports one official compiler release, host and commit per archive. Keep the source pin, driver build check, offline doctor instructions and archive manifest consistent. Qualify each upgrade on all native hosts before promoting it. A new compiler is supported after qualification and publication. Installing a newer stable compiler alone does not upgrade a driver.
 

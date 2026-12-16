@@ -211,7 +211,14 @@ The default output includes the compiler release, commit, host and sysroot.
   --probe SOURCE   Compile a standalone Rust source file as a library and
                    print tab-separated call references for diagnostics.
 
+Default doctor also shows the dependency cache and its current logical
+size. Set CRATELENS_CACHE_DIR to an absolute parent directory to isolate
+a project. CrateLens uses cratelens-cargo-v1 inside it and retains up to
+1 GiB across projects between runs. A relative path, busy cache or setup
+failure uses a temporary build. A cold check may take longer.
+
 If the driver cannot load or the compiler does not match
+  A different rustc release stops the check before the driver loads.
   Keep cratelens and cratelens-driver from the same archive together.
   Check 'rustc -vV' and any RUSTC override. Use rustup to select the required
   toolchain for each command, or set RUSTUP_TOOLCHAIN for the session.

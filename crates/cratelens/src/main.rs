@@ -66,7 +66,12 @@ fn main() -> ExitCode {
         }
     };
     match launcher::doctor(source) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            if source.is_none() {
+                cargo_scan::describe_cache();
+            }
+            ExitCode::SUCCESS
+        }
         Err(message) => {
             eprintln!("INCOMPLETE: {message}");
             eprintln!("See 'cratelens doctor --help' for setup and recovery.");

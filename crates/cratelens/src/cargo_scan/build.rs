@@ -2,11 +2,13 @@ use super::diagnostic::{Diagnostic, cargo_failure};
 use super::invocation::{
     Error, RunDir, cargo, missing_lock_message, selection_error, workspace_check,
 };
-use crate::{launcher::Toolchain, selection::Selection};
+use crate::{
+    launcher::{CompilerProbe, Toolchain},
+    selection::Selection,
+};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
     io::{self, BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
@@ -98,12 +100,12 @@ pub(super) struct Build {
     pub(super) finished: Option<bool>,
 }
 
-fn verified_compiler(
+pub(super) fn verified_compiler(
     root: &Path,
     tc: &Toolchain,
     run: &RunDir,
     wrapper: &Path,
-) -> Result<PathBuf, Error> {
+) -> Result<CompilerProbe, Error> {
     // Stable Cargo resolves build.rustc, including inherited configuration and relative paths.
     // A dry run on an empty private target directory asks the wrapper for -vV without building.
     let probe = run.0.join("selected-compiler");
@@ -130,8 +132,8 @@ fn verified_compiler(
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    std::fs::read_to_string(probe)
-        .map(PathBuf::from)
+    std::fs::read(probe)
+        .and_then(|data| serde_json::from_slice(&data).map_err(io::Error::other))
         .map_err(|e| {
             Error::Incomplete(format!(
                 "toolchain_mismatch: Cargo did not identify its compiler: {e}"
@@ -235,10 +237,9 @@ pub(super) fn build(
     tc: &Toolchain,
     run: &RunDir,
     build_dir: &Path,
+    wrapper: &Path,
+    compiler: &Path,
 ) -> Result<Build, Error> {
-    let wrapper = env::current_exe()
-        .map_err(|e| Error::Incomplete(format!("driver_io_error: locate launcher: {e}")))?;
-    let compiler = verified_compiler(root, tc, run, &wrapper)?;
     let command = || {
         check_command(
             root,
@@ -246,8 +247,8 @@ pub(super) fn build(
             tc,
             build_dir,
             &run.0.join("facts"),
-            &wrapper,
-            &compiler,
+            wrapper,
+            compiler,
         )
     };
     // Let Cargo resolve its configured lock (including inherited or included config) read-only.
