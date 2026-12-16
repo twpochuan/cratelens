@@ -171,6 +171,7 @@ def resolved_and_patched(top):
 def file_limits(top):
     ws = top / "limits"
     package(ws, "sized")
+    limit_patterns.without_git(ws, CLI, run)
     run(["git", "init", "-q"], ws)
     write(ws, "cratelens.toml", 'version=1\n[limits]\ninclude=["**/*.rs"]\nwarn_file_lines=450\n'
           '[[limits.files]]\npath="src/lib.rs"\nmax_lines=200\nseverity="error"\n')

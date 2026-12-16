@@ -275,11 +275,11 @@ max_lines = 150
 severity = "error"
 ```
 
-Use case-sensitive / globs from the Git root. Only tracked files count.
+Use case-sensitive / globs on tracked files. Run git ls-files at the Git root.
 The default include above needs warn_file_lines. Overrides work independently.
 Each needs a unique path, max_lines and severity ("warn" or "error"). The last
 match wins. A missing literal override causes INCOMPLETE. Other active patterns
-with no match warn. This warning cannot be waived. Check paths with git ls-files.
+with no match warn. This warning cannot be waived. Active limits require Git.
 Blank lines count. A file at the limit passes."#,
     ),
     (

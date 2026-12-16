@@ -43,7 +43,7 @@ fn validate(dir: &Path) -> io::Result<()> {
         || !dir
             .join("owner")
             .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && m.len() == OWNER.len() as u64)
+            .map(|m| m.is_file() && m.len() == OWNER.len() as u64)?
         || fs::read(dir.join("owner"))? != OWNER.as_bytes()
     {
         return Err(io::Error::other(
@@ -185,7 +185,8 @@ pub(crate) fn describe_cache() {
         Ok(bytes) => println!("cache size: {bytes} bytes in managed slots at inspection"),
         Err(e) => println!("cache size: unknown ({e})"),
     }
-    println!("A busy or unusable cache falls back to a temporary build.");
+    println!("If CrateLens cannot open or lock the cache, it uses a temporary build.");
+    println!("For cache write errors, set CRATELENS_CACHE_DIR to a writable absolute path.");
 }
 
 // Preserve the active slot first, then the most recently modified other slots that fit.
