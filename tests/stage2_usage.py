@@ -445,4 +445,5 @@ def main():
 
 
 if __name__ == "__main__":
+    os.environ.pop("CARGO_RESOLVER_LOCKFILE_PATH", None)
     main()

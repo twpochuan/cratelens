@@ -50,7 +50,7 @@ def offline_help(directory):
     assert invoke("--version") == invoke("-V") == f"cratelens {version}\n"
     channel = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
     for name, required in {
-        "doctor": ["--probe", f"rustup toolchain install {channel}", "rustc-dev",
+        "doctor": ["--probe", "CRATELENS_CACHE_DIR", "1 GiB", f"rustup toolchain install {channel}", "rustc-dev",
                    f"rustup run {channel} cratelens doctor", f"rustup run {channel} cratelens check"],
         "init": ["--strict-direct-deps", "cratelens.draft.toml", "New waivers are commented out", "unchanged"],
         "diff": ["BASE.json HEAD.json", "--format", "CRATELENS_BASE_SHA",

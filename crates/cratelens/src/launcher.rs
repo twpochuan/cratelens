@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsString;
@@ -81,6 +82,22 @@ impl Toolchain {
     }
 
     pub(crate) fn check_driver(&self) -> Result<(), String> {
+        // An incompatible compiler can abort the driver before it prints its identity.
+        let pin: toml::Table = toml::from_str(include_str!("../../../rust-toolchain.toml"))
+            .map_err(|e| format!("invalid embedded rust-toolchain.toml: {e}"))?;
+        let required = pin
+            .get("toolchain")
+            .and_then(|t| t.get("channel"))
+            .and_then(toml::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or("missing channel in embedded rust-toolchain.toml")?;
+        if self.release != required {
+            return Err(format!(
+                "selected rustc {} ({}). CrateLens requires official Rust {required}. \
+                 Clear conflicting RUSTC and CARGO overrides and run 'rustup run {required} cratelens doctor'.",
+                self.release, self.host
+            ));
+        }
         let identity = output_text(
             self.driver()?.arg("--identity"),
             "load matching cratelens-driver",
@@ -173,13 +190,16 @@ fn compiler_version(name: &Path) -> Result<(PathBuf, String), String> {
     ))
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct CompilerProbe {
+    pub(crate) path: PathBuf,
+    pub(crate) bootstrap_digest: Vec<u8>,
+}
+
 // Run the probes inside Cargo's wrapper environment. Keep argv[0]: multicall
 // frontends can select the tool according to the name used to invoke them.
 fn probe_compiler(compiler: &Path, marker: &Path) -> Result<(), String> {
     let (actual, version) = compiler_version(compiler)?;
-    let name = actual
-        .to_str()
-        .ok_or("compiler path must be valid Unicode")?;
     let query = |path: &Path, args: &[&str]| {
         output_text(
             Command::new(path).args(args),
@@ -220,7 +240,18 @@ fn probe_compiler(compiler: &Path, marker: &Path) -> Result<(), String> {
             actual.display()
         ));
     }
-    fs::write(marker, name).map_err(|e| format!("record selected compiler: {e}"))?;
+    // Cargo has applied [env], including forced overrides. Distinguish an
+    // absent value from a present empty one without recording the raw setting.
+    let probe = CompilerProbe {
+        path: actual,
+        bootstrap_digest: env::var_os("RUSTC_BOOTSTRAP")
+            .map(|value| Sha256::digest(value.as_encoded_bytes()).to_vec())
+            .unwrap_or_default(),
+    };
+    serde_json::to_vec(&probe)
+        .map_err(io::Error::other)
+        .and_then(|data| fs::write(marker, data))
+        .map_err(|e| format!("record selected compiler: {e}"))?;
     println!("{version}");
     Ok(())
 }

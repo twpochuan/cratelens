@@ -9,6 +9,40 @@ import tempfile
 from stage1_boundary import EXE, HERE, assert_trusted_finding, check, command, copy_or_link, fixture, records
 
 
+def inspect_cache(cli, ws, env):
+    base = Path(env["CRATELENS_CACHE_DIR"])
+    directory = base / "cratelens-cargo-v1"
+    args = [cli, "doctor"]
+    info = command(args, ws, env)
+    assert f"cache directory (CRATELENS_CACHE_DIR): {directory}" in info, info
+    assert "directory not created" in info and not base.exists()
+    relative = command(args, ws, {**env, "CRATELENS_CACHE_DIR": "local"})
+    assert "must be absolute" in relative and not (ws / "local").exists()
+    other = base.parent / "unmanaged" / directory.name
+    other.mkdir(parents=True)
+    (other / "owner").write_text("someone else")
+    unknown = command(args, ws, {**env, "CRATELENS_CACHE_DIR": str(other.parent)})
+    assert "cache size: unknown" in unknown and "not owned" in unknown
+    assert list(other.iterdir()) == [other / "owner"]
+    assert (other / "owner").read_text() == "someone else"
+
+
+def check_size(cli, ws, env):
+    directory = Path(env["CRATELENS_CACHE_DIR"]) / "cratelens-cargo-v1"
+    ignored = directory / "unrelated"
+    ignored.write_text("keep")
+    files = {p: p.stat() for p in directory.rglob("*") if p.is_file()}
+    size = sum(stat.st_size for path, stat in files.items()
+               if path.relative_to(directory).parts[0].startswith("slot-"))
+    assert size > 0
+    info = command([cli, "doctor"], ws, env)
+    assert f"cache size: {size} bytes" in info, info
+    assert "1024 MiB across projects" in info
+    assert {p: (p.stat().st_size, p.stat().st_mtime_ns) for p in directory.rglob("*") if p.is_file()} == {
+        p: (stat.st_size, stat.st_mtime_ns) for p, stat in files.items()
+    }
+
+
 def main():
     root = HERE.parent
     target = Path(os.environ.get("CARGO_TARGET_DIR", root / "target"))
@@ -43,6 +77,7 @@ def main():
                    BOUNDARY_CARGO=str(native / ("cargo" + EXE)), BOUNDARY_DRIVER=str(cli.with_name("cratelens-driver" + EXE)),
                    BOUNDARY_SCRIPT=str(HERE / "stage1_boundary.py"), BOUNDARY_PYTHON=sys.executable,
                    CRATELENS_CACHE_DIR=str(temp / "cache"))
+        inspect_cache(cli, ws, env)
         flags = ["--profile", "release"]
         for fresh in (False, True):
             assert_trusted_finding(check(instrumented, ws, env, 1, *flags))
@@ -51,6 +86,7 @@ def main():
             assert ("external", fresh) in artifacts, (fresh, artifacts)
             assert ("app", False) in artifacts and ("withheld", False) in artifacts, artifacts
             assert {e["crate"] for e in trace if e["role"] == "driver"} >= {"app", "withheld"}, trace
+        check_size(cli, ws, env)
         # Commit identity and Cargo profiles affect observed units independently of dependency reuse.
         command(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                  "commit", "--allow-empty", "-qm", "Advance the candidate"], ws, env)
@@ -140,8 +176,27 @@ def main():
         trace = records(log)
         assert any(["external", False] in e["artifacts"] for e in trace if e["role"] == "cargo"), trace
         assert lockfile.read_bytes() == after
+
+        # Without isolation the external crate stays fresh after unstable
+        # features are disabled, even though a clean stable build would fail.
+        source.write_text("pub fn chosen() {}\n")
+        dep_source.write_text("#![feature(rustc_private)]\npub fn blocked() {}\n")
+        config = ws / ".cargo/config.toml"
+        env.pop("RUSTC_BOOTSTRAP", None)
+        check(cli, ws, {**env, "RUSTC_BOOTSTRAP": "external"}, 0)
+        assert "E0554" in check(cli, ws, env, 2)
+        config.write_text('[env]\nRUSTC_BOOTSTRAP = { value = "external", force = true }\n')
+        scoped = {**env, "RUSTC_BOOTSTRAP": "cratelens_driver"}
+        check(cli, ws, scoped, 0)
+        config.write_text('[env]\nRUSTC_BOOTSTRAP = "external"\n')
+        assert "E0554" in check(cli, ws, scoped, 2)
+        check(cli, ws, env, 0)
+        assert "E0554" in check(cli, ws, {**env, "RUSTC_BOOTSTRAP": ""}, 2)
+        config.unlink()
+        assert "E0554" in check(cli, ws, {**env, "CRATELENS_CACHE_DIR": str(temp / "fresh")}, 2)
     print("Verified dependency cache reuse, current workspace recompilation, missing facts, source and flag changes.")
 
 
 if __name__ == "__main__":
+    os.environ.pop("CARGO_RESOLVER_LOCKFILE_PATH", None)
     main()

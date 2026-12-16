@@ -127,11 +127,20 @@ def relocate(installed):
     env = {**os.environ, "RUSTUP_TOOLCHAIN": "1.86.0"}
     version = subprocess.check_output(["rustc", "-vV"], cwd=project, env=env, encoding="utf-8")
     assert meta["rustc_commit"] not in version
-    p = subprocess.run([moved / ("cratelens.exe" if os.name == "nt" else "cratelens"),
-                        "check", "--format", "json"], cwd=project, env=env, capture_output=True)
+    cli = moved / ("cratelens.exe" if os.name == "nt" else "cratelens")
+    p = subprocess.run([cli, "check", "--format", "json"], cwd=project, env=env, capture_output=True)
     data = json.loads(p.stdout)
     assert p.returncode == 2 and data["execution"]["compiler"]["commit"] != meta["rustc_commit"], data
-    assert "toolchain_mismatch" in {g["code"] for g in data["coverage"]["gaps"]}
+    gap, = (g for g in data["coverage"]["gaps"] if g["code"] == "toolchain_mismatch")
+    # Even without a driver the compiler mismatch must be diagnosed first.
+    with tempfile.TemporaryDirectory() as directory:
+        standalone = shutil.copy2(cli, directory)
+        doctor = subprocess.run([standalone, "doctor"], cwd=project, env=env,
+                                capture_output=True, encoding="utf-8")
+    assert doctor.returncode == 2 and not doctor.stdout, doctor
+    for message in (doctor.stderr, gap["detail"]):
+        assert "1.86.0" in message and meta["target"] in message, message
+        assert f"rustup run {channel} cratelens doctor" in message, message
     # Give the composite action an actual gate failure after the clean install and relocation.
     (project / "cratelens.toml").write_text(
         'version=1\n[scenarios.dev]\nprofile="dev"\n[scenarios.release]\nprofile="release"\n'

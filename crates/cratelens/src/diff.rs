@@ -3,7 +3,8 @@ use std::{env, ffi::OsString, fs, path::Path, process::ExitCode};
 
 pub(crate) fn read_report(path: &Path) -> Result<Value, String> {
     let file = fs::File::open(path).map_err(|e| format!("open report {}: {e}", path.display()))?;
-    serde_json::from_reader(file).map_err(|e| format!("read report {}: {e}", path.display()))
+    serde_json::from_reader(std::io::BufReader::new(file))
+        .map_err(|e| format!("read report {}: {e}", path.display()))
 }
 
 fn compare_files(args: &[OsString]) -> Result<String, String> {
