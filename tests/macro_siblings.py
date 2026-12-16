@@ -174,6 +174,7 @@ pub mod calls {
 
     direct_lists(accept, verify)
     sparse_guards(accept, verify)
+    forwarded_pair(accept, verify)
 
 
 def direct_lists(accept, verify):
@@ -245,6 +246,33 @@ pub mod calls {
     verify(caller.replace("ROWS", swap), 2, one)
     verify(caller.replace("ROWS", both), 1, {"call": (2, 1, 1)})
 
+    # Two alternate definitions of wrap! cannot hide a change to the
+    # input selected by the outer if. Reuse the caller's accepted grant.
+    outer = """#[cfg(test)] macro_rules! wrap { ($s:expr,$e:expr) => { if !$s { $e; } } }
+#[cfg(not(test))] macro_rules! wrap { ($s:expr,$e:expr) => { if !$s { $e; } } }
+pub mod calls {
+    pub struct First;
+    pub struct Other;
+    impl First { pub fn write() {} }
+    impl Other { pub fn write() {} }
+    macro_rules! one { ($s:expr,$e:expr,$v:expr,$l:ty,$r:ty) => {{
+        if $v {
+            #[cfg(test)] type X=$l;
+            #[cfg(not(test))] type X=$r;
+            wrap!($s,$e);
+        }
+    }} }
+    macro_rules! batch { ($s:expr,$e:expr; $($v:expr=>$l:ty,$r:ty);+) => {{
+        $(one!($s,$e,$v,$l,$r);)+
+    }} }
+    pub fn run(a:bool,b:bool,s:bool) { batch!(s,X::write();ROWS); }
+}
+"""
+    verify(outer.replace("ROWS", fixed), 0, one)
+    verify(outer.replace("ROWS", swap), 2, one)
+    verify(outer.replace("ROWS", both), 1, {"call": (2, 1, 1)})
+    nested_pairs(accept, verify)
+
     # A wrapper can change its condition around one unchanged call.
     forwarded = """pub mod calls {
     pub struct First;
@@ -267,7 +295,7 @@ pub mod calls {
 def sparse_guards(accept, verify):
     # X and Y exchange their inner predicates. The extra call has
     # neither of those inputs and must not hide the mismatch.
-    code = """pub mod calls {
+    template = """pub mod calls {
     #[derive(Default)] pub struct First;
     #[derive(Default)] pub struct Other;
     impl First { pub fn write(&self) {} }
@@ -278,13 +306,99 @@ def sparse_guards(accept, verify):
         #[cfg_attr($o,cfg_attr($i,cfg(all($s))))] v.write();
     )+ }} }
     macro_rules! grid { ($o:meta,$a:meta,$b:meta,$x:meta,$y:meta) => {
-        cols!($o,$a,$x=>X; $o,$a,$y=>Y; $o,$b,$y=>X; $o,$b,$x=>Y; any(),all(),all()=>First)
+        cols!($o,$a,$x=>X; $o,$a,$y=>Y; $o,$b,$y=>X; $o,$b,$x=>Y; any(),all(),all()=>SPARE)
     } }
-    pub fn run() { grid!(all(),all(),all(all()),all(),all(all())); }
+    RUN
 }
 """
+    run = "pub fn run() { grid!(all(),all(),all(all()),all(),all(all())); }"
+    code = template.replace("SPARE", "First").replace("RUN", run)
     accept(code.replace("TYPES", "type X=First; type Y=Other;"), ["calls::First::write"])
     types = """#[cfg(test)] type X=First; #[cfg(not(test))] type X=Other;
     #[cfg(test)] type Y=Other; #[cfg(not(test))] type Y=First;"""
     verify(code.replace("TYPES", types), 2, {"method": (3, 3, 0)})
     verify(code.replace("TYPES", "type X=First; type Y=First;"), 1, {"method": (5, 3, 2)})
+
+    # The spare row has a different outer predicate and no inner
+    # predicates. In each build the selected block exchanges X and Y.
+    batch = """macro_rules! batch { ($e:expr; $($l:ty => $r:ty);+) => {{ $({
+        #[cfg(test)] type X=$l;
+        #[cfg(not(test))] type X=$r;
+        #[cfg(test)] type Y=$r;
+        #[cfg(not(test))] type Y=$l;
+        type Z=Other;
+        $e;
+    })+
+        type X=Other; type Y=Other; type Z=First;
+        $e;
+    }} }
+    pub fn run() { batch!(grid!(all(),all(),all(all()),all(),all(all())); ROWS); }"""
+    grid = template.replace("TYPES", "").replace("SPARE", "Z").replace("RUN", batch)
+    accept(grid.replace("ROWS", "First=>First;Other=>Other"), ["calls::First::write"])
+    verify(grid.replace("ROWS", "First=>Other;Other=>First"), 2, {"method": (5, 5, 0)})
+    verify(grid.replace("ROWS", "First=>First;First=>First"), 1, {"method": (9, 5, 4)})
+
+
+def nested_pairs(accept, verify):
+    # Independent input counts agree, but the nested pairs change.
+    code = """pub mod calls {
+    pub struct First;
+    pub struct Other;
+    impl First { pub fn write() {} }
+    impl Other { pub fn write() {} }
+    macro_rules! one { ($e:expr,$x:expr,$y:expr,$l:ty,$r:ty) => {
+        if $x { if $y {
+            #[cfg(test)] type X=$l;
+            #[cfg(not(test))] type X=$r;
+            $e;
+        } }
+    } }
+    macro_rules! batch { ($e:expr; $($x:expr,$y:expr=>$l:ty,$r:ty);+) => {{
+        $(one!($e,$x,$y,$l,$r);)+
+        type X=First;
+        $e;
+    }} }
+    macro_rules! grid { ($e:expr,$a:expr,$b:expr) => {
+        batch!($e; $a,$a=>L; $a,$b=>R; $b,$a=>R; $b,$b=>L)
+    } }
+    pub fn run(a:bool,b:bool) { grid!(X::write(),a,b); }
+}
+"""
+    def matrix(left, right):
+        return code.replace("=>L", "=>" + left).replace("=>R", "=>" + right)
+
+    accept(matrix("First,First", "Other,Other"), ["calls::First::write"])
+    verify(matrix("First,Other", "Other,First"), 2, {"call": (3, 3, 0)})
+    verify(matrix("First,First", "First,First"), 1, {"call": (5, 3, 2)})
+
+
+def forwarded_pair(accept, verify):
+    # Only the pairing of a branch and a forwarded argument changes.
+    # A constant condition or a constant output removes one input.
+    code = """pub mod calls {
+    fn write(_:u8) {}
+    macro_rules! relay { ($n:expr) => { write($n + 1) } }
+    macro_rules! send {
+        (empty,$n:expr) => { write(0) };
+        (emit,$n:expr) => { relay!($n) };
+    }
+    macro_rules! one { ($v:expr,$g:meta,$k:ident,$n:expr) => {
+        if $v { #[cfg($g)] send!($k,$n); }
+    } }
+    macro_rules! batch { ($($v:expr,$g:meta,$k:ident,$n:expr);+) => {{
+        $(one!($v,$g,$k,$n);)+
+    }} }
+    macro_rules! grid { ($a:expr,$b:expr,$x:expr,$y:expr,$p:meta,$q:meta) => {
+        batch!($a,$p,emit,$x; $a,$q,emit,$y; MORE)
+    } }
+    pub fn run(a:bool,b:bool) { grid!(a,b,2,3,GUARDS); }
+}
+"""
+    for more, count in [
+        ("$b,$p,emit,$y; $b,$q,emit,$x; $a,all(),empty,0; true,all(),emit,$x", 4),
+        ("true,$p,emit,$y; true,$q,emit,$x; $a,$p,empty,0; true,$q,empty,0", 3),
+    ]:
+        batch = code.replace("MORE", more)
+        accept(batch.replace("GUARDS", "all(),any()"), ["calls::send"])
+        verify(batch.replace("GUARDS", "test,not(test)"), 2, {"macro": (count, count, 0)})
+        verify(batch.replace("GUARDS", "all(),all()"), 1, {"macro": (6, count, 6 - count)})

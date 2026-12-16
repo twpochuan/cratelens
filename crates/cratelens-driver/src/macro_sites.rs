@@ -11,7 +11,7 @@ use rustc_hir::{self as hir, HirId, def_id::DefId};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::hygiene::{ExpnData, MacroKind};
 use rustc_span::{DUMMY_SP, ExpnId, ExpnKind, LocalExpnId, Span, Symbol};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use substitutions::{call_chain, emitted_by, receiver, receives};
 use templates::fingerprint;
@@ -216,7 +216,8 @@ pub(crate) fn template(
     };
     let mut positions = None;
     let mut branches = Vec::new();
-    let mut ordinary = None;
+    let mut ordinary = BTreeMap::<_, DefaultHasher>::new();
+    let (mut path, mut inputs) = (DefaultHasher::new(), DefaultHasher::new());
     let mut child = id;
     // A guard on a generated module or impl can also receive a call.
     // A caller-supplied owner keeps its own body through all such guards.
@@ -242,13 +243,14 @@ pub(crate) fn template(
                 if selected {
                     branches.push(input);
                 } else {
-                    // Alternative wrappers can test different arguments
-                    // around one unchanged call. Compare the inputs only
-                    // along the same path of generated conditions.
-                    let (path, values) = ordinary
-                        .get_or_insert_with(|| (DefaultHasher::new(), DefaultHasher::new()));
-                    hash_chain(paths, e.span, path);
-                    input.hash(values);
+                    // Changing a wrapper definition can change its own
+                    // condition without hiding a comparable outer one.
+                    let mut site = DefaultHasher::new();
+                    hash_chain(paths, e.span, &mut site);
+                    let site = site.finish();
+                    site.hash(&mut path);
+                    input.hash(&mut inputs);
+                    input.hash(ordinary.entry(site).or_default());
                 }
             }
             child = node;
@@ -265,8 +267,12 @@ pub(crate) fn template(
     if !branches.is_empty() {
         conditional.push(((8, 0), fingerprint(&branches)));
     }
-    if let Some((path, values)) = ordinary {
-        conditional.push(((9, path.finish()), values.finish()));
+    // Separate condition totals can hide a swap of their inputs.
+    if ordinary.len() > 1 {
+        conditional.push(((10, path.finish()), inputs.finish()));
+    }
+    for (site, values) in ordinary {
+        conditional.push(((9, site), values.finish()));
     }
     if let Some(positions) = positions {
         conditional.push(((7, 0), positions.finish()));

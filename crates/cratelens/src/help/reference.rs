@@ -375,7 +375,8 @@ Strict mode checks unused allowances. It cannot authorize policy changes.
 When conditional macro evidence conflicts, counts may be lower bounds.
 If a rule needs that count, check returns INCOMPLETE and init withholds
 the draft. Unrelated rules remain usable. A forwarding macro or a
-substituted lint can look like a selector. Use a fixed
+substituted lint can look like a selector. A changing condition can
+also make a fixed call look like two different calls. Use a fixed
 attribute, put the guarded invocation inside a block such as
 #[cfg(test)] { log!(value); } or split the call sites, then recheck.
 
@@ -384,8 +385,9 @@ whether an item is unused. Give the declarations distinct names or sites.
 
 A guard directly on a nested call such as #[cfg($condition)] via!();
 or #[cfg($condition)] assert!(ENABLED); can disappear. Several independent
-branches can also leave no unique input for a macro invocation. If copies
-look identical across builds, the report and draft can undercount calls
+branches can leave no unique input for a macro invocation. Partial
+evidence can hide which conditions occurred together. If copies look
+identical across builds, the report and draft can undercount calls
 even in strict mode. Check the expected static count. If unsure, split
 the call sites or avoid a waiver."#,
     ),

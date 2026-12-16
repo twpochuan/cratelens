@@ -12,7 +12,8 @@ pub(crate) struct Conditional {
     // Private evidence kinds: emitted cfg (0), projection (1), nested
     // expansion (2), forwarded path (3), outer and nested predicates
     // (4, 5), resolved substitution (6), stable sibling position (7)
-    // and branch inputs at selected (8) or matching ordinary sites (9).
+    // and branch inputs at selected (8) or matching ordinary sites
+    // (9 individually and 10 for the complete nested path).
     pub inputs: Vec<((u8, u64), u64)>,
 }
 
@@ -54,23 +55,17 @@ impl Copies {
         if guards.values().any(Counts::conflict) {
             return Some(CONFLICT);
         }
+        if guards.len() < 2 {
+            return None;
+        }
         // Each copy emits at most one value per (kind, path). Equal
         // columns can hide a swap of (A,X), (B,Y) to (A,Y), (B,X).
         let common = guards
             .iter()
             .filter_map(|(k, c)| (c.total == total).then_some(*k))
             .collect::<BTreeSet<_>>();
-        // Only forwarded paths can occur in arbitrary numbers. Pair
-        // each sparse input with the bounded set of scalar witnesses.
-        let scalar = |&(kind, _): &(u8, u64)| matches!(kind, 0..=2 | 4..=9);
-        if guards.len() < 2 || (common.is_empty() && !guards.keys().any(scalar)) {
-            return None;
-        }
-        let mut rows = Counts::default();
-        let mut sparse = BTreeMap::<_, Counts<u64>>::new();
-        for copies in self.units.values() {
-            let mut local = BTreeMap::new();
-            let mut partial = BTreeMap::<_, BTreeMap<_, usize>>::new();
+        let mut groups = BTreeMap::new();
+        for (unit, copies) in self.units.values().enumerate() {
             for copy in copies {
                 let mut row = copy
                     .inputs
@@ -79,40 +74,27 @@ impl Copies {
                     .copied()
                     .collect::<Vec<_>>();
                 row.sort_unstable();
-                // Compare each surviving guard only within its row.
-                // A copy without this guard adds neither a value nor capacity.
-                let anchors = copy
-                    .inputs
-                    .iter()
-                    .filter(|(k, _)| scalar(k) && !common.contains(k))
-                    .copied()
-                    .collect::<Vec<_>>();
-                for &(key, value) in &copy.inputs {
-                    if common.contains(&key) {
-                        continue;
-                    }
-                    let mut observe = |position| {
-                        *partial
-                            .entry((row.clone(), key, position))
-                            .or_default()
-                            .entry(value)
-                            .or_default() += 1;
-                    };
-                    observe(None);
-                    for &anchor in &anchors {
-                        if anchor.0 != key {
-                            observe(Some(anchor));
-                        }
-                    }
-                }
-                *local.entry(row).or_default() += 1;
-            }
-            rows.observe(local);
-            for (key, values) in partial {
-                sparse.entry(key).or_default().observe(values);
+                groups
+                    .entry(row)
+                    .or_insert_with(BTreeMap::new)
+                    .entry(unit)
+                    .or_insert_with(Vec::new)
+                    .push(copy.as_ref());
             }
         }
-        (rows.conflict() || sparse.values().any(Counts::conflict)).then_some(CONFLICT)
+        // As in Counts, one unit must cover every row at its peak
+        // multiplicity. Retain the groups for the partial observations.
+        let mut required = 0;
+        for units in groups.values() {
+            required += units.values().map(Vec::len).max().unwrap_or_default();
+            if common.len() < guards.len() && sparse_conflict(units, &common) {
+                return Some(CONFLICT);
+            }
+        }
+        self.units
+            .values()
+            .all(|u| u.len() < required)
+            .then_some(CONFLICT)
     }
 
     pub(crate) fn gap(&self, at: &Location) -> Option<String> {
@@ -128,6 +110,85 @@ impl Copies {
             at.file, at.line, at.column
         ))
     }
+}
+
+// A separate occurrence missing several inputs must not erase a complete
+// set of observations at a different position. Compare within each group
+// of equal common inputs once, without searching combinations of columns.
+fn sparse_conflict(
+    units: &BTreeMap<usize, Vec<&Conditional>>,
+    common: &BTreeSet<(u8, u64)>,
+) -> bool {
+    if units.len() < 2 {
+        return false;
+    }
+    let scalar = |kind| matches!(kind, 0..=2 | 4..=8 | 10);
+    let mut frequencies = BTreeMap::new();
+    let mut pair_paths = true;
+    let mut total = 0usize;
+    for copy in units.values().flatten() {
+        total += 1;
+        let (mut branches, mut paths) = (0, 0);
+        for &(key, _) in &copy.inputs {
+            if !common.contains(&key) {
+                *frequencies.entry(key).or_insert(0) += 1;
+                branches += usize::from(key.0 == 9);
+                paths += usize::from(key.0 == 3);
+            }
+        }
+        pair_paths &= branches <= 1 || paths <= 1;
+    }
+    let mut rows = Counts::default();
+    let mut sparse = BTreeMap::<_, Counts<u64>>::new();
+    for copies in units.values() {
+        let mut local = BTreeMap::new();
+        let mut partial = BTreeMap::<_, BTreeMap<_, usize>>::new();
+        for copy in copies {
+            let mut row = Vec::new();
+            // A branch can identify a forwarded input. The reverse
+            // can mistake a missing input for a change of position.
+            // Avoid a product of two variable-length lists.
+            let (branches, anchors): (Vec<_>, Vec<_>) = copy
+                .inputs
+                .iter()
+                .filter(|(key, _)| (scalar(key.0) || key.0 == 9) && frequencies.contains_key(key))
+                .copied()
+                .partition(|(key, _)| key.0 == 9);
+            for &(key, value) in &copy.inputs {
+                let Some(&n) = frequencies.get(&key) else {
+                    continue;
+                };
+                if n == total {
+                    row.push((key, value));
+                }
+                let mut observe = |anchor| {
+                    *partial
+                        .entry((key, anchor))
+                        .or_default()
+                        .entry(value)
+                        .or_default() += 1;
+                };
+                observe(None);
+                if scalar(key.0) || (key.0 == 3 && pair_paths) {
+                    for &branch in &branches {
+                        observe(Some(branch));
+                    }
+                }
+                for &anchor in &anchors {
+                    if anchor.0 != key {
+                        observe(Some(anchor));
+                    }
+                }
+            }
+            row.sort_unstable();
+            *local.entry(row).or_default() += 1;
+        }
+        rows.observe(local);
+        for (key, values) in partial {
+            sparse.entry(key).or_default().observe(values);
+        }
+    }
+    rows.conflict() || sparse.values().any(Counts::conflict)
 }
 
 // Compare observations only where the rule combines counts. The compiler
@@ -289,7 +350,7 @@ fn compare_surviving_guards_within_shared_positions() {
 
 #[test]
 fn sparse_inputs_keep_pairs_but_do_not_impute_missing_values() {
-    for (position, guard) in [(7, 4), (8, 4), (5, 0), (9, 4)] {
+    for (position, guard) in [(7, 4), (8, 4), (5, 0), (9, 4), (9, 3)] {
         let a = ((position, 0), 1);
         let b = ((position, 0), 2);
         let x = ((guard, 0), 3);
@@ -322,6 +383,41 @@ fn sparse_inputs_keep_pairs_but_do_not_impute_missing_values() {
                 }
                 assert_eq!(copies.conflict().is_some(), conflict);
             }
+        }
+    }
+}
+
+#[test]
+fn common_inputs_within_a_group_keep_their_joint_counts() {
+    // Every pair of the three inputs has identical counts. Only the
+    // complete row shows the swap. Neither an optional path nor a
+    // separate entry without these inputs can erase the evidence.
+    for changed in [false, true] {
+        for reverse in [false, true] {
+            let mut copies = Copies::default();
+            for unit in 0..2 {
+                for n in 0..5 {
+                    let mut inputs = vec![((4, 0), u64::from(n == 4))];
+                    if n < 4 {
+                        let (a, b) = (n / 2, n % 2);
+                        let c = a ^ b ^ u64::from(changed && (unit == 0) == reverse);
+                        inputs.extend([((7, 0), a), ((5, 0), b), ((0, 0), c)]);
+                        if unit == 1 && n == 0 {
+                            inputs.push(((3, 1), 42));
+                        }
+                    }
+                    copies.observe(
+                        0,
+                        &Rc::new(Conditional {
+                            unit,
+                            inputs,
+                            unresolved: false,
+                            label: "build".into(),
+                        }),
+                    );
+                }
+            }
+            assert_eq!(copies.conflict().is_some(), changed);
         }
     }
 }
