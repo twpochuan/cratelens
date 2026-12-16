@@ -15,7 +15,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 #[derive(Default)]
 pub(super) struct Templates {
     definitions: HashMap<DefId, Template>,
-    pub(super) parameters: Vec<(ast::NodeId, Vec<Parameter>)>,
+    pub(super) parameters: Vec<(ast::NodeId, Vec<Parameter<ast::NodeId>>)>,
     pub(super) pointers: HashMap<Span, Vec<(Span, Span)>>,
     pub(super) groups: HashMap<Span, Groups>,
     pub(super) annotated: HashMap<BytePos, Span>,
@@ -280,23 +280,57 @@ pub(super) fn fingerprint(inputs: &BTreeSet<BytePos>) -> u64 {
 
 // Read bindings before async lowering moves a destructured pattern
 // into the body. A required trait method has no body to inspect.
-pub(super) struct Parameter {
+pub(super) struct Parameter<Id> {
     pub site: Span,
     pub bindings: Vec<Span>,
+    pub impl_traits: Vec<Id>,
 }
 
-fn parameter(p: &ast::Param) -> Parameter {
-    let mut bindings = Vec::new();
-    p.pat.walk(&mut |pat| {
-        bindings.push(match &pat.kind {
+fn parameter(p: &ast::Param) -> Parameter<ast::NodeId> {
+    use visit::Visitor;
+    let mut input = Parameter {
+        site: p.span,
+        bindings: Vec::new(),
+        impl_traits: Vec::new(),
+    };
+    input.visit_pat(&p.pat);
+    input.visit_ty(&p.ty);
+    input
+}
+
+impl<'a> visit::Visitor<'a> for Parameter<ast::NodeId> {
+    // A nested function pointer or const expression owns its own bindings.
+    fn visit_param(&mut self, _: &'a ast::Param) {}
+    fn visit_expr(&mut self, _: &'a ast::Expr) {}
+
+    fn visit_pat(&mut self, pat: &'a ast::Pat) {
+        self.bindings.push(match &pat.kind {
             ast::PatKind::Ident(_, name, _) => name.span,
             _ => pat.span,
         });
-        true
-    });
-    Parameter {
-        site: p.span,
-        bindings,
+        visit::walk_pat(self, pat);
+    }
+
+    fn visit_pat_field(&mut self, field: &'a ast::PatField) {
+        // A selected field can disappear while the parameter remains.
+        #[cfg(not(rustc_100))]
+        let optional = field.attrs.iter().any(|a| a.has_name(sym::cfg_trace));
+        #[cfg(rustc_100)]
+        let optional = field.attrs.iter().any(|a| {
+            matches!(&a.kind,
+            ast::AttrKind::Synthetic(attr) if matches!(**attr, ast::SyntheticAttr::CfgTrace(_)))
+        });
+        if !optional {
+            self.bindings.push(field.ident.span);
+            visit::walk_pat_field(self, field);
+        }
+    }
+
+    fn visit_ty(&mut self, ty: &'a ast::Ty) {
+        if let ast::TyKind::ImplTrait(id, _) = ty.kind {
+            self.impl_traits.push(id);
+        }
+        visit::walk_ty(self, ty);
     }
 }
 

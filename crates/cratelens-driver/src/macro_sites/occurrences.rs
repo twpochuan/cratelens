@@ -16,19 +16,37 @@ pub(crate) struct Expansions {
     nested: HashMap<SyntaxContext, Vec<Span>>,
     matched: HashMap<HirId, Option<u64>>,
     templates: Templates,
-    parameters: HashMap<LocalDefId, Vec<Parameter>>,
+    parameters: HashMap<LocalDefId, Vec<Parameter<LocalDefId>>>,
 }
 
 impl Expansions {
-    pub(crate) fn expanded(
+    pub(crate) fn expanded<'a>(
         &mut self,
         krate: &rustc_ast::ast::Crate,
-        owner: impl Fn(rustc_ast::ast::NodeId) -> Option<LocalDefId>,
+        owner: impl Fn(
+            rustc_ast::ast::NodeId,
+        ) -> Option<(LocalDefId, &'a rustc_ast::node_id::NodeMap<LocalDefId>)>,
     ) {
         rustc_ast::visit::Visitor::visit_crate(&mut self.templates, krate);
-        for (node, spans) in self.templates.parameters.drain(..) {
-            if let Some(id) = owner(node) {
-                self.parameters.insert(id, spans);
+        for (node, params) in self.templates.parameters.drain(..) {
+            if let Some((id, definitions)) = owner(node) {
+                // Lowering reuses each impl Trait node's definition for its
+                // synthetic parameter, including associated constraints.
+                self.parameters.insert(
+                    id,
+                    params
+                        .into_iter()
+                        .map(|p| Parameter {
+                            site: p.site,
+                            bindings: p.bindings,
+                            impl_traits: p
+                                .impl_traits
+                                .into_iter()
+                                .filter_map(|n| definitions.get(&n).copied())
+                                .collect(),
+                        })
+                        .collect(),
+                );
             }
         }
     }

@@ -1,6 +1,6 @@
 use super::templates::{Parameter, Templates};
 use rustc_hir::intravisit::{self, Visitor};
-use rustc_hir::{self as hir, HirId};
+use rustc_hir::{self as hir, HirId, def_id::LocalDefId};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::{BytePos, Span, SyntaxContext};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -75,7 +75,7 @@ pub(super) struct Substitutions<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     invocation: Span,
     call: HirId,
-    params: &'a [Parameter],
+    params: &'a [Parameter<LocalDefId>],
     roots: &'a BTreeMap<BytePos, Span>,
     projects: bool,
     guarded: Vec<Span>,
@@ -205,19 +205,13 @@ impl<'tcx> Substitutions<'_, 'tcx> {
                 let subject = bound.bounded_ty;
                 // An impl Trait bound has moved out of the input into
                 // a predicate. Follow the compiler's synthetic parameter.
-                if bound.origin == hir::PredicateOrigin::ImplTrait
-                    && tcx.hir_node_by_def_id(owner.def_id).fn_decl().is_some()
-                {
-                    let parameter = rustc_hir_analysis::lower_ty(tcx, subject);
-                    let sig = tcx
-                        .fn_sig(owner)
-                        .instantiate_identity()
-                        .skip_norm_wip()
-                        .skip_binder();
-                    if let Some(i) = sig
-                        .inputs()
-                        .iter()
-                        .position(|t| t.walk().any(|a| a.as_type() == Some(parameter)))
+                if bound.origin == hir::PredicateOrigin::ImplTrait {
+                    if let Some((def, _)) = subject.as_generic_param()
+                        && let Some(local) = def.as_local()
+                        && let Some(i) = self
+                            .params
+                            .iter()
+                            .position(|p| p.impl_traits.contains(&local))
                     {
                         self.parameter(i);
                     }
@@ -241,7 +235,7 @@ pub(super) fn collect<'a, 'tcx>(
     tcx: TyCtxt<'tcx>,
     invocation: Span,
     call: HirId,
-    params: &'a [Parameter],
+    params: &'a [Parameter<LocalDefId>],
     roots: &'a BTreeMap<BytePos, Span>,
     nested: &HashMap<SyntaxContext, Vec<Span>>,
     templates: &mut Templates,

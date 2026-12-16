@@ -301,16 +301,26 @@ macro_rules! slots { ($t:ty; $($c:meta => $name:ident),*) => {
     pub async fn later($(#[cfg($c)] ($name,):($t,)),*) {}
     pub fn embedded($(#[cfg($c)] $name:(impl Tag<$t>, u8)),*) {}
     pub fn project($(#[cfg($c)] $name:impl Tag<$t>),*) {}
+    pub fn nested($(#[cfg($c)] $name:impl Iterator<Item=impl Tag<$t>>),*) {}
     pub type Callback = fn($(#[cfg($c)] $name:$t),*);
     #[allow(non_camel_case_types)]
     pub struct Store<$(#[cfg($c)] $name=$t),*>($(#[cfg($c)] $name),*);
     pub trait Service { fn send($(#[cfg($c)] $name:$t),*); }
 } }
 slots!(Row; all()=>_old);
+pub struct Packet<T> { pub _a:T, pub _b:T }
+macro_rules! fields { ($t:ty; $($c:meta => $name:ident),*) => {
+    pub fn named($(#[cfg($c)] Packet{$name:_,..}:Packet<$t>),*) {}
+    pub fn unpack($(Packet{#[cfg(test)] _a:$name,..}:Packet<$t>),*) {}
+} }
+fields!(Row; all()=>_a);
 """
     source.write_text(initial)
     policy.write_text(reviewed(subprocess.check_output([cli, "init"], cwd=root).decode()))
     prior = check(root, 0, "--strict-waivers")
+    # A removable field belongs to the same parameter in both builds.
+    for row in prior["waiver_counts"]:
+        assert (row["observed"], row["allowed"], row["open"]) == (1, 1, 0), row
     baseline = root / "baseline.json"
     baseline.write_text(json.dumps(prior))
     # Renaming or moving a single parameter past an unrelated sibling
@@ -320,6 +330,8 @@ slots!(Row; all()=>_old);
     assert not check(root, 0, "--strict-waivers")["findings"]
     source.write_text(initial.replace("_: pick!()", "_: a::pick!(), _: b::pick!()")
                       .replace("_: $t", "#[cfg(test)] _: $t, #[cfg(not(test))] _: $t")
+                      .replace("#[cfg(test)] _a:", "_a:")
+                      .replace("all()=>_a", "test=>_a, not(test)=>_b")
                       .replace("all()=>_old", "test=>_same, not(test)=>_same")
                       .replace("all()=>A", "test=>A, not(test)=>B"))
     changed = check(root, 1, "--strict-waivers", "--base", baseline)
@@ -328,7 +340,8 @@ slots!(Row; all()=>_old);
         expected.update({(rule, "relative", "value"), (rule, "qualified", "type"),
                          (rule, "Callback", "type")})
     expected.update((rule, name, "api" if rule == "api" else "type")
-                    for name in ("accept", "send", "destructure", "later", "project", "embedded", "Store")
+                    for name in ("accept", "send", "destructure", "later", "project", "embedded",
+                                 "nested", "Store", "named", "unpack")
                     for rule in ("api", "deny", "gate"))
     size = len(expected)
     assert len(changed["waiver_counts"]) == size + 1
