@@ -297,6 +297,7 @@ mod inside {
         (code + child + "impl<T:inside::Factory> Service for T {}", indirect),
         (dynamic, "let _: Record = view().make();"),
         (boxed, "let _: Record = view().make();"),
+        (boxed.replace("pub fn view", "pub async fn view"), "let _ = async { let _: Record = view().await.make(); };"),
     ]:
         lib.write_text(source)
         consume(caller, call)

@@ -89,7 +89,12 @@ pub(crate) fn objects<'tcx>(
     mut projections: HashMap<Ty<'tcx>, Option<Ty<'tcx>>>,
 ) -> HashSet<DefId> {
     let mut objects = HashSet::new();
-    let mut pending = vec![ty];
+    // An async result exposes Future::Output, never the hidden state machine.
+    let output = tcx
+        .lang_items()
+        .future_trait()
+        .and_then(|_| tcx.get_impl_future_output_ty(ty));
+    let mut pending = vec![output.unwrap_or(ty)];
     while let Some(ty) = pending.pop() {
         let mut parts = ty.walk();
         while let Some(arg) = parts.next() {

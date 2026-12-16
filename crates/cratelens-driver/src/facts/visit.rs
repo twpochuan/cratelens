@@ -33,7 +33,7 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
         }
         while expansion != rustc_span::ExpnId::root() && !self.macros_seen.contains_key(&expansion)
         {
-            let mut leaves = Default::default();
+            let mut marker = None;
             let data = expansion.expn_data();
             if let Some(target) = data.macro_def_id {
                 let index = self.references.len();
@@ -43,10 +43,11 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
                     && !self.tcx.sess.source_map().is_imported(data.call_site)
                     && self.references.len() > index
                 {
-                    leaves = self.macro_route(id, path, target, data.call_site, index);
+                    self.macro_route(id, path, target, data.call_site, index);
+                    marker = Some(index);
                 }
             }
-            self.macros_seen.insert(expansion, leaves);
+            self.macros_seen.insert(expansion, marker);
             expansion = data.call_site.ctxt().outer_expn();
         }
     }

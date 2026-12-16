@@ -154,14 +154,17 @@ only_from=[]
         ("{Other,Selected}", selected, "1u8.run();", ["other"]),
         ("{Selected,Other}", "pub use bridge::*;", "1u8.run();", []),
         ("Selected", "use bridge::*;" + method, "call();", ["other"]),
+        ("Selected", "pub use bridge::*;" + method, "demo::Selected::run(1u8); call();", ["other"]),
         ("*", "use dep::Selected;" + method, "call();", ["other"]),
         ("*", "use dep::Selected; pub fn call() {}", "call();", ["chosen", "other"]),
     ]:
         bridge.write_text(f"pub use dep::{export};")
         source.write_text("#![allow(unused_imports)]\n" + facade)
         consume(caller, body)
-        checks_method = facade.startswith("use ")
-        config.write_text(usage + (banned if checks_method else ""))
+        public_method = facade.startswith("pub use") and facade.endswith(method)
+        checks_method = public_method or facade.startswith("use ")
+        rules = banned.replace("dep::Selected", "demo::Selected") if public_method else banned
+        config.write_text(usage + (rules if checks_method else ""))
         hits = check(ws, int(bool(unused)))["findings"]
         assert sorted((h["rule"], h["paths"]["source"]) for h in hits if h["kind"] == "unreferenced") == [
             (name, "dep::" + name) for name in unused], hits
@@ -171,7 +174,9 @@ only_from=[]
             if facade.endswith(method):
                 assert (hit["kind"], hit["severity"], hit["paths"]["source"]) == ("method", "error", "demo::call")
                 expected = {"dep::Ext::run", "dep::Selected::run"}
-                if facade.startswith("use bridge::"):
+                if public_method:
+                    expected.add("demo::Selected::run")
+                if "use bridge::" in facade:
                     expected.add("bridge::Selected::run")
                 assert set(hit["via"]) == expected, hit
             else:
@@ -195,27 +200,37 @@ pub fn call() { 1u8.run(); }
 
 def macro_producers(ws, caller, peer, source, check):
     (ws / "bridge/src/lib.rs").write_text("")
-    peer.write_text("""#[macro_export]
+    service = """#[macro_export]
 macro_rules! service { () => { 42u8 } }
 macro_rules! chosen { () => { pub use crate::service as Selected; } }
 macro_rules! other { () => { pub use crate::service as Other; } }
 chosen!();
 other!();
-""")
-    (ws / "cratelens.toml").write_text("""version=1
+"""
+    peer.write_text(service)
+    policy = """version=1
 [[rules.unreferenced]]
 id="unused"
 from="dep::**"
 include_tests=false
 severity="error"
+"""
+    cfg = ws / "cratelens.toml"
+    deny = """
 [[rules.forbid]]
 id="alias"
 from="demo::value"
 to=["dep::Selected"]
-""")
-    for called in (True, False):
-        body = "Selected!()" if called else "42"
-        source.write_text(f"#[allow(unused)] use dep::Selected; pub fn value()->u8 {{ {body} }}")
+"""
+    cfg.write_text(policy + deny)
+    for prefix, body, called in [
+        ("use dep::Selected;", "Selected!()", True),
+        ("use dep::Selected;", "42", False),
+        ("", "dep::Selected!()", True),
+        ("use dep as api;", "api::Selected!()", True),
+        ("", "::dep::Selected!()", True),
+    ]:
+        source.write_text(f"#![allow(unused)] {prefix} pub fn value()->u8 {{ {body} }}")
         consume(caller, "let _ = value();")
         hits = check(ws, 1)["findings"]
         names = {h["paths"]["source"] for h in hits if h["kind"] == "unreferenced"}
@@ -223,6 +238,37 @@ to=["dep::Selected"]
         calls = [f for f in hits if f["rule"] == "alias"]
         assert [(h["kind"], h["paths"]["target"], h["via"]) for h in calls] == (
             [("macro", "dep::service", ["dep::Selected"])] if called else []), hits
+
+    # A re-exported module carries the remaining path to the macro.
+    peer.write_text(service.replace("crate::service as", "crate::api as")
+                    + "pub mod api { pub use crate::service as call; }")
+    cfg.write_text(policy + deny.replace("dep::Selected", "dep::Selected::call") + """
+[[rules.gateway]]
+id="gate"
+targets=["dep::Selected::call"]
+only_from=[]
+""")
+    source.write_text("pub fn value() -> u8 { dep::Selected::call!() } "
+                      "pub fn original() -> u8 { dep::api::call!() }")
+    consume(caller, "let _ = (value(), original());")
+    hits = check(ws, 1)["findings"]
+    assert sorted(h["rule"] for h in hits) == ["alias", "gate", "unused"], hits
+    for h in hits:
+        if h["rule"] == "unused":
+            assert h["paths"]["source"] == "dep::other", h
+        else:
+            assert h["kind"] == "macro" and h["paths"]["source"] == "demo::value", h
+            assert h["paths"]["target"] == "dep::service", h
+            assert h["via"] == ["dep::Selected::call", "dep::api::call"], h
+
+    # Any reachable product can require the selected producer, regardless of order.
+    source.write_text("use dep::Selected; Selected!();")
+    cfg.write_text(policy)
+    for items in ("fn unused() {} pub fn call() {}", "pub fn call() {} fn unused() {}"):
+        peer.write_text(service.replace("42u8", items))
+        consume(caller, "call();")
+        hit, = check(ws, 1)["findings"]
+        assert hit["kind"] == "unreferenced" and hit["paths"]["source"] == "dep::other", hit
 
 
 def factories(ws, caller, peer, source, cli, check):
@@ -286,6 +332,10 @@ impl Read<A> for () { type Out=std::iter::Once<u8>; fn fetch(self,_:A)->Self::Ou
 impl Read<B> for () { type Out=std::iter::Once<Blocked>; fn fetch(self,_:B)->Self::Out { std::iter::once(Blocked(9)) } }
 pub trait Combined: Read<A> + Read<B> {}
 impl Combined for () {}
+pub trait Batch { type Output: Read<A> + Read<B>; fn batch(self) -> Self::Output; }
+impl Batch for () { type Output=(); fn batch(self) {} }
+pub trait Group { type Output: Combined; fn group(self) -> Self::Output; }
+impl Group for () { type Output=(); fn group(self) {} }
 """)
     code = library(top, "demo", '[dependencies]\ndep={path="../dep"}\n')
     caller = library(top, "client", '[dependencies]\ndemo={path="../demo"}\n')
@@ -298,6 +348,11 @@ impl Combined for () {}
                     f"&'static dyn dep::View<dep::{second}>) {{ (&(), &()) }}\n")
     prefix = "#![allow(non_snake_case)]\npub trait Public: dep::View<dep::B> {}\nimpl Public for () {}\n"
     prefix += """pub use dep::Provide as _;
+pub use dep::Read as _;
+pub trait Direct: dep::Batch {}
+impl Direct for () {}
+pub trait Indirect: dep::Group {}
+impl Indirect for () {}
 pub trait Both: dep::Combined {}
 impl Both for () {}
 pub fn key() -> dep::B { dep::B }
@@ -312,7 +367,10 @@ impl PublicValue for () { type Value = (); fn value(self) {} }
     code.write_text(prefix + methods)
     consume(caller, """fn read<T:Public>(t:T)->u8 { t.deliver().0 }
         fn fetch<T:Both>(t:T)->u8 { t.fetch(key()).next().unwrap().0 }
-        let _ = fetch(());
+        fn nested<T:Direct+Indirect+Copy>(t:T) -> u8 {
+            t.batch().fetch(key()).next().unwrap().0 + t.group().fetch(key()).next().unwrap().0
+        }
+        let _ = (fetch(()), nested(()));
         fn indirect<T:PublicRead>(t:T)->u8 { t.read().deliver().0 }
         fn by_value<T:PublicValue>(t:T)->u8 { t.value().deliver().0 }
         let _ = (indirect(()), by_value(()), read(()), view_AA().1.deliver(), view_AB().1.deliver().0,
@@ -320,17 +378,22 @@ impl PublicValue for () { type Value = (); fn value(self) {} }
     hits = check(root, 1)["findings"]
     assert sorted((h["rule"], h["paths"]["source"], h["paths"]["target"]) for h in hits) == [
         (r, "demo::" + s, "dep::Blocked") for r in ["all", "visible"]
-        for s in ["Both", "Public", "PublicRead", "PublicValue::Value", "pair", "reverse", "view_AB", "view_BA", "view_BB"]], hits
+        for s in ["Both", "Direct", "Indirect", "Public", "PublicRead", "PublicValue::Value",
+                  "pair", "reverse", "view_AB", "view_BA", "view_BB"]], hits
     config.write_text(reviewed(subprocess.check_output([cli, "init"], cwd=root).decode()))
     before = check(root, 0, "--strict-waivers")
     # Reordering two bounds cannot retire a reviewed public position.
+    peer.write_text(peer.read_text().replace("Read<A> + Read<B>", "Read<B> + Read<A>"))
     prefix = prefix.replace("Read<dep::A> + dep::Read<dep::B>", "Read<dep::B> + dep::Read<dep::A>")
     code.write_text(prefix + methods.replace("view_AB()", "view_AB(_: Option<dep::Blocked>)"))
     changed = check(root, 1, "--strict-waivers")
     for report in (before, changed):
-        pair = [r for r in report["waiver_counts"] if r["key"]["source"].endswith("::pair")]
-        assert sorted((r["rule"], r["observed"], r["allowed"], r["open"]) for r in pair) == [
-            ("all", 1, 1, 0), ("visible", 1, 1, 0)], pair
+        for item in ("pair", "Direct", "Indirect", "Both"):
+            rows = [r for r in report["waiver_counts"] if r["key"]["source"].endswith("::" + item)]
+            assert sorted((r["rule"], r["observed"], r["allowed"], r["open"]) for r in rows) == [
+                ("all", 1, 1, 0), ("visible", 1, 1, 0)], rows
+    assert sorted((h["rule"], h["paths"]["source"]) for h in changed["findings"]) == [
+        ("all", "demo::view_AB"), ("visible", "demo::view_AB")], changed
     rows = [r for r in changed["waiver_counts"] if r["key"]["source"].endswith("::view_AB")]
     assert sorted((r["rule"], r["observed"], r["allowed"], r["open"]) for r in rows) == [
         ("all", 2, 1, 1), ("visible", 2, 1, 1)], rows

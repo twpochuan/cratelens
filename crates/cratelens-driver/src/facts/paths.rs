@@ -56,6 +56,39 @@ impl<'tcx> Collector<'_, 'tcx> {
         tcx.item_name(owner)
     }
 
+    // Only an actual public binding in this module supplies a policy path.
+    fn trait_export(&self, import: LocalDefId, owner: DefId) -> Option<String> {
+        let tcx = self.tcx;
+        let leaf = self.import_leaves.get(&import)?;
+        if !tcx.visibility(import).is_public()
+            || tcx.def_kind(tcx.parent(leaf.id.owner.to_def_id())) != DefKind::Mod
+        {
+            return None;
+        }
+        let module = tcx.parent_module(leaf.id).to_local_def_id();
+        let name = if let Some(alias) = leaf.alias {
+            if leaf.path.res.type_ns?.opt_def_id()? != owner {
+                return None;
+            }
+            alias.name
+        } else {
+            let used = tcx.resolutions(()).glob_map.get(&import)?;
+            let mut exports = tcx.module_children_local(module).iter().filter(|c| {
+                c.vis.is_public()
+                    && c.res.opt_def_id() == Some(owner)
+                    && compiler::direct(c).and_then(|link| link.id()) == Some(import.to_def_id())
+                    && used.contains(&c.ident.name)
+            });
+            let first = exports.next()?;
+            if exports.next().is_some() {
+                return None;
+            }
+            first.ident.name
+        };
+        (name != kw::Underscore)
+            .then(|| format!("{}::{name}", definition_path(tcx, module.to_def_id())))
+    }
+
     // Method syntax has no written trait path. rustc retains the
     // transitive import IDs for each candidate at this expression.
     pub(super) fn trait_route(&mut self, id: HirId, declared: DefId, prior: usize) {
@@ -82,26 +115,13 @@ impl<'tcx> Collector<'_, 'tcx> {
             let mut used = HashSet::new();
             let mut upstream = Vec::new();
             self.trace_imports(imports, &mut used, &mut upstream, &mut Vec::new());
-            let tcx = self.tcx;
-            let hit = &mut self.references[prior];
-            // Keep only the selected public binding. A private block import or
-            // an anonymous export supplies no public alias for the method.
-            for import in &used {
-                if let Some(leaf) = self.import_leaves.get(import)
-                    && let Some(alias) = leaf.alias
-                    && alias.name != kw::Underscore
-                    && leaf.path.res.type_ns.and_then(|r| r.opt_def_id()) == Some(owner)
-                    && tcx.visibility(*import).is_public()
-                    && tcx.def_kind(tcx.parent(leaf.id.owner.to_def_id())) == DefKind::Mod
-                {
-                    let module = definition_path(tcx, tcx.parent_module(leaf.id).to_def_id());
-                    hit.via.push(format!(
-                        "{module}::{}::{}",
-                        alias.name,
-                        tcx.item_name(declared)
-                    ));
+            for &import in &used {
+                if let Some(path) = self.trait_export(import, owner) {
+                    let method = self.tcx.item_name(declared);
+                    self.references[prior].via.push(format!("{path}::{method}"));
                 }
             }
+            let hit = &mut self.references[prior];
             hit.via.sort();
             hit.via.dedup();
             hit.import_route(self.tcx, used.into_iter());

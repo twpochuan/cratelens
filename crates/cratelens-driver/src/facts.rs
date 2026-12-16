@@ -118,7 +118,7 @@ pub(crate) struct Collector<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     names: Names<'tcx>,
     paths: &'a mut WorkspacePaths,
-    macros_seen: HashMap<ExpnId, (Route, Route)>,
+    macros_seen: HashMap<ExpnId, Option<usize>>,
     declarations: Vec<(usize, DefId)>,
     guarded: HashMap<BytePos, Span>,
     branches: Vec<HirId>,
@@ -259,13 +259,18 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         sites.guards(std::mem::take(&mut self.guarded));
         // All products of an expansion use the same import path, even
         // when the first generated item is private and never reached.
+        // References are append-only until the sort, including those from reconciliation.
         let routes = std::mem::take(&mut self.macros_seen);
+        let refs = &mut self.references;
         for (index, target) in self.declarations.drain(..) {
-            let hit = &mut self.references[index];
-            hit.usage = crate::usage::declaration(tcx, target, &member, |id| {
-                if let Some((known, possible)) = routes.get(&id) {
-                    hit.route.extend(known.iter().cloned());
-                    hit.possible_route.extend(possible.iter().cloned());
+            refs[index].usage = crate::usage::declaration(tcx, target, &member, |id| {
+                if let Some(&Some(marker)) = routes.get(&id) {
+                    let [hit, call] = refs
+                        .get_disjoint_mut([index, marker])
+                        .expect("distinct declaration and macro records");
+                    hit.route.extend_from_slice(&call.route);
+                    hit.possible_route.extend_from_slice(&call.possible_route);
+                    hit.upstream.extend_from_slice(&call.upstream);
                 }
             });
         }
@@ -276,7 +281,6 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             member,
             |id, def, span| self.record(id, def, span, "macro", Vec::new()),
         );
-        // References are append-only until the sort, including those from reconciliation.
         let ids = self.templates.iter().filter_map(|&(index, id, site, _)| {
             (site.from_expansion() && self.references[index].kind != "macro").then_some(id)
         });

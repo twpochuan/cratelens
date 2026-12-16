@@ -34,11 +34,12 @@ pub(crate) fn link_bindings(refs: &mut [Reference]) {
                 // Follow the binding rustc selected, never other aliases
                 // of the same terminal definition. These edges affect usage only.
                 if r.is_export()
+                    || r.usage.is_some()
                     || (r.is_dependency() && !matches!(r.kind.as_str(), "import" | "reexport"))
                 {
                     r.route.extend(export.owners.iter().cloned());
                 }
-                if !r.is_export() {
+                if !r.is_export() && r.usage.is_none() {
                     r.via
                         .extend(export.paths.iter().map(|path| format!("{path}{suffix}")));
                 }

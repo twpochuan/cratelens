@@ -64,13 +64,14 @@ fn clauses<'tcx>(
     symbols: &mut Exposures<'tcx>,
     pending: &mut Vec<Ty<'tcx>>,
 ) {
-    let mut inspected = HashSet::new();
-    // Each initial bound has finite, possibly distinct arguments. A
-    // recursive associated bound can keep growing its arguments.
+    // rustc deduplicates each finite batch. Keep all its instantiations
+    // but do not reopen the same associated bound with growing arguments.
+    let mut inspected = HashMap::new();
+    let mut next = 0usize;
     let mut work: Vec<_> = ty::elaborate::elaborate(tcx, bounds)
-        .map(|c| (c, true))
+        .map(|c| (c, None, 0))
         .collect();
-    while let Some((clause, initial)) = work.pop() {
+    while let Some((clause, owner, batch)) = work.pop() {
         let subject = match clause.kind().skip_binder() {
             ty::ClauseKind::Trait(t) => {
                 // A caller of `impl Parent` can rely on `type Entry: Into<T>`.
@@ -82,7 +83,7 @@ fn clauses<'tcx>(
                     symbols.definitions.entry(id).or_default();
                 }
                 if tcx.visibility(id).is_public()
-                    && inspected.insert((id, object, initial.then_some(t.trait_ref)))
+                    && *inspected.entry((owner, id, object)).or_insert(batch) == batch
                 {
                     for item in tcx.associated_items(id).in_definition_order() {
                         if item.is_type()
@@ -100,7 +101,9 @@ fn clauses<'tcx>(
                                 .explicit_item_bounds(item.def_id)
                                 .iter_instantiated_copied(tcx, args)
                                 .map(|b| b.skip_norm_wip().0);
-                            work.extend(ty::elaborate::elaborate(tcx, bounds).map(|c| (c, false)));
+                            next += 1;
+                            let nested = ty::elaborate::elaborate(tcx, bounds);
+                            work.extend(nested.map(|c| (c, Some(item.def_id), next)));
                         }
                     }
                 }
@@ -255,11 +258,8 @@ fn arguments<'tcx>(
     let mut count = 0;
     for arg in args.args {
         if let hir::GenericArg::Type(ty) = arg {
-            gather(
-                tcx,
-                rustc_hir_analysis::lower_ty(tcx, ty.as_unambig_ty()),
-                symbols,
-            );
+            let ty = rustc_hir_analysis::lower_ty(tcx, ty.as_unambig_ty());
+            gather(tcx, ty, symbols);
             count += 1;
         }
     }
