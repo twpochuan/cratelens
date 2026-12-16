@@ -360,6 +360,18 @@ impl<'tcx> Collector<'_, 'tcx> {
             if !seen.insert(import) {
                 continue;
             }
+            // A selected extern crate has a module binding but no use tree.
+            if routes == Routes::PublicBindings && self.tcx.def_kind(import) == DefKind::ExternCrate
+            {
+                let parent = self.tcx.parent(import.to_def_id());
+                if self.tcx.def_kind(parent) == DefKind::Mod
+                    && self.tcx.visibility(import).is_public()
+                {
+                    let module = definition_path(self.tcx, parent);
+                    via.push(format!("{module}::{name}{suffix}"));
+                }
+                continue;
+            }
             if let Some(compiler::Import {
                 id,
                 path: imported,

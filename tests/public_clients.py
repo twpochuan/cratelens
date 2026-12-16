@@ -222,22 +222,25 @@ id="alias"
 from="demo::value"
 to=["dep::Selected"]
 """
-    cfg.write_text(policy + deny)
-    for prefix, body, called in [
-        ("use dep::Selected;", "Selected!()", True),
-        ("use dep::Selected;", "42", False),
-        ("", "dep::Selected!()", True),
-        ("use dep as api;", "api::Selected!()", True),
-        ("", "::dep::Selected!()", True),
+    selected = ["dep::Selected"]
+    for prefix, body, via, unused in [
+        ("use dep::Selected;", "Selected!()", selected, ["other"]),
+        ("use dep::Selected;", "42", [], ["chosen", "other", "service"]),
+        ("", "dep::Selected!()", selected, ["other"]),
+        ("use dep as api;", "api::Selected!()", selected, ["other"]),
+        ("", "::dep::Selected!()", selected, ["other"]),
+        ("extern crate dep as api;", "api::Selected!()", selected, ["other"]),
+        ("pub extern crate dep as api;", "api::Selected!()", ["demo::api::Selected", "dep::Selected"], []),
     ]:
+        cfg.write_text(policy + deny.replace("dep::Selected", (via or selected)[0]))
         source.write_text(f"#![allow(unused)] {prefix} pub fn value()->u8 {{ {body} }}")
         consume(caller, "let _ = value();")
         hits = check(ws, 1)["findings"]
-        names = {h["paths"]["source"] for h in hits if h["kind"] == "unreferenced"}
-        assert "dep::other" in names and ("dep::chosen" in names) != called, hits
+        names = sorted(h["paths"]["source"] for h in hits if h["kind"] == "unreferenced")
+        assert names == ["dep::" + name for name in unused], hits
         calls = [f for f in hits if f["rule"] == "alias"]
-        assert [(h["kind"], h["paths"]["target"], h["via"]) for h in calls] == (
-            [("macro", "dep::service", ["dep::Selected"])] if called else []), hits
+        assert [(h["kind"], h["paths"]["source"], h["paths"]["target"], h["via"]) for h in calls] == (
+            [("macro", "demo::value", "dep::service", via)] if via else []), hits
 
     source.write_text("""
 pub use dep::{Selected as Local};
