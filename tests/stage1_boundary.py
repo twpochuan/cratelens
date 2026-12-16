@@ -30,6 +30,13 @@ def proxy(role, args):
         flags = ["--cfg", "altered"] if os.environ.get("BOUNDARY_ALTER_CFG") else []
         return subprocess.call([os.environ["BOUNDARY_NATIVE_RUSTC"], *flags, *args])
     if role == "cargo-proxy":
+        if version := os.environ.get("BOUNDARY_CARGO_VERSION"):
+            if args == ["--version"]:
+                event(role="version")
+                print(f"cargo {version} (fixture)")
+                return 0
+            if "CARGO_RESOLVER_LOCKFILE_PATH" in os.environ:
+                event(role="private-lock", args=args)
         result = subprocess.run([os.environ["BOUNDARY_CARGO"], *args], stdout=subprocess.PIPE)
         if "check" in args:
             artifacts = []
@@ -352,7 +359,7 @@ def run(cli: Path):
         driver_shim.unlink()
         check(instrumented, workspace, env, 3, "--all-features", "--features", "switch")
         check(instrumented, workspace, env, 3, "--features", "missing_feature")
-        check(instrumented, workspace, env, 3, "--profile", "missing_profile")
+        check(instrumented, workspace, {**env, "CARGO_TERM_COLOR": "always"}, 3, "--profile", "missing_profile")
     print("Verified compiler identity, wrapper isolation, selection and mixed coverage.")
 
 

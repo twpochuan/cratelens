@@ -13,7 +13,7 @@ pub(crate) fn selected_metadata<T: DeserializeOwned>(
         let mut command = cargo();
         command
             .current_dir(root)
-            .args(["metadata", "--format-version=1"]);
+            .args(["metadata", "--format-version=1", "--color=never"]);
         command
             .arg("--filter-platform")
             .arg(selection.target.as_deref().unwrap_or(host));
@@ -29,11 +29,8 @@ pub(crate) fn selected_metadata<T: DeserializeOwned>(
         .map_err(|e| e.to_string())?;
     if !output.status.success() && missing_lock_message(&String::from_utf8_lossy(&output.stderr)) {
         let temporary = RunDir::create().map_err(|e| e.to_string())?;
-        output = command()
-            .env(
-                "CARGO_RESOLVER_LOCKFILE_PATH",
-                temporary.0.join("Cargo.lock"),
-            )
+        output = temporary
+            .with_private_lock(command())?
             .output()
             .map_err(|e| e.to_string())?;
     }

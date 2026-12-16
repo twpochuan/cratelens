@@ -217,7 +217,7 @@ Get-FileHash -Algorithm SHA256 cratelens-TAG-x86_64-pc-windows-msvc.zip
 
 </details>
 
-Keep `cratelens` and `cratelens-driver` together and add their directory to your `PATH`. You'll need [rustup](https://rustup.rs/) and a native linker. Read `toolchain` in the extracted `manifest.json`. Replace `VERSION` below with that exact Rust version. The release notes and `cratelens doctor --help` give the commands for recent releases.
+Keep `cratelens` and `cratelens-driver` together and add their directory to your `PATH`. You'll need [rustup](https://rustup.rs/) and a native linker. Read `toolchain` in the extracted `manifest.json`. Replace `VERSION` below with that exact Rust version, even if you already have a newer compiler. Run the last command only if you have a policy. The release notes and `cratelens doctor --help` give the commands for recent releases.
 
 ```sh
 rustup toolchain install VERSION --profile minimal --component rustc-dev,llvm-tools-preview
@@ -225,7 +225,7 @@ rustup run VERSION cratelens doctor
 rustup run VERSION cratelens check --config cratelens.toml
 ```
 
-**Keep your own Rust version.** For a project pinned to an older compiler, prefix analysis commands with `rustup run VERSION`. Leave the project's toolchain file, edition, MSRV and normal builds unchanged. Check for a conflicting `RUSTC` override if `doctor` reports a different compiler. On a project without a policy yet, start with the next section.
+**Keep your own Rust version.** Use `rustup run VERSION` to select the analyzer toolchain for a single command. Leave the project's toolchain file, edition, MSRV and normal builds unchanged. Check for a conflicting `RUSTC` override if `doctor` reports a different compiler. Clear old `CARGO` overrides. Use stable Cargo 1.97 or later for a missing lockfile or a custom `resolver.lockfile-path`. Older Cargo can ignore the custom path and read a different lockfile. On a project without a policy yet, start with the next section.
 
 ### Try it on your project
 
@@ -293,7 +293,7 @@ jobs:
           strict-waivers: 'true'
 ```
 
-The [Action](action.yml) downloads and verifies the release, sets up the compiler components, and adds the report to the job summary. For a check it selects the `toolchain` input, then `RUSTUP_TOOLCHAIN`, then the archive's pin. The check uses the selected compiler and its Cargo even if an earlier step set `RUSTC` or `CARGO`. A compiler mismatch returns `INCOMPLETE` and can require installing the archive's Cargo to keep lockfile resolution private. It uses Bash, Python 3.9+, rustup, and a native linker.
+The [Action](action.yml) downloads and verifies the release, sets up the compiler components, and adds the report to the job summary. For a check it selects the `toolchain` input, then `RUSTUP_TOOLCHAIN`, then the archive's pin. The check overrides inherited `RUSTC` and `CARGO`. If the compiler differs, the Action uses the archive's Cargo to keep lockfile resolution private. Setup must succeed before analysis can start. A compiler mismatch returns `INCOMPLETE` after configuration and Cargo selection checks. It uses Bash, Python 3.9+, rustup, and a native linker.
 
 For Action tags through v0.1.3, clear inherited `RUSTC` and `CARGO` and use the archive's toolchain on `PATH`. Check the actual compiler in the report. Older Cargo versions can create a missing `Cargo.lock` in your checkout.
 

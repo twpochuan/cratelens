@@ -149,7 +149,7 @@ def resolved_and_patched(top):
              for p in vendor.rglob("*") if p.is_file()}
     write(vendor, ".cargo-checksum.json", json.dumps({"files": files, "package": None}))
     # A vendored registry keeps the fixture offline while Cargo still reports registry provenance.
-    cfg = '[source.crates-io]\nreplace-with="fixture"\n[source.fixture]\ndirectory="vendor"\n'
+    cfg = '[term]\ncolor="always"\n[source.crates-io]\nreplace-with="fixture"\n[source.fixture]\ndirectory="vendor"\n'
     write(ws, ".cargo/config.toml", cfg)
     write(ws, "cratelens.toml", 'version=1\n[manifest]\nforbid_patches=true\n'
           'resolved_sources={"source-fixture"="registry+https://github.com/rust-lang/crates.io-index"}\n')

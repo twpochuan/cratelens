@@ -44,6 +44,38 @@ pub(crate) fn workspace_root() -> Result<PathBuf, String> {
 pub(super) struct RunDir(pub(super) PathBuf);
 
 impl RunDir {
+    // Cargo before 1.97 can ignore resolver.lockfile-path and write to the
+    // checkout. Probe only when --locked has confirmed a missing lock.
+    pub(super) fn with_private_lock(&self, mut command: Command) -> Result<Command, String> {
+        let mut probe = cargo();
+        if let Some(dir) = command.get_current_dir() {
+            probe.current_dir(dir);
+        }
+        let output = probe.arg("--version").output().map_err(|e| {
+            format!("toolchain_mismatch: cannot verify Cargo for a private lockfile: {e}")
+        })?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let version = text
+            .strip_prefix("cargo ")
+            .and_then(|s| s.split_whitespace().next())
+            .unwrap_or("unknown");
+        let numbers = version
+            .split('.')
+            .map(str::parse::<u32>)
+            .collect::<Result<Vec<_>, _>>();
+        if !output.status.success()
+            || !matches!(numbers.as_deref(), Ok([major, minor, _]) if (*major, *minor) >= (1, 97))
+        {
+            return Err(format!(
+                "toolchain_mismatch: Cargo {version} cannot be verified for a private lockfile. \
+                 To avoid creating Cargo.lock in the workspace, use stable Cargo 1.97 or later. \
+                 Clear any CARGO override and follow 'cratelens doctor --help'."
+            ));
+        }
+        command.env("CARGO_RESOLVER_LOCKFILE_PATH", self.0.join("Cargo.lock"));
+        Ok(command)
+    }
+
     pub(super) fn create() -> io::Result<Self> {
         let builder = &mut fs::DirBuilder::new();
         #[cfg(unix)]
@@ -204,7 +236,8 @@ pub(crate) fn validate_selection(root: &Path, selection: &Selection) -> Result<(
         // Cargo resolves inherited and configured profiles. Dry-run these settings against
         // an empty, owned directory, without invoking any build or deleting any file.
         result(run(probe()
-            .args(["clean", "--dry-run", "--locked", "--profile"])
+            .args(["clean", "--dry-run", "--locked", "--color=never"])
+            .arg("--profile")
             .arg(&selection.profile)
             .arg("--target-dir")
             .arg(&target_dir))?)?;
@@ -223,7 +256,10 @@ pub(crate) fn validate_selection(root: &Path, selection: &Selection) -> Result<(
         if !output.status.success()
             && missing_lock_message(&String::from_utf8_lossy(&output.stderr))
         {
-            output = run(tree().env("CARGO_RESOLVER_LOCKFILE_PATH", scratch.0.join("Cargo.lock")))?;
+            let mut retry = scratch
+                .with_private_lock(tree())
+                .map_err(Error::Incomplete)?;
+            output = run(&mut retry)?;
         }
         result(output)?;
     }

@@ -39,7 +39,7 @@ def main():
         instrumented = temp / cli.name
         copy_or_link(cli, instrumented)
         copy_or_link(shim, temp / ("cratelens-driver" + EXE))
-        env.update(CARGO=str(shim), RUSTC=str(native / ("rustc" + EXE)), BOUNDARY_LOG=str(log),
+        env.update(CARGO_TERM_COLOR="always", CARGO=str(shim), RUSTC=str(native / ("rustc" + EXE)), BOUNDARY_LOG=str(log),
                    BOUNDARY_CARGO=str(native / ("cargo" + EXE)), BOUNDARY_DRIVER=str(cli.with_name("cratelens-driver" + EXE)),
                    BOUNDARY_SCRIPT=str(HERE / "stage1_boundary.py"), BOUNDARY_PYTHON=sys.executable,
                    CRATELENS_CACHE_DIR=str(temp / "cache"))
@@ -90,15 +90,49 @@ def main():
         assert "compile_failed" in failed and "external::blocked" not in failed, failed
         assert not (ws / "Cargo.lock").exists()
 
+        # A proxy can select a different Cargo than the one shipped with rustc.
+        # No unlocked retry is safe until the private lockfile path is supported.
+        source.write_text("pub fn chosen() {}\n")
+        policy = ws / "cratelens.toml"
+        original = policy.read_bytes()
+        policy.write_bytes(original + b'[manifest]\nresolved_sources={external="registry+https://example.org"}\n')
+        records(log)
+        old = {**env, "BOUNDARY_CARGO_VERSION": "1.96.0"}
+        for options in ([], ["--features", "switch"]):
+            result = check(instrumented, ws, old, 2, *options)
+            assert result.count("toolchain_mismatch: Cargo 1.96.0") == 1 and "CARGO override" in result, result
+            assert "driver_io_error" not in result, result
+            trace = records(log)
+            assert any(r["role"] == "version" for r in trace), trace
+            assert not any(r["role"] == "private-lock" for r in trace), trace
+            assert not (ws / "Cargo.lock").exists()
+        policy.write_bytes(policy.read_bytes() +
+                           b'[[limits.files]]\npath="absent.rs"\nmax_lines=5\nseverity="error"\n')
+        mixed = check(instrumented, ws, old, 2)
+        assert "driver_io_error" in mixed and "absent.rs" in mixed and "toolchain_mismatch" in mixed, mixed
+        policy.write_bytes(original)
+        unknown = {**env, "BOUNDARY_CARGO_VERSION": "unverified"}
+        check(instrumented, ws, unknown, 2)
+        assert not any(r["role"] == "private-lock" for r in records(log))
+        supported = {**env, "BOUNDARY_CARGO_VERSION": "1.97.0"}
+        check(instrumented, ws, supported, 3, "--features", "missing_feature")
+        records(log)
+        check(instrumented, ws, supported, 0)
+        assert any(r["role"] == "private-lock" for r in records(log))
+        assert not (ws / "Cargo.lock").exists()
+
         # An updated lock must select the new package even when the cache slot survives.
         source.write_text("pub fn chosen() { external::blocked(); }\n")
         command([native / ("cargo" + EXE), "generate-lockfile", "--offline"], ws, env)
-        check(instrumented, ws, env, 1, *flags)
-        records(log)
+        check(instrumented, ws, old, 1, *flags)
+        assert not any(r["role"] in ("version", "private-lock") for r in records(log))
         lockfile = ws / "Cargo.lock"
         before = lockfile.read_bytes()
         dep_manifest = temp / "external/Cargo.toml"
         dep_manifest.write_text(dep_manifest.read_text().replace('version = "0.1.0"', 'version = "0.2.0"'))
+        assert "compile_failed" in check(instrumented, ws, old, 2, *flags)
+        assert lockfile.read_bytes() == before
+        assert not any(r["role"] in ("version", "private-lock") for r in records(log))
         command([native / ("cargo" + EXE), "generate-lockfile", "--offline"], ws, env)
         after = lockfile.read_bytes()
         assert after != before
