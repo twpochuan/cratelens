@@ -116,9 +116,9 @@ impl<'tcx> Collector<'_, 'tcx> {
                 }
             }
         }
-        for (span, targets) in written(self.tcx, def) {
+        for (bound, span, targets) in written(self.tcx, def) {
             for target in targets {
-                self.api_record(id, &source, target, span, kind);
+                self.api_record(bound, &source, target, span, kind);
             }
         }
     }

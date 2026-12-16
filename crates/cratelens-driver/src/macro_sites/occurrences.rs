@@ -311,6 +311,8 @@ impl Expansions {
             enclosing = Some(expn);
         }
         let mut inputs = self.substitutions(tcx, invocation, call?);
+        inputs.repeated_subject();
+        inputs.uncertain.retain(|p| !inputs.direct.contains(p));
         fingerprint(&inputs.direct).hash(hash);
         // An optional argument can only distinguish separate repetitions
         // when some enclosing expansion can select different copies.

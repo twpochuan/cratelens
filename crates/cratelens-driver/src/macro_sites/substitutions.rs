@@ -176,6 +176,39 @@ impl<'tcx> Substitutions<'_, 'tcx> {
         }
         true
     }
+
+    // Repeated parameters and bounds can share the entire type. Only
+    // inspect the receiving parameter or the subject of this predicate.
+    pub(super) fn repeated_subject(&mut self) {
+        let tcx = self.tcx;
+        let mut id = self.call;
+        if !matches!(tcx.hir_node(id), hir::Node::Ty(_) | hir::Node::TraitRef(_)) {
+            return;
+        }
+        let owner = id.owner;
+        for (parent, node) in tcx
+            .hir_parent_iter(id)
+            .take_while(|(p, _)| p.owner == owner)
+        {
+            if let hir::Node::WherePredicate(p) = node
+                && let hir::WherePredicateKind::BoundPredicate(bound) = p.kind
+            {
+                let ty = bound.bounded_ty;
+                if !self.input(self.call, ty.span) {
+                    intravisit::walk_unambig_ty(self, ty);
+                }
+                return;
+            }
+            if parent == owner.into()
+                && let Some(decl) = node.fn_decl()
+                && let Some(index) = decl.inputs.iter().position(|p| p.hir_id == id)
+                && let Some(Some(name)) = tcx.fn_arg_idents(owner.def_id).get(index)
+            {
+                self.input(self.call, name.span);
+            }
+            id = parent;
+        }
+    }
 }
 
 pub(super) fn collect<'a, 'tcx>(
@@ -246,6 +279,5 @@ pub(super) fn collect<'a, 'tcx>(
         }
         _ => unreachable!("unexpected substitution source"),
     }
-    inputs.uncertain.retain(|p| !inputs.direct.contains(p));
     inputs
 }

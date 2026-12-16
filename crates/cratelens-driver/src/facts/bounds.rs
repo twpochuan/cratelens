@@ -5,7 +5,7 @@ use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::ty::{self, Ty, TyCtxt, Upcast};
 use rustc_privacy::DefIdVisitor;
 use rustc_span::Span;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 fn trait_target(tcx: TyCtxt<'_>, id: DefId) -> Option<DefId> {
@@ -16,6 +16,17 @@ fn trait_target(tcx: TyCtxt<'_>, id: DefId) -> Option<DefId> {
         lang.pointee_sized_trait(),
     ];
     (!implicit.contains(&Some(id))).then_some(id)
+}
+
+// The lowered predicates include implicit sizing traits. Keep a
+// positive written bound such as Send + Sized, but never infer one.
+fn positive(bound: &hir::GenericBound<'_>) -> Option<DefId> {
+    if let hir::GenericBound::Trait(poly) = bound
+        && poly.modifiers.polarity == hir::BoundPolarity::Positive
+    {
+        return poly.trait_ref.trait_def_id();
+    }
+    None
 }
 
 // rustc supplies the predicates on Self and its associated types.
@@ -110,6 +121,11 @@ pub(super) fn signature_types<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> HashSet<
                     if !expanded.insert(definition) {
                         continue;
                     }
+                    if let Some(local) = definition.as_local()
+                        && let hir::Node::OpaqueTy(opaque) = tcx.hir_node_by_def_id(local)
+                    {
+                        symbols.extend(opaque.bounds.iter().filter_map(positive));
+                    }
                     let bounds = tcx.explicit_item_bounds(definition).skip_binder();
                     clauses(tcx, bounds.iter().map(|b| b.0), &mut symbols, &mut pending);
                     continue;
@@ -176,7 +192,8 @@ fn collect<'tcx>(
     symbols: &mut HashSet<DefId>,
 ) {
     let Some(tr) = bound.trait_ref() else { return };
-    let Some(id) = tr.trait_def_id() else { return };
+    let Some(id) = positive(bound) else { return };
+    symbols.insert(id);
     let args = tr.path.segments.last().unwrap().args();
     let supplied = arguments(tcx, args, symbols);
     // The supplied types already contribute their symbols. An omitted
@@ -234,11 +251,11 @@ pub(super) fn input_types<'tcx>(
     let mut pending = vec![input];
     // Associated bounds can introduce their own generic parameters with
     // the same index. Match the full synthetic parameter from this function.
-    let mut remaining: HashSet<_> = generics
+    let mut remaining: HashMap<_, _> = generics
         .own_params
         .iter()
         .filter(|p| p.kind.is_synthetic())
-        .map(ty::ParamTy::for_def)
+        .map(|p| (ty::ParamTy::for_def(p), p.def_id.expect_local()))
         .collect();
     #[cfg(not(rustc_100))]
     let predicates = tcx.explicit_predicates_of(def).predicates;
@@ -252,8 +269,13 @@ pub(super) fn input_types<'tcx>(
             let ty::Param(param) = arg.kind() else {
                 continue;
             };
-            if !remaining.remove(param) {
+            let Some(local) = remaining.remove(param) else {
                 continue;
+            };
+            if let Some(generics) = tcx.hir_get_generics(def) {
+                for bound in generics.bounds_for_param(local) {
+                    symbols.extend(bound.bounds.iter().filter_map(positive));
+                }
             }
             let own = predicates.iter().filter_map(|&(clause, _)| {
                 let mut subject = match clause.kind().skip_binder() {
@@ -275,13 +297,17 @@ pub(super) fn input_types<'tcx>(
     symbols
 }
 
-pub(super) fn written<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> Vec<(Span, HashSet<DefId>)> {
+pub(super) fn written<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def: LocalDefId,
+) -> Vec<(hir::HirId, Span, HashSet<DefId>)> {
     let mut result = Vec::new();
     let add = |bounds: hir::GenericBounds<'tcx>, result: &mut Vec<_>| {
         for b in bounds {
+            let Some(tr) = b.trait_ref() else { continue };
             let mut symbols = HashSet::new();
             collect(tcx, b, &mut symbols);
-            result.push((b.span(), symbols));
+            result.push((tr.hir_ref_id, b.span(), symbols));
         }
     };
     if let Some(generics) = tcx.hir_get_generics(def) {
@@ -291,7 +317,11 @@ pub(super) fn written<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> Vec<(Span, Ha
             {
                 if bound.origin == hir::PredicateOrigin::WhereClause {
                     let ty = rustc_hir_analysis::lower_ty(tcx, bound.bounded_ty);
-                    result.push((bound.bounded_ty.span, signature_types(tcx, ty)));
+                    result.push((
+                        bound.bounded_ty.hir_id,
+                        bound.bounded_ty.span,
+                        signature_types(tcx, ty),
+                    ));
                 }
                 add(bound.bounds, &mut result);
             }

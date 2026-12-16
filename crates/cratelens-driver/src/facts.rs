@@ -288,11 +288,16 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         kind: &'static str,
         mut via: Vec<String>,
     ) {
-        let expansion = span.macro_backtrace().find_map(|exp| exp.macro_def_id);
+        let site = crate::macro_sites::occurrence_site(self.tcx, id, kind, span, &self.parameters);
+        // The public position can outlive a change of type macro.
+        let at = match kind {
+            "api" | "api_hidden" => site,
+            _ => span,
+        };
+        let expansion = at.macro_backtrace().find_map(|exp| exp.macro_def_id);
         let origin =
             expansion.map_or_else(|| "source".to_owned(), |def| definition_path(self.tcx, def));
         let origin_key = expansion.map_or(Identity::Plain, |def| self.names.evidence(def, &origin));
-        let site = crate::macro_sites::occurrence_site(self.tcx, id, kind, span, &self.parameters);
         let Some(location) = source_site(span) else {
             return;
         };

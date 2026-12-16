@@ -106,6 +106,13 @@ fn enclosing_body(tcx: TyCtxt<'_>, span: Span) -> Option<HirId> {
     })
 }
 
+// Rust lowers T::Item as a type-relative path. Preserve its existing
+// evidence kind while locating it like <T as Trait>::Item.
+fn type_reference(tcx: TyCtxt<'_>, id: HirId, kind: &str) -> bool {
+    matches!(kind, "type" | "trait")
+        || (kind == "value" && matches!(tcx.hir_node(id), hir::Node::Ty(_)))
+}
+
 // Keep the identifier span for display and waiver keys. A name supplied
 // by the caller can belong to several distinct references in the template.
 pub(crate) fn occurrence_site(
@@ -116,10 +123,18 @@ pub(crate) fn occurrence_site(
     parameters: &HashMap<HirId, Option<Span>>,
 ) -> Span {
     let exposure = matches!(kind, "api" | "api_hidden" | "usage_signature");
-    if exposure && let Some(Some(input)) = parameters.get(&id) {
-        return *input;
+    if exposure {
+        if let Some(Some(input)) = parameters.get(&id) {
+            return *input;
+        }
+        // A type macro can have different definitions at one public
+        // position. Find its call within the surrounding declaration.
+        let owner = tcx.hir_span_with_body(id.owner.into());
+        if let Some(slot) = span.find_ancestor_inside_same_ctxt(owner) {
+            return slot;
+        }
     }
-    if exposure || matches!(kind, "type" | "trait") {
+    if exposure || type_reference(tcx, id, kind) {
         // An interpolated type can retain the caller's hygiene. Find
         // the nearest parameter, bound or item that supplied the type.
         for node in std::iter::once(id)
@@ -130,6 +145,7 @@ pub(crate) fn occurrence_site(
                 .get(&node)
                 .copied()
                 .flatten()
+                .filter(|p| p.from_expansion())
                 .unwrap_or_else(|| tcx.hir_span_with_body(node));
             // Type macros can provide the argument through another call.
             // A shared caller alone does not identify the receiving slot.
@@ -201,7 +217,7 @@ pub(crate) fn template(
     let map = tcx.sess.source_map();
     // Direct references inside a function pointer retain their own
     // parameter sites. The public signature still counts the outer slot.
-    if matches!(kind, "type" | "trait") {
+    if type_reference(tcx, id, kind) {
         if let Some(input) = sites.pointer_input(tcx, id) {
             hash_site(tcx, paths, input, &mut hash);
         }

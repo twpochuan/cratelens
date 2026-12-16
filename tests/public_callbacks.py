@@ -12,6 +12,7 @@ def verify(ws, cli, check):
     private_bounds(ws / "private", check)
     fixed_output(ws / "fixed", check)
     direct_inputs(ws / "direct", cli, check)
+    written_positions(ws / "positions", cli, check)
     code = library(ws, "demo")
     caller = library(ws, "client", '[dependencies]\ndemo={path="../demo"}\n')
     root = code.parents[1]
@@ -297,9 +298,9 @@ def direct_inputs(ws, cli, check):
     source = library(ws, "demo")
     root = source.parents[1]
     policy = root / "cratelens.toml"
-    policy.write_text('version=1\n[[rules.public_api_forbid]]\nid="api"\ncrate="demo"\n'
-                      'forbid_types=["demo::Input"]\ninclude_doc_hidden=true\n'
-                      '[[rules.forbid]]\nid="direct"\nfrom="demo::**"\nto=["demo::Input"]\n')
+    public = ('version=1\n[[rules.public_api_forbid]]\nid="api"\ncrate="demo"\n'
+              'forbid_types=["demo::Input"]\ninclude_doc_hidden=true\n')
+    policy.write_text(public + '[[rules.forbid]]\nid="direct"\nfrom="demo::**"\nto=["demo::Input"]\n')
     initial = """pub struct Input;
 pub trait Tag<T> {}
 macro_rules! declare { ($t:ty) => {
@@ -316,15 +317,22 @@ macro_rules! single { ($t:ty) => { pub fn shared(_: $t) {} } }
 macro_rules! choice { () => {Input} }
 single!(choice!());
 pub fn direct(_: choice!()) {}
+pub type Alias = choice!();
+pub struct Data<T=choice!()>(T);
+pub struct Container { pub field: choice!() }
+pub trait Service { fn get() -> choice!(); }
+macro_rules! callback { ($t:ty) => {fn($t)} }
+pub fn inner(_: callback!(Input)) {}
 """
     source.write_text(initial)
     policy.write_text(reviewed(subprocess.check_output([cli, "init"], cwd=root).decode()))
     before = check(root, 0, "--strict-waivers")
-    assert len(before["waiver_counts"]) == 16
+    names = "Callback read same Wrapper bounded send shared direct Alias Data field get inner".split()
+    assert len(before["waiver_counts"]) == 2 * len(names)
     baseline = root / "baseline.json"
     baseline.write_text(json.dumps(before))
     # Two producers still create two direct references, even though the
-    # surrounding public parameter is shared by both compilation units.
+    # surrounding public position is shared by both compilation units.
     choice = "macro_rules! choice { () => {Input} }"
     split = f"#[cfg(test)] {choice}\n#[cfg(not(test))] {choice}"
     for inputs in ["$t, $t", "#[cfg(test)] $t, #[cfg(not(test))] $t"]:
@@ -332,6 +340,7 @@ pub fn direct(_: choice!()) {}
         source.write_text(initial.replace(choice, split)
                           .replace("send(_: $t)", f"send({params})")
                           .replace("fn($t", f"fn({inputs}", 2)
+                          .replace("{fn($t)}", "{fn(" + inputs + ")}")
                           .replace("same(_: fn($t)", "same(_: fn(#[cfg(test)] u8, $t)")
                           .replace("T=$t", "#[cfg(test)] T=$t, #[cfg(not(test))] T=$t")
                           .replace("T:Tag<$t>", "#[cfg(test)] T:Tag<$t>, #[cfg(not(test))] T:Tag<$t>"))
@@ -341,6 +350,100 @@ pub fn direct(_: choice!()) {}
         expected = {(rule, name): (2, 1, 1) if name in ("bounded", "Wrapper", "send") or
                     (rule == "direct" and name != "same") else (1, 1, 0)
                     for rule in ["api", "direct"]
-                    for name in ["Callback", "read", "same", "Wrapper", "bounded", "send", "shared", "direct"]}
+                    for name in names}
+        # A direct reference in a field belongs to its enclosing struct.
+        expected["direct", "Container"] = expected.pop(("direct", "field"))
         assert len(after["waiver_counts"]) == len(counts) and counts == expected, counts
-        assert len(after["comparison"]["counts"]) == 10
+        assert len(after["comparison"]["counts"]) == sum(c[2] for c in expected.values())
+
+    # A conditional producer must not inflate the draft for one return.
+    # Otherwise a later input can incorrectly spend the extra allowance.
+    result = "pub struct Input;\n" + split + "\npub fn make() -> choice!() { panic!() }"
+    source.write_text(result)
+    policy.write_text(public)
+    policy.write_text(reviewed(subprocess.check_output([cli, "init"], cwd=root).decode()))
+    prior = check(root, 0, "--strict-waivers")
+    grant, = prior["waiver_counts"]
+    assert grant["observed"] == grant["allowed"] == 1, grant
+    baseline.write_text(json.dumps(prior))
+    source.write_text(result.replace(split, choice).replace("make()", "make(_: choice!())"))
+    added = check(root, 1, "--strict-waivers", "--base", baseline)
+    grant, = added["waiver_counts"]
+    assert (grant["observed"], grant["allowed"], grant["open"]) == (2, 1, 1), grant
+    assert len(added["comparison"]["counts"]) == 1
+
+
+def written_positions(ws, cli, check):
+    """Count the actual slot and keep direct projections on their original keys."""
+    source = library(ws, "demo")
+    root = source.parents[1]
+    policy = root / "cratelens.toml"
+    policy.write_text('version=1\n[[rules.public_api_forbid]]\nid="api"\ncrate="demo"\n'
+                      'forbid_types=["demo::Input","demo::Row"]\ninclude_doc_hidden=true\n'
+                      '[[rules.forbid]]\nid="deny"\nfrom="demo::**"\nto=["demo::Has::Item","demo::Row"]\n'
+                      '[[rules.gateway]]\nid="gate"\ntargets=["demo::Has::Item","demo::Row"]\nonly_from=[]\n')
+    initial = """pub struct Input;
+mod a { macro_rules! pick { () => {crate::Input} } pub(crate) use pick; }
+mod b { macro_rules! pick { () => {crate::Input} } pub(crate) use pick; }
+#[cfg(test)] use a::pick;
+#[cfg(not(test))] use b::pick;
+pub fn slot(_: pick!()) {}
+pub trait Has { type Item; }
+impl Has for () { type Item=u8; }
+macro_rules! declare { ($name:ident, $t:ty) => { pub fn $name<T:Has>(_: $t) {} } }
+declare!(relative, T::Item);
+declare!(qualified, <T as Has>::Item);
+pub trait Tag<T> {}
+impl Tag<Input> for () {}
+macro_rules! bounds { ($t:ty; $($pred:meta => $p:ident),*) => {
+    pub fn bounded<$(#[cfg($pred)] $p: Tag<$t>,)*>() {}
+    pub fn predicate<$($p,)*>() where $($p: Tag<$t>,)* {}
+} }
+bounds!(Input; all()=>A);
+pub struct Row;
+macro_rules! slots { ($t:ty; $($c:meta => $name:ident),*) => {
+    pub fn accept($(#[cfg($c)] $name:$t),*) {}
+    pub trait Service { fn send($(#[cfg($c)] $name:$t),*); }
+} }
+slots!(Row; all()=>_old);
+"""
+    source.write_text(initial)
+    policy.write_text(reviewed(subprocess.check_output([cli, "init"], cwd=root).decode()))
+    prior = check(root, 0, "--strict-waivers")
+    baseline = root / "baseline.json"
+    baseline.write_text(json.dumps(prior))
+    # Renaming or moving a single parameter past an unrelated sibling
+    # preserves the allowance. Two separate sites can share a name.
+    source.write_text(initial.replace("_old", "_new")
+                      .replace("accept($(", "accept(#[cfg(test)] _: u8, $("))
+    assert not check(root, 0, "--strict-waivers")["findings"]
+    source.write_text(initial.replace("_: pick!()", "_: a::pick!(), _: b::pick!()")
+                      .replace("_: $t", "#[cfg(test)] _: $t, #[cfg(not(test))] _: $t")
+                      .replace("all()=>_old", "test=>_same, not(test)=>_same")
+                      .replace("all()=>A", "test=>A, not(test)=>B"))
+    changed = check(root, 1, "--strict-waivers", "--base", baseline)
+    expected = {("api", name, "api") for name in ("slot", "bounded", "predicate")}
+    for rule in ("deny", "gate"):
+        expected.update({(rule, "relative", "value"), (rule, "qualified", "type")})
+    expected.update((rule, name, "api" if rule == "api" else "type")
+                    for name in ("accept", "send") for rule in ("api", "deny", "gate"))
+    size = len(expected)
+    for row in changed["waiver_counts"]:
+        key = row["key"]
+        name = key["source"].split("::")[-1]
+        expected.remove((row["rule"], name, key["kind"]))
+        assert (row["observed"], row["allowed"], row["open"]) == (2, 1, 1), row
+        if name == "slot":
+            assert key["origin"] == "source", row
+    assert not expected and len(changed["comparison"]["counts"]) == size, expected
+    # Explicit sizing bounds and implicit compiler defaults are distinct.
+    policy.write_text('version=1\n[[rules.public_api_forbid]]\nid="api"\ncrate="demo"\n'
+                      'forbid_types=["core::marker::Sized"]\ninclude_doc_hidden=true\n')
+    source.write_text("""pub fn written<T:Sized>() {}
+pub fn input(_: impl Sized) {}
+pub fn result() -> impl Sized {}
+pub fn implicit<T>(_: impl Send) -> impl Send {}
+pub fn relaxed<T: ?Sized>(_: &T) {}
+""")
+    assert sorted(f["paths"]["source"] for f in check(root, 1)["findings"]) == [
+        "demo::input", "demo::result", "demo::written"]
