@@ -3,6 +3,7 @@
 import json
 import tomllib
 import conditional_counts
+from macro_groups import Case, check_group
 from review_waivers import reviewed
 
 
@@ -276,42 +277,33 @@ pub fn check() { batch!(any() => empty,0; INPUT); }
                          '{ struct S { x: (), ' + gate + ' y: () } let _ = S { x: (), ' +
                          gate + ' y: send!($v, $w) }; }')
     computed = "pub fn send(_: u8) {}" + arm.replace("send!($v, $w)", "send($v + dbg!($v))")
-    for fixture, initial, changed, count in [
-        (computed, "any() => 1,4", "test => 1,4; not(test) => 2,5", 1),
-        (arm, "any() => 1,4", "test => 1,4; not(test) => 2,5", 1),
-        (field, "any() => 1,4", "test => 1,4; not(test) => 2,5", 1),
-        (outer, "prod => 1,4", "prod => 1,4; test => 2,5", 1),
-        (selected, "prod => 1,4", "prod => 1,4; test => 2,5", 1),
-        (selected.replace("#[$skip]", "#[cfg_attr(all(), $skip)]"),
+    cases = {}
+    for name, fixture, initial, changed, count in [
+        ("computed", computed, "any() => 1,4", "test => 1,4; not(test) => 2,5", 1),
+        ("arm", arm, "any() => 1,4", "test => 1,4; not(test) => 2,5", 1),
+        ("field", field, "any() => 1,4", "test => 1,4; not(test) => 2,5", 1),
+        ("outer", outer, "prod => 1,4", "prod => 1,4; test => 2,5", 1),
+        ("selected", selected, "prod => 1,4", "prod => 1,4; test => 2,5", 1),
+        ("nested", selected.replace("#[$skip]", "#[cfg_attr(all(), $skip)]"),
          "prod => 1,4", "prod => 1,4; test => 2,5", 1),
-        (relay + selected.replace("infra::write($n)", "relay!($n)"),
+        ("relay", relay + selected.replace("infra::write($n)", "relay!($n)"),
          "prod => 1,4", "prod => 1,4; test => 2,5", 1),
-        (switched, "prod => 1,1", "prod => 1,4", 1),
-        (expr.replace('#[cfg_attr($skip, cfg(feature = "extra"))] send!', '#[$skip] send!'),
+        ("switched", switched, "prod => 1,1", "prod => 1,4", 1),
+        ("supplied", expr.replace('#[cfg_attr($skip, cfg(feature = "extra"))] send!', '#[$skip] send!'),
          "cfg(all()) => 1,4", "cfg(test) => 1,4; cfg(not(test)) => 2,5", 1),
-        (expr.replace('#[cfg_attr($skip, cfg(feature = "extra"))] send!', '#[cfg_attr(all(), $skip)] send!'),
+        ("attribute", expr.replace('#[cfg_attr($skip, cfg(feature = "extra"))] send!', '#[cfg_attr(all(), $skip)] send!'),
          "cfg(all()) => 1,4", "cfg(test) => 1,4; cfg(not(test)) => 2,5", 1),
-        (expr.replace("send!($v, $w)", "(send!($v, $w))"),
+        ("paren", expr.replace("send!($v, $w)", "(send!($v, $w))"),
          "any() => 1,4", "test => 1,4; not(test) => 2,5", 1),
-        (code, "any() => 1,4", "test => 1,4; not(test) => 2,5", 1),
-        (code.replace('cfg(feature = "extra")', 'cfg_attr(all(), cfg(feature = "extra"))'),
+        ("plain", code, "any() => 1,4", "test => 1,4; not(test) => 2,5", 1),
+        ("inner", code.replace('cfg(feature = "extra")', 'cfg_attr(all(), cfg(feature = "extra"))'),
          "any() => 1,4", "test => 1,4; not(test) => 2,5", 1),
-        (mixed, "any() => emit,1", "test => emit,1; not(test) => emit,2", 2),
+        ("mixed", mixed, "any() => emit,1", "test => emit,1; not(test) => emit,2", 2),
     ]:
-        config.write_text(policy, encoding="utf-8")
         start = transparent if fixture == switched else fixture
-        source.write_text(start.replace("INPUT", initial), encoding="utf-8")
-        draft = reviewed(run([cli, "init"], ws))
-        assert [w["count"] for w in tomllib.loads(draft)["waivers"]] == [count, count]
-        config.write_text(draft, encoding="utf-8")
-        run([cli, "check", "--strict-waivers"], ws)
-        source.write_text(fixture.replace("INPUT", changed), encoding="utf-8")
-        report = json.loads(run([cli, "check", "--strict-waivers", "--format", "json"], ws, 2))
-        assert report["verdict"] == "INCOMPLETE"
-        assert [row["observed"] for row in report["waiver_counts"]] == [count, count]
-        assert all(g["code"] == "driver_io_error" and "conditional macro" in g["detail"] and "src/lib.rs:" in
-                   g["detail"] for g in report["coverage"]["gaps"]), report
-        assert not run([cli, "init"], ws, 2)
+        category = "fn" if name == "computed" else "macro"
+        cases[name] = Case(start.replace("INPUT", initial), fixture.replace("INPUT", changed), category, count)
+    check_group(ws, cli, run, cases, "send")
 
     # The initializer of a surviving local can still identify the outer call.
     body = expr.replace("send!($v, $w)", "let _ = send!($v, $w)")

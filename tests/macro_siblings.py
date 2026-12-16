@@ -1,5 +1,7 @@
 """Test repeated sites selected by a rule across different builds."""
 
+from macro_groups import Case, check_group
+
 
 def repeated_blocks(accept, verify):
     # Both the inner and outer positions separately look like {0, 1}
@@ -18,9 +20,8 @@ pub mod calls {
 }
 """
     steady = blocks.replace("ROWS", "1:z=>z,a=>a;2:z=>z,a=>a")
-    accept(steady, ["infra::z"])
     expected = {"call": (2, 2, 0), "import": (4, 4, 0)}
-    verify(steady, 0, expected)
+    accept(steady, ["infra::z"], expected)
     verify(blocks.replace("ROWS", "1:z=>a,a=>z;2:a=>z,z=>a"), 2, expected)
 
     # A removable block around the caller input can leave multiple
@@ -123,8 +124,7 @@ pub mod calls {
     pub fn run() { batch!(crate::infra::write(); a,b); }
 }
 """
-    accept(optional, ["infra::write"])
-    verify(optional, 0, {"call": (2, 2, 0)})
+    accept(optional, ["infra::write"], {"call": (2, 2, 0)})
     spare = optional.replace("let _ = crate::infra::$x", "use crate::infra::$x as spare")
     verify(spare, 0, {"call": (2, 2, 0)})
     verify(optional.replace("a,b);", "a,b,a);"), 1, {"call": (3, 2, 1)})
@@ -167,8 +167,7 @@ pub mod calls {
         program = pairs.replace("SPARE", spare).replace("ROWS", "ROWS" + suffix)
         program = program.replace("})+ }} }", "})+ " + extra + " }} }")
         stable = program.replace("ROWS", "First=>First,Other;Other=>Other,Other")
-        accept(stable, ["calls::First::write"])
-        verify(stable, 0, {"method": (n, n, 0)})
+        accept(stable, ["calls::First::write"], {"method": (n, n, 0)})
         verify(program.replace("ROWS", "First=>Other,Other;Other=>First,Other"), 2, {"method": (n, n, 0)})
         verify(program.replace("ROWS", "First=>First,Other;First=>First,Other"), 1, {"method": (n + 2, n, 2)})
 
@@ -177,11 +176,7 @@ pub mod calls {
     forwarded_pair(accept, verify)
 
 
-def direct_lists(accept, verify):
-    # Both positions exist in each build. The rule selects a different
-    # position in each one. Keep the same grant for every list shape.
-    program = """pub mod calls {
-    pub struct First;
+LIST = """    pub struct First;
     pub struct Other;
     impl First { pub fn write() {} }
     impl Other { pub fn write() {} }
@@ -189,36 +184,47 @@ def direct_lists(accept, verify):
     macro_rules! batch { ($($v:ident => $l:ty,$r:ty);+) => {{
         LIST
     }} }
-    pub fn run(a:bool,b:bool) { batch!(ROWS); }
-}
 """
-    body = "{ #[cfg(test)] type X=$l; #[cfg(not(test))] type X=$r; X::write(); }"
-    fixed = "a=>First,First;b=>Other,Other"
-    swap = "a=>First,Other;b=>Other,First"
-    both = "a=>First,First;b=>First,First"
-    one = {"call": (1, 1, 0)}
-    baseline = program.replace("LIST", "$(if $v BODY)+").replace("BODY", body)
-    accept(baseline.replace("ROWS", fixed), ["calls::First::write"])
-    verify(baseline.replace("ROWS", both), 1, {"call": (2, 1, 1)})
-    for form in [
-        "$(if $v BODY)+", "$(if true BODY)+", "$(let _=BODY;)+",
-        "$(for _ in 0..1 BODY;)+",
-        "let _=[$(BODY),+];", "let _=($(BODY),+);", "pair($(BODY),+);",
-        "struct Row { a:(), b:() } let _=Row { $($v:BODY),+ };",
-        "match () { $(_ if $v => BODY,)+ _=>{} }",
-    ]:
-        code = program.replace("LIST", form.replace("BODY", body))
-        verify(code.replace("ROWS", fixed), 0, one)
-        verify(code.replace("ROWS", swap), 2, one)
+BODY = "{ #[cfg(test)] type X=$l; #[cfg(not(test))] type X=$r; X::write(); }"
+FIXED = "a=>First,First;b=>Other,Other"
+SWAP = "a=>First,Other;b=>Other,First"
+BOTH = "a=>First,First;b=>First,First"
 
-    # The last loop can be the block's tail expression.
-    loops = program.replace("LIST", "$(for _ in 0..1 BODY)+").replace("BODY", body)
-    verify(loops.replace("ROWS", swap), 2, one)
-    verify(loops.replace("ROWS", both), 1, {"call": (2, 1, 1)})
+
+def list_cases(ws, cli, run):
+    # Keep each list shape independently identifiable in the same build.
+    cases = {}
+    both = {}
+    for name, form in [
+        ("loops", "$(for _ in 0..1 BODY;)+"),
+        ("branch", "$(if $v BODY)+"),
+        ("constant", "$(if true BODY)+"),
+        ("locals", "$(let _=BODY;)+"),
+        ("array", "let _=[$(BODY),+];"),
+        ("tuple", "let _=($(BODY),+);"),
+        ("arguments", "pair($(BODY),+);"),
+        ("fields", "struct Row { a:(), b:() } let _=Row { $($v:BODY),+ };"),
+        ("arms", "match () { $(_ if $v => BODY,)+ _=>{} }"),
+    ]:
+        code = LIST.replace("LIST", form.replace("BODY", BODY))
+        code += "    pub fn check(a:bool,b:bool) { batch!(ROWS); }"
+        cases[name] = Case(code.replace("ROWS", FIXED), code.replace("ROWS", SWAP), "method")
+        both[name] = code.replace("ROWS", BOTH)
+    check_group(ws, cli, run, cases, "First::write", both)
+
+
+def direct_lists(accept, verify):
+    program = "pub mod calls {\n" + LIST + "    pub fn run(a:bool,b:bool) { batch!(ROWS); }\n}\n"
+    one = {"call": (1, 1, 0)}
+    # Keep an isolated case where the last loop is a tail expression.
+    loops = program.replace("LIST", "$(for _ in 0..1 BODY)+").replace("BODY", BODY)
+    accept(loops.replace("ROWS", FIXED), ["calls::First::write"], one)
+    verify(loops.replace("ROWS", SWAP), 2, one)
+    verify(loops.replace("ROWS", BOTH), 1, {"call": (2, 1, 1)})
 
     # A gate belongs to the let statement, not its initializer.
     mixed = program.replace("$v:ident", "$g:meta").replace("LIST", "$(#[$g] let _=BODY;)+")
-    mixed = mixed.replace("BODY", body)
+    mixed = mixed.replace("BODY", BODY)
     middle = ";cfg(test)=>Other,Other;"
     for code in (mixed, mixed.replace("let _=", "for _ in 0..1 ")):
         verify(code.replace("ROWS", "allow(unused)=>First,Other" + middle + "allow(unused)=>Other,First"), 2, one)
@@ -233,25 +239,24 @@ pub mod calls {
     pub fn run() { let _ = wrap!(First::write()); }
 }
 """
-    accept(wrapper, ["calls::First::write"])
-    verify(wrapper, 0, one)
+    accept(wrapper, ["calls::First::write"], one)
 
     # Each expansion of one! has its own context. Its condition can
     # still identify the input of the enclosing repetition.
     inner = """macro_rules! one { ($v:expr, $l:ty, $r:ty) => {{ if $v BODY }} }
     """
     wrapped = program.replace("macro_rules! batch", inner + "macro_rules! batch")
-    wrapped = wrapped.replace("BODY", body).replace("LIST", "$(one!($v,$l,$r);)+")
-    accept(wrapped.replace("ROWS", fixed), ["calls::First::write"])
-    verify(wrapped.replace("ROWS", swap), 2, one)
-    verify(wrapped.replace("ROWS", both), 1, {"call": (2, 1, 1)})
+    wrapped = wrapped.replace("BODY", BODY).replace("LIST", "$(one!($v,$l,$r);)+")
+    accept(wrapped.replace("ROWS", FIXED), ["calls::First::write"])
+    verify(wrapped.replace("ROWS", SWAP), 2, one)
+    verify(wrapped.replace("ROWS", BOTH), 1, {"call": (2, 1, 1)})
 
     caller = wrapped.replace("one { (", "one { ($e:expr,").replace("X::write();", "$e;")
     caller = caller.replace("batch { (", "batch { ($e:expr;").replace("one!($v", "one!($e,$v")
     caller = caller.replace("batch!(ROWS)", "batch!(X::write();ROWS)")
-    accept(caller.replace("ROWS", fixed), ["calls::First::write"])
-    verify(caller.replace("ROWS", swap), 2, one)
-    verify(caller.replace("ROWS", both), 1, {"call": (2, 1, 1)})
+    accept(caller.replace("ROWS", FIXED), ["calls::First::write"])
+    verify(caller.replace("ROWS", SWAP), 2, one)
+    verify(caller.replace("ROWS", BOTH), 1, {"call": (2, 1, 1)})
 
     # Two alternate definitions of wrap! cannot hide a change to the
     # input selected by the outer if. Reuse the caller's accepted grant.
@@ -275,9 +280,9 @@ pub mod calls {
     pub fn run(a:bool,b:bool,s:bool) { batch!(s,X::write();ROWS); }
 }
 """
-    verify(outer.replace("ROWS", fixed), 0, one)
-    verify(outer.replace("ROWS", swap), 2, one)
-    verify(outer.replace("ROWS", both), 1, {"call": (2, 1, 1)})
+    verify(outer.replace("ROWS", FIXED), 0, one)
+    verify(outer.replace("ROWS", SWAP), 2, one)
+    verify(outer.replace("ROWS", BOTH), 1, {"call": (2, 1, 1)})
     nested_pairs(accept, verify)
 
     # A wrapper can change its condition around one unchanged call.
@@ -291,12 +296,10 @@ pub mod calls {
     pub fn run(a:bool,b:bool) { batch!(First::write(); a=>b); }
 }
 """
-    accept(forwarded, ["calls::First::write"])
-    verify(forwarded, 0, one)
+    accept(forwarded, ["calls::First::write"], one)
     twice = forwarded.replace("a=>b", "a=>b,b=>a")
     verify(twice, 1, {"call": (2, 1, 1)})
-    accept(twice, ["calls::First::write"])
-    verify(twice, 0, {"call": (2, 2, 0)})
+    accept(twice, ["calls::First::write"], {"call": (2, 2, 0)})
 
 
 def sparse_guards(accept, verify):

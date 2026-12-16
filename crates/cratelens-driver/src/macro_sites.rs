@@ -4,6 +4,7 @@ mod siblings;
 mod substitutions;
 mod templates;
 
+use crate::conditional as tag;
 use crate::workspace_paths::WorkspacePaths;
 pub(crate) use occurrences::Expansions;
 use rustc_ast::attr::data_structures::CfgEntry;
@@ -265,17 +266,17 @@ pub(crate) fn template(
     }
     let mut conditional = Vec::new();
     if !branches.is_empty() {
-        conditional.push(((8, 0), fingerprint(&branches)));
+        conditional.push(((tag::SELECTED_BRANCH, 0), fingerprint(&branches)));
     }
     // Separate condition totals can hide a swap of their inputs.
     if ordinary.len() > 1 {
-        conditional.push(((10, path.finish()), inputs.finish()));
+        conditional.push(((tag::BRANCH_PATH, path.finish()), inputs.finish()));
     }
     for (site, values) in ordinary {
-        conditional.push(((9, site), values.finish()));
+        conditional.push(((tag::ORDINARY_BRANCH, site), values.finish()));
     }
     if let Some(positions) = positions {
-        conditional.push(((7, 0), positions.finish()));
+        conditional.push(((tag::SIBLING_POSITION, 0), positions.finish()));
     }
     let Some(template_span) = template else {
         return Identity {
@@ -308,17 +309,10 @@ pub(crate) fn template(
     let mut guards = BTreeSet::new();
     let mut nested_guards = BTreeSet::new();
     let mut emitted = BTreeSet::new();
-    // Equal predicates can come from different arguments of a repetition.
-    // Compare their sources without treating each observation as another call.
     let predicate = |paths: &mut WorkspacePaths, cfg: &CfgEntry, attr: Span| {
         let mut witness = DefaultHasher::new();
         hash_site(tcx, paths, attr, &mut witness);
-        cfg.to_string().hash(&mut witness);
-        conditions::predicate_sources(cfg, &mut |input| {
-            if span.contains(input) {
-                (input.lo() - span.lo()).hash(&mut witness);
-            }
-        });
+        conditions::hash_predicate(cfg, span, &mut witness);
         witness.finish()
     };
     for node in std::iter::once(id).chain(tcx.hir_parent_id_iter(id)) {
@@ -385,20 +379,24 @@ pub(crate) fn template(
     let instance = hash.finish();
     // A condition can survive even when cfg_attr did not emit a cfg.
     // Conflicting predicates disprove a match without granting a new site.
-    for (kind, values) in [(4, &guards), (5, &nested_guards), (0, &emitted)] {
+    for (kind, values) in [
+        (tag::PREDICATE, &guards),
+        (tag::NESTED_PREDICATE, &nested_guards),
+        (tag::EMITTED_CFG, &emitted),
+    ] {
         if !values.is_empty() {
             conditional.push(((kind, 0), fingerprint(values)));
         }
     }
     let emitter = projection.map_or(output, |(inputs, enclosing)| {
-        conditional.push(((1, 0), inputs));
+        conditional.push(((tag::PROJECTION, 0), inputs));
         enclosing
     });
     let direct = (instance != template).then_some(instance);
     if let Some(expn) = emitter
         && let Some(inputs) = sites.conditional.get(&expn)
     {
-        conditional.push(((2, 0), fingerprint(inputs)));
+        conditional.push(((tag::NESTED_EXPANSION, 0), fingerprint(inputs)));
     }
     let forwarded = emitter
         .filter(|_| direct.is_some())

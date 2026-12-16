@@ -1,4 +1,4 @@
-use crate::judge::{Conditional, Identity, Reference};
+use crate::judge::{Conditional, FORWARDED_PATH, Identity, RESOLVED_SUBSTITUTION, Reference};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
@@ -100,7 +100,7 @@ pub(super) fn reconcile(
                     if routes[&instance].contains(&path) {
                         true
                     } else {
-                        evidence.push(((3, path), value));
+                        evidence.push(((FORWARDED_PATH, path), value));
                         false
                     }
                 });
@@ -109,7 +109,7 @@ pub(super) fn reconcile(
                 if mixed {
                     // An unmatched sibling needs the shared count. A rule
                     // selecting only resolved copies can still compare them.
-                    evidence.push(((6, 0), hash.finish()));
+                    evidence.push(((RESOLVED_SUBSTITUTION, 0), hash.finish()));
                 } else {
                     r.occurrence.0 = hash.finish();
                 }

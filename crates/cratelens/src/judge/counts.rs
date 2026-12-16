@@ -1,6 +1,11 @@
+use crate::conditional as tag;
 use crate::report::{EvidenceKey, Finding, Location};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+
+// These inputs are derived locally from the driver's observations.
+pub(crate) const FORWARDED_PATH: u8 = 3;
+pub(crate) const RESOLVED_SUBSTITUTION: u8 = 6;
 
 // Store only observations that can disprove a match. The ordinal is
 // private to one Cargo scan and never participates in an allowance.
@@ -9,11 +14,6 @@ pub(crate) struct Conditional {
     pub unit: usize,
     pub label: Rc<str>,
     pub unresolved: bool,
-    // Private evidence kinds: emitted cfg (0), projection (1), nested
-    // expansion (2), forwarded path (3), outer and nested predicates
-    // (4, 5), resolved substitution (6), stable sibling position (7)
-    // and branch inputs at selected (8) or matching ordinary sites
-    // (9 individually and 10 for the complete nested path).
     pub inputs: Vec<((u8, u64), u64)>,
 }
 
@@ -122,7 +122,21 @@ fn sparse_conflict(
     if units.len() < 2 {
         return false;
     }
-    let scalar = |kind| matches!(kind, 0..=2 | 4..=8 | 10);
+    // Only tags with at most one path per copy can anchor every other input.
+    let scalar = |kind| {
+        matches!(
+            kind,
+            tag::EMITTED_CFG
+                | tag::PROJECTION
+                | tag::NESTED_EXPANSION
+                | tag::PREDICATE
+                | tag::NESTED_PREDICATE
+                | RESOLVED_SUBSTITUTION
+                | tag::SIBLING_POSITION
+                | tag::SELECTED_BRANCH
+                | tag::BRANCH_PATH
+        )
+    };
     let mut present = BTreeMap::new();
     let mut pair_paths = true;
     for (unit, copies) in units {
@@ -131,8 +145,8 @@ fn sparse_conflict(
             for &(key, _) in &copy.inputs {
                 if !common.contains(&key) {
                     present.entry(key).or_insert_with(Vec::new).push((*unit, i));
-                    branches += usize::from(key.0 == 9);
-                    paths += usize::from(key.0 == 3);
+                    branches += usize::from(key.0 == tag::ORDINARY_BRANCH);
+                    paths += usize::from(key.0 == FORWARDED_PATH);
                 }
             }
             pair_paths &= branches <= 1 || paths <= 1;
@@ -144,12 +158,13 @@ fn sparse_conflict(
     let mut columns = BTreeMap::new();
     let mut comparable = BTreeSet::new();
     for (key, seen) in present {
-        if key.0 == 9 && seen.windows(2).any(|w| w[0].0 != w[1].0) {
+        if key.0 == tag::ORDINARY_BRANCH && seen.windows(2).any(|w| w[0].0 != w[1].0) {
             comparable.insert(key);
         }
         let id = groups.len();
         columns.insert(key, *groups.entry(seen).or_insert(id));
     }
+    let complete_branches = groups.len();
     let mut rows = BTreeMap::<_, Counts<_>>::new();
     let mut sparse = BTreeMap::<_, Counts<u64>>::new();
     for copies in units.values() {
@@ -163,15 +178,17 @@ fn sparse_conflict(
             let (mut branches, anchors): (Vec<_>, Vec<_>) = copy
                 .inputs
                 .iter()
-                .filter(|(key, _)| (scalar(key.0) || key.0 == 9) && columns.contains_key(key))
+                .filter(|(key, _)| {
+                    (scalar(key.0) || key.0 == tag::ORDINARY_BRANCH) && columns.contains_key(key)
+                })
                 .copied()
-                .partition(|(key, _)| key.0 == 9);
+                .partition(|(key, _)| key.0 == tag::ORDINARY_BRANCH);
             for &(key, value) in &copy.inputs {
                 let Some(&group) = columns.get(&key) else {
                     continue;
                 };
                 row.entry(group).or_insert_with(Vec::new).push((key, value));
-                let peers = if scalar(key.0) || (key.0 == 3 && pair_paths) {
+                let peers = if scalar(key.0) || (key.0 == FORWARDED_PATH && pair_paths) {
                     &branches[..]
                 } else {
                     &[]
@@ -191,7 +208,7 @@ fn sparse_conflict(
             if comparable.len() > 1 {
                 branches.retain(|(key, _)| comparable.contains(key));
                 if branches.len() == comparable.len() {
-                    row.insert(groups.len(), branches);
+                    row.insert(complete_branches, branches);
                 }
             }
             for (group, mut values) in row {
@@ -276,169 +293,5 @@ impl<T: Ord> Counts<T> {
     }
 }
 
-#[test]
-fn reconcile_repeated_witnesses_in_either_unit_order() {
-    for (a, b, conflict) in [
-        ("aab", "abb", true),
-        ("aab", "ab", false),
-        ("aab", "baa", false),
-        ("ab", "bc", true),
-    ] {
-        for units in [[a, b], [b, a]] {
-            let mut counts = Counts::default();
-            for unit in units {
-                let mut observed = BTreeMap::new();
-                for witness in unit.bytes() {
-                    *observed.entry(u64::from(witness)).or_default() += 1;
-                }
-                counts.observe(observed);
-            }
-            assert_eq!(counts.conflict(), conflict, "{units:?}");
-        }
-    }
-}
-
-#[test]
-fn compare_pairs_independently_of_input_order_and_optional_columns() {
-    let first = [(0, 0), (1, 1), (0, 0)];
-    for (next, conflict) in [
-        ([(1, 1), (0, 0), (0, 0)], false),
-        ([(0, 1), (0, 0), (1, 0)], true),
-    ] {
-        let mut copies = Copies::default();
-        for (unit, pairs) in [first, next].into_iter().enumerate() {
-            for (index, (block, guard)) in pairs.into_iter().enumerate() {
-                let mut inputs = vec![((7, 0), block), ((4, 0), guard)];
-                if unit == 0 {
-                    inputs.reverse();
-                    if index == 0 {
-                        inputs.push(((3, 1), 42));
-                    }
-                }
-                copies.observe(
-                    0,
-                    &Rc::new(Conditional {
-                        unit,
-                        inputs,
-                        unresolved: false,
-                        label: "build".into(),
-                    }),
-                );
-            }
-        }
-        assert_eq!(copies.conflict().is_some(), conflict);
-    }
-}
-
-#[test]
-fn compare_surviving_guards_within_shared_positions() {
-    // A missing guard is not a value. It can move between two blocks
-    // without proving a conflict. An unrelated block cannot hide a swap.
-    let x = Some(1);
-    let y = Some(2);
-    for (blocks, first, next, conflict) in [
-        ([0, 1, 2], [x, None, None], [None, x, None], false),
-        ([0, 1, 2], [x, y, None], [y, x, None], true),
-        ([0, 1, 2], [x, y, None], [x, y, None], false),
-        ([0, 0, 1], [x, y, None], [y, None, None], false),
-        ([0, 0, 1], [x, None, None], [None, x, None], false),
-        ([0, 0, 1], [x, None, y], [None, y, x], true),
-    ] {
-        for units in [[first, next], [next, first]] {
-            let mut copies = Copies::default();
-            for (unit, guards) in units.into_iter().enumerate() {
-                for (block, guard) in blocks.into_iter().zip(guards) {
-                    let mut inputs = vec![((7, 0), block)];
-                    inputs.extend(guard.map(|value| ((4, 0), value)));
-                    copies.observe(
-                        0,
-                        &Rc::new(Conditional {
-                            unit,
-                            inputs,
-                            unresolved: false,
-                            label: "build".into(),
-                        }),
-                    );
-                }
-            }
-            assert_eq!(copies.conflict().is_some(), conflict, "{units:?}");
-        }
-    }
-}
-
-#[test]
-fn sparse_inputs_keep_pairs_but_do_not_impute_missing_values() {
-    for (position, guard) in [(7, 4), (8, 4), (5, 0), (9, 4), (9, 3), (9, 9)] {
-        let a = ((position, 0), 1);
-        let b = ((position, 0), 2);
-        let path = u64::from(guard == 9);
-        let x = ((guard, path), 3);
-        let y = ((guard, path), 4);
-        let u = ((3, 1), 5);
-        for (next, conflict) in [
-            ([vec![u, x, a], vec![b, y]], false),
-            ([vec![u, y, a], vec![b, x]], true),
-        ] {
-            for shared in [false, true] {
-                let mut copies = Copies::default();
-                for (unit, pair) in [[vec![a, x], vec![b, y, u]], next.clone()]
-                    .into_iter()
-                    .enumerate()
-                {
-                    // Each branch can be missing independently.
-                    let extra = if guard == 9 { vec![a, u] } else { vec![u] };
-                    for mut inputs in pair.into_iter().chain([extra, vec![x]]) {
-                        if shared {
-                            inputs.push(((1, 0), 6));
-                        }
-                        copies.observe(
-                            0,
-                            &Rc::new(Conditional {
-                                unit,
-                                inputs,
-                                unresolved: false,
-                                label: "build".into(),
-                            }),
-                        );
-                    }
-                }
-                assert_eq!(copies.conflict().is_some(), conflict);
-            }
-        }
-    }
-}
-
-#[test]
-fn common_inputs_within_a_group_keep_their_joint_counts() {
-    // Every pair of the three inputs has identical counts. Only the
-    // complete row shows the swap. Neither an optional path nor a
-    // separate entry without these inputs can erase the evidence.
-    for changed in [false, true] {
-        for reverse in [false, true] {
-            let mut copies = Copies::default();
-            for unit in 0..2 {
-                for n in 0..5 {
-                    let mut inputs = vec![((4, 0), u64::from(n == 4))];
-                    if n < 4 {
-                        let (a, b) = (n / 2, n % 2);
-                        let c = a ^ b ^ u64::from(changed && (unit == 0) == reverse);
-                        inputs.extend([((7, 0), a), ((5, 0), b), ((0, 0), c)]);
-                        if unit == 1 && n == 0 {
-                            inputs.push(((3, 1), 42));
-                        }
-                    }
-                    copies.observe(
-                        0,
-                        &Rc::new(Conditional {
-                            unit,
-                            inputs,
-                            unresolved: false,
-                            label: "build".into(),
-                        }),
-                    );
-                }
-            }
-            assert_eq!(copies.conflict().is_some(), changed);
-        }
-    }
-}
+#[cfg(test)]
+mod tests;
