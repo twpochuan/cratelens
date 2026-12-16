@@ -45,18 +45,22 @@ class ActionInputs(unittest.TestCase):
                     damage(reports)
             ok = subprocess.CompletedProcess([], status, stdout=stdout, stderr=b"")
             compiler = subprocess.CompletedProcess([], 0, stdout="selected rustc\n")
+            cargo = subprocess.CompletedProcess([], 0, stdout="selected cargo\n")
             identity = "release: test\nhost: host\ncommit-hash: commit\n"
             components = "rustc-dev-host\nllvm-tools-host\n"
             with patch.dict(os.environ, env, clear=True), \
                  patch.object(install, "install", return_value=(Path(folder), manifest)), \
                  patch("sys.stdout") as log, patch("sys.stderr") as errors, \
-                 patch("subprocess.run", side_effect=[compiler, ok] if command == "check" else [ok]) as run, \
+                 patch("subprocess.run", side_effect=[compiler, cargo, ok] if command == "check" else [ok]) as run, \
                  patch("subprocess.check_output", side_effect=[identity, components] if command == "check" else []) as probe:
                 code = status if expected is None else expected
                 self.assertEqual(install.main(), code)
                 if command == "check":
                     self.assertEqual(probe.call_args_list[0].args[0], ["selected rustc", "-vV"])
-                    self.assertEqual(run.call_args.kwargs["env"]["RUSTC"], "selected rustc")
+                    child = run.call_args.kwargs["env"]
+                    self.assertEqual(child["RUSTC"], "selected rustc")
+                    self.assertEqual(child["CARGO"], "selected cargo")
+                    self.assertEqual(run.call_args_list[1].args[0][-2:], [child["RUSTUP_TOOLCHAIN"], "cargo"])
                 recorded = output.read_text(encoding="utf-8")
                 self.assertIn(f"exit-code={code}", recorded)
                 if command == "check" and expected is None:
@@ -75,7 +79,7 @@ class ActionInputs(unittest.TestCase):
     def test_action_binds_the_selected_compiler_and_checks_each_completed_run(self):
         for inputs, selection in [({}, "test"), ({"RUSTUP_TOOLCHAIN": "inherited"}, "inherited"),
                                   ({"RUSTUP_TOOLCHAIN": "old", "CL_TOOLCHAIN": "explicit"}, "explicit")]:
-            _, env = self.invoke("check", RUSTC="unrelated", **inputs)
+            _, env = self.invoke("check", RUSTC="unrelated", CARGO="old", **inputs)
             self.assertEqual(env["RUSTUP_TOOLCHAIN"], selection)
         for key in ("release", "host", "commit"):
             self.invoke("check", change=lambda d: d["execution"]["compiler"].update({key: "wrong"}), expected=2)
@@ -87,16 +91,22 @@ class ActionInputs(unittest.TestCase):
             self.invoke("check", CL_SCENARIO="release,dev", change=replace_named, expected=2)
 
     def test_installation_resolves_the_compiler_again(self):
-        env = {"RUSTC": "unrelated"}
+        env = {"RUSTC": "unrelated", "CL_TOOLCHAIN": "other"}
         manifest = {"toolchain": "test", "rustc_commit": "commit", "target": "host"}
         steps = [subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0),
-                 subprocess.CompletedProcess([], 0, stdout="installed rustc\n")]
+                 subprocess.CompletedProcess([], 0, stdout="installed rustc\n"),
+                 subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0),
+                 subprocess.CompletedProcess([], 0, stdout="archive cargo\n")]
         with patch("subprocess.run", side_effect=steps) as run, \
              patch("subprocess.check_output", return_value="release: different") as probe:
             self.assertIsNone(install.select_compiler(env, Path.cwd(), manifest))
         self.assertEqual(run.call_args_list[0].args, run.call_args_list[2].args)
         self.assertEqual(run.call_args_list[1].args[0][:3], ["rustup", "toolchain", "install"])
         self.assertEqual(env["RUSTC"], "installed rustc")
+        self.assertEqual(run.call_args_list[3].args, run.call_args_list[5].args)
+        self.assertEqual(run.call_args_list[4].args[0][:4], ["rustup", "toolchain", "install", "test"])
+        self.assertEqual(run.call_args.args[0][-2:], ["test", "cargo"])
+        self.assertEqual(env["CARGO"], "archive cargo")
         self.assertEqual(probe.call_args.args[0], ["installed rustc", "-vV"])
 
     def test_mixed_outcome_retains_both_the_violation_and_gap(self):

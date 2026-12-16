@@ -293,7 +293,9 @@ jobs:
           strict-waivers: 'true'
 ```
 
-The [Action](action.yml) downloads and verifies the release, sets up the compiler components, and adds the report to the job summary. For a check it selects the `toolchain` input, then `RUSTUP_TOOLCHAIN`, then the archive's pin. Its selected compiler takes precedence over an inherited `RUSTC`. A different compiler build returns `INCOMPLETE`. It uses Bash, Python 3.9+, rustup, and a native linker.
+The [Action](action.yml) downloads and verifies the release, sets up the compiler components, and adds the report to the job summary. For a check it selects the `toolchain` input, then `RUSTUP_TOOLCHAIN`, then the archive's pin. The check uses the selected compiler and its Cargo even if an earlier step set `RUSTC` or `CARGO`. A compiler mismatch returns `INCOMPLETE` and can require installing the archive's Cargo to keep lockfile resolution private. It uses Bash, Python 3.9+, rustup, and a native linker.
+
+For Action tags through v0.1.3, clear inherited `RUSTC` and `CARGO` and use the archive's toolchain on `PATH`. Check the actual compiler in the report. Older Cargo versions can create a missing `Cargo.lock` in your checkout.
 
 </details>
 

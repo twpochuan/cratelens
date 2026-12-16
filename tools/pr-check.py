@@ -25,6 +25,7 @@ def analyze(base, head, out):
     env.pop("RUSTC_BOOTSTRAP", None)
     env.pop("RUSTUP_TOOLCHAIN", None)
     env.pop("RUSTC", None)
+    env.pop("CARGO", None)
     for root, name in [(base, "BASE"), (head, "HEAD")]:
         actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
         if actual != env[f"CRATELENS_{name}_SHA"]:

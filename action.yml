@@ -6,7 +6,7 @@ inputs:
     description: Release tag, such as v0.1.0. Defaults to the version of this action checkout.
     required: false
   toolchain:
-    description: Rustup toolchain override for analysis. Defaults to RUSTUP_TOOLCHAIN or the archive's pinned compiler. The selected rustup compiler overrides inherited RUSTC for this check.
+    description: Rustup toolchain override for analysis. Defaults to RUSTUP_TOOLCHAIN or the archive's pinned compiler. The check overrides inherited RUSTC and CARGO. A mismatched compiler is reported using the archive's Cargo.
     required: false
   command:
     description: Run check or diff.

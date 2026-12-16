@@ -11,7 +11,10 @@ import tempfile
 
 def fixture(path):
     (path / "src").mkdir(parents=True)
-    (path / "Cargo.toml").write_text('[package]\nname="old_msrv"\nversion="0.1.0"\nedition="2021"\nrust-version="1.70"\n')
+    (path / "Cargo.toml").write_text('[package]\nname="old_msrv"\nversion="0.1.0"\nedition="2021"\nrust-version="1.70"\n'
+                                    '[features]\nextra=[]\n')
+    (path / "features.toml").write_text('version=1\n[scenarios.dev]\nfeatures=["extra"]\n'
+                                      '[[rules.acyclic]]\nid="cycles"\nscope="module"\n')
     (path / "rust-toolchain.toml").write_text('[toolchain]\nchannel="1.86.0"\nprofile="minimal"\n')
     (path / "src/lib.rs").write_text("pub mod core { pub fn alive() {} }\n")
 
@@ -107,8 +110,11 @@ def relocate(installed):
     properties = json.loads((reports / "cratelens.sarif").read_bytes())["runs"][0]["properties"]
     assert properties["verdict"] == "OBSERVED"
     mismatch = json.loads((Path(os.environ["MISMATCH_DIR"]) / "cratelens.json").read_bytes())
-    assert mismatch["verdict"] == "INCOMPLETE" and mismatch["execution"]["compiler"]["release"] == "1.86.0"
+    assert mismatch["verdict"] == "INCOMPLETE"
+    dev = mismatch["scenarios"]["dev"]["execution"]
+    assert dev["compiler"]["release"] == "1.86.0" and dev["configuration"]["requested_features"] == ["extra"]
     assert "toolchain_mismatch" in {g["code"] for g in mismatch["coverage"]["gaps"]}
+    assert not (project / "Cargo.lock").exists()
     meta = inspect(installed, project, channel)
     components = subprocess.check_output(["rustup", "component", "list", "--installed",
                                           "--toolchain", channel], cwd=project, encoding="utf-8").splitlines()
@@ -117,6 +123,7 @@ def relocate(installed):
     moved = Path(os.environ["RUNNER_TEMP"]) / "relocated native tools"
     shutil.move(str(installed), moved)
     inspect(moved, project, channel)
+    assert not (project / "Cargo.lock").exists()
     env = {**os.environ, "RUSTUP_TOOLCHAIN": "1.86.0"}
     version = subprocess.check_output(["rustc", "-vV"], cwd=project, env=env, encoding="utf-8")
     assert meta["rustc_commit"] not in version

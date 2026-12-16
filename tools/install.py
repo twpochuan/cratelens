@@ -101,24 +101,30 @@ def install(tag, base, parent):
         raise
 
 
+def rustup_binary(env, workspace, channel, name):
+    which = ["rustup", "which", "--toolchain", channel, name]
+    result = subprocess.run(which, cwd=workspace, env=env, capture_output=True, encoding="utf-8")
+    if result.returncode:
+        subprocess.run(["rustup", "toolchain", "install", channel, "--no-self-update",
+                        "--profile", "minimal"], cwd=workspace, env=env, check=True)
+        result = subprocess.run(which, cwd=workspace, env=env, stdout=subprocess.PIPE,
+                                encoding="utf-8", check=True)
+    return result.stdout.strip()
+
+
 def select_compiler(env, workspace, manifest):
     selected = env.get("CL_TOOLCHAIN") or env.get("RUSTUP_TOOLCHAIN") or manifest["toolchain"]
     if selected.startswith("-") or not selected:
         raise ValueError("Invalid rustup toolchain")
     env["RUSTUP_TOOLCHAIN"] = selected
-    which = ["rustup", "which", "--toolchain", selected, "rustc"]
-    compiler = subprocess.run(which, cwd=workspace, env=env, capture_output=True, encoding="utf-8")
-    if compiler.returncode:
-        subprocess.run(["rustup", "toolchain", "install", selected, "--no-self-update",
-                        "--profile", "minimal"], cwd=workspace, env=env, check=True)
-        compiler = subprocess.run(which, cwd=workspace, env=env, stdout=subprocess.PIPE,
-                                  encoding="utf-8", check=True)
-    # Cargo and the probe must agree even if a prior step exported RUSTC.
-    env["RUSTC"] = compiler.stdout.strip()
+    env["RUSTC"] = rustup_binary(env, workspace, selected, "rustc")
     identity = subprocess.check_output([env["RUSTC"], "-vV"], cwd=workspace, env=env, encoding="utf-8").splitlines()
     expected = {"release": manifest["toolchain"], "host": manifest["target"], "commit": manifest["rustc_commit"]}
     matches = all(f"{key}: {expected[field]}" in identity
                   for key, field in [("release", "release"), ("host", "host"), ("commit-hash", "commit")])
+    # Cargo can resolve features before the driver reports a compiler mismatch.
+    # An older Cargo may ignore the private lock path and write to the checkout.
+    env["CARGO"] = rustup_binary(env, workspace, selected if matches else manifest["toolchain"], "cargo")
     if matches:
         # A loadable driver can be part of basic rustc on some hosts. Ask
         # rustup for the documented components even on such installations.

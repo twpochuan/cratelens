@@ -263,6 +263,7 @@ jobs:
         uses: ./kit
         env:
           RUSTUP_TOOLCHAIN: ''
+          CARGO: missing-inherited-cargo
         with:
           distribution-url: ${{ steps.fixture.outputs.url }}
           working-directory: consumer
@@ -284,6 +285,7 @@ jobs:
         with:
           distribution-url: ${{ steps.fixture.outputs.url }}
           toolchain: '1.86.0'
+          config: features.toml
           working-directory: consumer
       - name: Exercise commands and loader before and after relocation
         env:
