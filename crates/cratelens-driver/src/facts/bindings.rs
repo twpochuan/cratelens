@@ -187,7 +187,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         let mut same_name = true;
         for &link in &child.reexport_chain {
             match link {
-                Reexport::Single(id) => {
+                Reexport::Single(id) | Reexport::ExternCrate(id) => {
                     links.push((self.binding_key(id, ns), tail.to_owned()));
                     same_name = false;
                 }

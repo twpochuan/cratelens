@@ -306,6 +306,39 @@ impl<'tcx> Collector<'_, 'tcx> {
         }
     }
 
+    pub(super) fn extern_crate(&mut self, id: HirId, name: rustc_span::Ident, target: DefId) {
+        let index = self.references.len();
+        self.record(id, target, name.span, "import", Vec::new());
+        let def = id.owner.def_id;
+        if name.name == kw::Underscore {
+            return;
+        }
+        let path = definition_path(self.tcx, def.to_def_id());
+        // Downstream metadata identifies the binding by this declaration.
+        if self.tcx.visibility(def).is_public()
+            && self.tcx.def_kind(self.tcx.parent(def.to_def_id())) == DefKind::Mod
+        {
+            let key = self.binding_key(def.to_def_id(), Some(Namespace::TypeNS));
+            if let Some(hit) = self.references.get_mut(index) {
+                hit.exports.push(Export {
+                    key,
+                    paths: vec![path.clone()],
+                    upstream: Vec::new(),
+                });
+            }
+        }
+        if let Some(kind) = crate::symbols::api_kind(self.tcx, def) {
+            self.api_reexport(
+                id,
+                (path, name.span),
+                target,
+                kind,
+                std::iter::empty(),
+                Vec::new(),
+            );
+        }
+    }
+
     pub(super) fn import(&mut self, import: crate::compiler::Import<'tcx>) {
         let crate::compiler::Import { id, def, path, .. } = import;
         let kind = if self.tcx.visibility(def).is_public() {

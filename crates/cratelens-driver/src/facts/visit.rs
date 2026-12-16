@@ -99,20 +99,7 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
         if let ItemKind::ExternCrate(_, name) = item.kind
             && let Some(krate) = self.tcx.extern_mod_stmt_cnum(item.owner_id.def_id)
         {
-            self.record(id, krate.as_def_id(), name.span, "import", Vec::new());
-            let def = item.owner_id.def_id;
-            if name.name != rustc_span::kw::Underscore
-                && let Some(kind) = crate::symbols::api_kind(self.tcx, def)
-            {
-                self.api_reexport(
-                    id,
-                    (definition_path(self.tcx, def.to_def_id()), name.span),
-                    krate.as_def_id(),
-                    kind,
-                    std::iter::empty(),
-                    Vec::new(),
-                );
-            }
+            self.extern_crate(id, name, krate.as_def_id());
         }
         intravisit::walk_item(self, item);
     }
