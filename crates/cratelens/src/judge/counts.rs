@@ -123,72 +123,76 @@ fn sparse_conflict(
         return false;
     }
     let scalar = |kind| matches!(kind, 0..=2 | 4..=8 | 10);
-    let mut frequencies = BTreeMap::new();
+    let mut present = BTreeMap::new();
     let mut pair_paths = true;
-    let mut total = 0usize;
-    for copy in units.values().flatten() {
-        total += 1;
+    for (i, copy) in units.values().flatten().enumerate() {
         let (mut branches, mut paths) = (0, 0);
         for &(key, _) in &copy.inputs {
             if !common.contains(&key) {
-                *frequencies.entry(key).or_insert(0) += 1;
+                present.entry(key).or_insert_with(Vec::new).push(i);
                 branches += usize::from(key.0 == 9);
                 paths += usize::from(key.0 == 3);
             }
         }
         pair_paths &= branches <= 1 || paths <= 1;
     }
-    let mut rows = Counts::default();
+    // Compare columns observed on exactly the same copies together.
+    // The indices identify shared observations, never a match across units.
+    let mut groups = BTreeMap::new();
+    let mut columns = BTreeMap::new();
+    for (key, seen) in present {
+        let id = groups.len();
+        columns.insert(key, *groups.entry(seen).or_insert(id));
+    }
+    let mut rows = BTreeMap::<_, Counts<_>>::new();
     let mut sparse = BTreeMap::<_, Counts<u64>>::new();
     for copies in units.values() {
-        let mut local = BTreeMap::new();
+        let mut local = BTreeMap::<_, BTreeMap<_, usize>>::new();
         let mut partial = BTreeMap::<_, BTreeMap<_, usize>>::new();
         for copy in copies {
-            let mut row = Vec::new();
+            let mut row = BTreeMap::new();
             // A branch can identify a forwarded input. The reverse
             // can mistake a missing input for a change of position.
             // Avoid a product of two variable-length lists.
             let (branches, anchors): (Vec<_>, Vec<_>) = copy
                 .inputs
                 .iter()
-                .filter(|(key, _)| (scalar(key.0) || key.0 == 9) && frequencies.contains_key(key))
+                .filter(|(key, _)| (scalar(key.0) || key.0 == 9) && columns.contains_key(key))
                 .copied()
                 .partition(|(key, _)| key.0 == 9);
             for &(key, value) in &copy.inputs {
-                let Some(&n) = frequencies.get(&key) else {
+                let Some(&group) = columns.get(&key) else {
                     continue;
                 };
-                if n == total {
-                    row.push((key, value));
-                }
-                let mut observe = |anchor| {
-                    *partial
-                        .entry((key, anchor))
-                        .or_default()
-                        .entry(value)
-                        .or_default() += 1;
+                row.entry(group).or_insert_with(Vec::new).push((key, value));
+                let peers = if scalar(key.0) || (key.0 == 3 && pair_paths) {
+                    &branches[..]
+                } else {
+                    &[]
                 };
-                observe(None);
-                if scalar(key.0) || (key.0 == 3 && pair_paths) {
-                    for &branch in &branches {
-                        observe(Some(branch));
-                    }
-                }
-                for &anchor in &anchors {
-                    if anchor.0 != key {
-                        observe(Some(anchor));
+                for &(anchor, position) in anchors.iter().chain(peers) {
+                    if columns[&anchor] != group {
+                        *partial
+                            .entry((key, anchor, position))
+                            .or_default()
+                            .entry(value)
+                            .or_default() += 1;
                     }
                 }
             }
-            row.sort_unstable();
-            *local.entry(row).or_default() += 1;
+            for (group, mut values) in row {
+                values.sort_unstable();
+                *local.entry(group).or_default().entry(values).or_default() += 1;
+            }
         }
-        rows.observe(local);
+        for (group, values) in local {
+            rows.entry(group).or_default().observe(values);
+        }
         for (key, values) in partial {
             sparse.entry(key).or_default().observe(values);
         }
     }
-    rows.conflict() || sparse.values().any(Counts::conflict)
+    rows.values().any(Counts::conflict) || sparse.values().any(Counts::conflict)
 }
 
 // Compare observations only where the rule combines counts. The compiler

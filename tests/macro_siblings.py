@@ -350,7 +350,7 @@ def nested_pairs(accept, verify):
         if $x { if $y {
             #[cfg(test)] type X=$l;
             #[cfg(not(test))] type X=$r;
-            $e;
+            CALL;
         } }
     } }
     macro_rules! batch { ($e:expr; $($x:expr,$y:expr=>$l:ty,$r:ty);+) => {{
@@ -364,11 +364,20 @@ def nested_pairs(accept, verify):
     pub fn run(a:bool,b:bool) { grid!(X::write(),a,b); }
 }
 """
-    def matrix(left, right):
-        return code.replace("=>L", "=>" + left).replace("=>R", "=>" + right)
+    def matrix(left, right, wrapped=False):
+        grid = code.replace("=>L", "=>" + left).replace("=>R", "=>" + right)
+        if not wrapped:
+            return grid.replace("CALL", "$e")
+        # An inner condition from alternate definitions cannot hide
+        # the pair of outer conditions that always occur together.
+        return """#[cfg(test)] macro_rules! wrap { ($v:expr,$e:expr) => { if $v { $e; } } }
+#[cfg(not(test))] macro_rules! wrap { ($v:expr,$e:expr) => { if $v { $e; } } }
+""" + grid.replace("CALL", "wrap!($x,$e)")
 
     accept(matrix("First,First", "Other,Other"), ["calls::First::write"])
-    verify(matrix("First,Other", "Other,First"), 2, {"call": (3, 3, 0)})
+    verify(matrix("First,First", "Other,Other", True), 0, {"call": (3, 3, 0)})
+    for wrapped in (False, True):
+        verify(matrix("First,Other", "Other,First", wrapped), 2, {"call": (3, 3, 0)})
     verify(matrix("First,First", "First,First"), 1, {"call": (5, 3, 2)})
 
 
