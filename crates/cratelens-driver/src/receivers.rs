@@ -102,36 +102,36 @@ pub(crate) fn objects<'tcx>(
                     }
                 }
                 ty::FnPtr(sig, _) => pending.push(sig.output().skip_binder()),
-                ty::Alias(.., alias)
-                    if matches!(alias.kind, ty::AliasTyKind::Opaque { .. })
-                        || tcx.is_impl_trait_in_trait(crate::compiler::alias_id(alias.kind)) =>
-                {
-                    // Only a bound on Self can deliver a value. Never open the opaque body.
-                    let def = crate::compiler::alias_id(alias.kind);
-                    let lang = tcx.lang_items();
-                    for bound in tcx
-                        .explicit_item_self_bounds(def)
-                        .iter_instantiated_copied(tcx, alias.args)
+                ty::Alias(.., alias) => match alias.kind {
+                    ty::AliasTyKind::Projection { def_id }
+                        if !tcx.is_impl_trait_in_trait(def_id) =>
                     {
-                        let clause = bound.skip_norm_wip().0;
-                        if let Some(ty::ClauseKind::Projection(p)) = clause.kind().no_bound_vars()
-                            && p.self_ty() == ty
-                            && (Some(p.def_id()) == lang.future_output()
-                                || (Some(p.trait_def_id(tcx)) == lang.iterator_trait()
-                                    && tcx.item_name(p.def_id()) == rustc_span::sym::Item))
-                        {
-                            pending.extend(p.term.as_type());
+                        let key = projection_key(tcx, ty);
+                        if let Some(Some(value)) = projections.remove(&key) {
+                            pending.push(value);
                         }
                     }
-                }
-                ty::Alias(.., alias)
-                    if matches!(alias.kind, ty::AliasTyKind::Projection { .. }) =>
-                {
-                    let key = projection_key(tcx, ty);
-                    if let Some(Some(value)) = projections.remove(&key) {
-                        pending.push(value);
+                    ty::AliasTyKind::Opaque { def_id } | ty::AliasTyKind::Projection { def_id } => {
+                        // Only a bound on Self can deliver a value. Never open the opaque body.
+                        let lang = tcx.lang_items();
+                        for bound in tcx
+                            .explicit_item_self_bounds(def_id)
+                            .iter_instantiated_copied(tcx, alias.args)
+                        {
+                            let clause = bound.skip_norm_wip().0;
+                            if let Some(ty::ClauseKind::Projection(p)) =
+                                clause.kind().no_bound_vars()
+                                && p.self_ty() == ty
+                                && (Some(p.def_id()) == lang.future_output()
+                                    || (Some(p.trait_def_id(tcx)) == lang.iterator_trait()
+                                        && tcx.item_name(p.def_id()) == rustc_span::sym::Item))
+                            {
+                                pending.extend(p.term.as_type());
+                            }
+                        }
                     }
-                }
+                    _ => {}
+                },
                 ty::Adt(adt, _) if !adt.is_phantom_data() => continue,
                 ty::Tuple(_) | ty::Ref(..) | ty::Array(..) | ty::Slice(..) => continue,
                 _ => {}

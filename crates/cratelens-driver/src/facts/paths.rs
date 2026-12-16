@@ -1,4 +1,5 @@
 //! Follow the compiler's selected binding through local and workspace imports.
+use super::bindings::Routes;
 use super::{Collector, Export};
 use crate::compiler;
 use crate::symbols::definition_path;
@@ -114,7 +115,13 @@ impl<'tcx> Collector<'_, 'tcx> {
                 .collect();
             let mut used = HashSet::new();
             let mut upstream = Vec::new();
-            self.trace_imports(imports, &mut used, &mut upstream, &mut Vec::new());
+            self.trace_imports(
+                imports,
+                &mut used,
+                &mut upstream,
+                &mut Vec::new(),
+                Routes::AllPaths,
+            );
             for &import in &used {
                 if let Some(path) = self.trait_export(import, owner) {
                     let method = self.tcx.item_name(declared);
@@ -174,6 +181,40 @@ impl<'tcx> Collector<'_, 'tcx> {
         Some((target, span, inferred_kind))
     }
 
+    fn glob_members(&self, import: &compiler::Import<'tcx>, origin: DefId) -> Vec<Export> {
+        if import.alias.is_some() || self.tcx.def_kind(origin) != DefKind::Mod {
+            return vec![];
+        }
+        let id = import.def.to_def_id();
+        let dest = self.tcx.parent_module(import.id).to_local_def_id();
+        let exported: HashSet<_> = self
+            .tcx
+            .module_children_local(dest)
+            .iter()
+            .filter(|c| c.vis.is_public() && compiler::direct(c).and_then(|r| r.id()) == Some(id))
+            .map(|c| (c.ident.name, c.res))
+            .collect();
+        let children = compiler::children(self.tcx, origin);
+        let mut links = Vec::new();
+        for child in children {
+            let name = child.ident.name;
+            if !exported.contains(&(name, child.res)) {
+                continue;
+            }
+            let ns = child.res.ns();
+            if !child.reexport_chain.is_empty() {
+                links.push(Export {
+                    key: format!("{}/{name}", self.binding_key(id, ns)),
+                    paths: Vec::new(),
+                    upstream: self.upstream_bindings(child, ""),
+                });
+            }
+        }
+        links.sort();
+        links.dedup();
+        links
+    }
+
     pub(super) fn referred_path(
         &mut self,
         path: &hir::Path<'tcx>,
@@ -206,7 +247,14 @@ impl<'tcx> Collector<'_, 'tcx> {
             };
             let mut links = Vec::new();
             let mut route = HashSet::new();
-            let paths = self.provenance(&selected, prefix, id, &mut route, &mut links);
+            let paths = self.provenance(
+                &selected,
+                prefix,
+                id,
+                &mut route,
+                &mut links,
+                Routes::AllPaths,
+            );
             if let Some(public) = public {
                 self.api_import(public, res.opt_def_id().unwrap_or(target), &route, &links);
                 let module = definition_path(self.tcx, self.tcx.parent_module(id).to_def_id());

@@ -1,4 +1,4 @@
-use super::{Collector, Export};
+use super::Collector;
 use crate::compiler::{self, Reexport};
 use crate::symbols::definition_path;
 use rustc_hir::def::{DefKind, Namespace};
@@ -7,6 +7,12 @@ use rustc_hir::{self as hir, HirId};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::{Symbol, kw};
 use std::collections::HashSet;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Routes {
+    AllPaths,
+    PublicBindings,
+}
 
 // In 2015 a use with no explicit prefix starts at the crate root.
 // An explicit :: resolves there in 2015 but uses the extern prelude
@@ -103,18 +109,15 @@ impl<'tcx> Collector<'_, 'tcx> {
             let suffix = tail.map_or_else(String::new, |part| format!("::{part}"));
             (leaf, name, def, suffix)
         }));
-        // A public local alias can name the chosen macro or a module on its path.
-        let tcx = self.tcx;
-        let via = imports
-            .iter()
-            .filter_map(|(leaf, name, _, tail)| {
-                let parent = tcx.parent(leaf.to_def_id());
-                (tcx.visibility(*leaf).is_public() && tcx.def_kind(parent) == DefKind::Mod)
-                    .then(|| format!("{}::{name}{tail}", definition_path(tcx, parent)))
-            })
-            .collect::<Vec<_>>();
         let mut seen = HashSet::new();
-        self.trace_imports(imports, &mut seen, &mut upstream, &mut Vec::new());
+        let mut via = Vec::new();
+        self.trace_imports(
+            imports,
+            &mut seen,
+            &mut upstream,
+            &mut via,
+            Routes::PublicBindings,
+        );
         let hit = &mut self.references[index];
         hit.import_route(self.tcx, seen.into_iter());
         if ambiguous {
@@ -204,44 +207,6 @@ impl<'tcx> Collector<'_, 'tcx> {
         links
     }
 
-    pub(super) fn glob_members(
-        &self,
-        import: &compiler::Import<'tcx>,
-        origin: DefId,
-    ) -> Vec<Export> {
-        if import.alias.is_some() || self.tcx.def_kind(origin) != DefKind::Mod {
-            return vec![];
-        }
-        let id = import.def.to_def_id();
-        let dest = self.tcx.parent_module(import.id).to_local_def_id();
-        let exported: HashSet<_> = self
-            .tcx
-            .module_children_local(dest)
-            .iter()
-            .filter(|c| c.vis.is_public() && compiler::direct(c).and_then(|r| r.id()) == Some(id))
-            .map(|c| (c.ident.name, c.res))
-            .collect();
-        let children = compiler::children(self.tcx, origin);
-        let mut links = Vec::new();
-        for child in children {
-            let name = child.ident.name;
-            if !exported.contains(&(name, child.res)) {
-                continue;
-            }
-            let ns = child.res.ns();
-            if !child.reexport_chain.is_empty() {
-                links.push(Export {
-                    key: format!("{}/{name}", self.binding_key(id, ns)),
-                    paths: Vec::new(),
-                    upstream: self.upstream_bindings(child, ""),
-                });
-            }
-        }
-        links.sort();
-        links.dedup();
-        links
-    }
-
     fn follow(
         &self,
         binding: &compiler::ModChild,
@@ -269,6 +234,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         id: HirId,
         seen: &mut HashSet<LocalDefId>,
         upstream: &mut Vec<(String, String)>,
+        routes: Routes,
     ) -> Vec<String> {
         let mut segments = prefix.to_vec();
         segments.extend(path.segments);
@@ -293,7 +259,9 @@ impl<'tcx> Collector<'_, 'tcx> {
         // the terminal definition no longer names (e.g. core::mem::drop).
         let definitions = std::iter::once(root).chain(rest.iter().map(|s| s.res.opt_def_id()));
         for (index, def) in definitions.enumerate() {
-            if let Some(def) = def {
+            if routes == Routes::AllPaths
+                && let Some(def) = def
+            {
                 let mut name = definition_path(self.tcx, self.nominal(def));
                 for child in &segments[index + 1..] {
                     name.push_str("::");
@@ -315,7 +283,8 @@ impl<'tcx> Collector<'_, 'tcx> {
             .flat_map(|scope| self.import_chain(scope, first.ident.name, first_def))
             .map(|import| (import, first.ident.name, first_def, suffix.clone()))
             .collect();
-        if imports.is_empty()
+        if routes == Routes::AllPaths
+            && imports.is_empty()
             && scope == Some(id)
             && let Some(binding) = self.prelude_bindings.get(&(first.ident.name, first_def))
             && !self
@@ -354,7 +323,7 @@ impl<'tcx> Collector<'_, 'tcx> {
                 self.follow(binding, &tail, &mut imports, upstream);
             }
         }
-        self.trace_imports(imports, seen, upstream, &mut via);
+        self.trace_imports(imports, seen, upstream, &mut via, routes);
         via
     }
 
@@ -368,7 +337,13 @@ impl<'tcx> Collector<'_, 'tcx> {
         let mut seen = HashSet::new();
         if let Some(leaf) = child.reexport_chain.get(1).and_then(|r| r.id()?.as_local()) {
             let imports = vec![(leaf, child.ident.name, member, String::new())];
-            self.trace_imports(imports, &mut seen, &mut Vec::new(), &mut Vec::new());
+            self.trace_imports(
+                imports,
+                &mut seen,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                Routes::AllPaths,
+            );
         }
         seen
     }
@@ -379,6 +354,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         seen: &mut HashSet<LocalDefId>,
         upstream: &mut Vec<(String, String)>,
         via: &mut Vec<String>,
+        routes: Routes,
     ) {
         while let Some((import, name, selected, suffix)) = imports.pop() {
             if !seen.insert(import) {
@@ -394,7 +370,9 @@ impl<'tcx> Collector<'_, 'tcx> {
             {
                 // An unqualified name can denote the same module use as
                 // self::name. Block bindings have no module path.
-                if self.tcx.def_kind(self.tcx.parent(id.owner.to_def_id())) == DefKind::Mod {
+                if self.tcx.def_kind(self.tcx.parent(id.owner.to_def_id())) == DefKind::Mod
+                    && (routes == Routes::AllPaths || self.tcx.visibility(import).is_public())
+                {
                     let module = definition_path(self.tcx, self.tcx.parent_module(id).to_def_id());
                     via.push(format!("{module}::{name}{suffix}"));
                 }
@@ -432,7 +410,7 @@ impl<'tcx> Collector<'_, 'tcx> {
                     };
                     let mut earlier = Vec::new();
                     via.extend(
-                        self.provenance(&imported, &prefix, id, seen, &mut earlier)
+                        self.provenance(&imported, &prefix, id, seen, &mut earlier, routes)
                             .into_iter()
                             .map(|prefix| prefix + &suffix),
                     );

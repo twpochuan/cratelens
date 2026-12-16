@@ -239,15 +239,27 @@ to=["dep::Selected"]
         assert [(h["kind"], h["paths"]["target"], h["via"]) for h in calls] == (
             [("macro", "dep::service", ["dep::Selected"])] if called else []), hits
 
-    source.write_text("pub use dep::Selected as Local; pub fn value() -> u8 { Local!() }")
-    cfg.write_text(policy + deny.replace("dep::Selected", "demo::Local"))
-    consume(caller, "let _ = (value(), demo::Local!());")
+    source.write_text("""
+pub use dep::{Selected as Local};
+pub fn value() -> u8 { Local!() }
+pub mod users {
+    use crate::Local;
+    pub fn forwarded() -> u8 { Local!() }
+}
+""")
+    direct = deny.replace("dep::Selected", "demo::Local")
+    relay = direct.replace('"alias"', '"relay"').replace("demo::value", "demo::users::forwarded")
+    cfg.write_text(policy + direct + relay)
+    consume(caller, "let _ = (value(), users::forwarded(), demo::Local!());")
     hits = check(ws, 1)["findings"]
-    assert sorted(h["rule"] for h in hits) == ["alias", "unused"], hits
-    assert [h["paths"]["source"] for h in hits if h["rule"] == "unused"] == ["dep::other"], hits
-    hit, = [h for h in hits if h["rule"] == "alias"]
-    assert hit["kind"] == "macro" and hit["paths"]["target"] == "dep::service", hit
-    assert hit["via"] == ["demo::Local", "dep::Selected"], hit
+    assert sorted((h["rule"], h["kind"], h["paths"]["source"]) for h in hits) == [
+        ("alias", "macro", "demo::value"), ("relay", "macro", "demo::users::forwarded"),
+        ("unused", "unreferenced", "dep::other")
+    ], hits
+    for hit in hits:
+        if hit["kind"] == "macro":
+            assert hit["paths"]["target"] == "dep::service", hit
+            assert hit["via"] == ["demo::Local", "dep::Selected"], hit
 
     # A re-exported module carries the remaining path to the macro.
     peer.write_text(service.replace("crate::service as", "crate::api as")
