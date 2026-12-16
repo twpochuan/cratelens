@@ -20,6 +20,7 @@ pub(super) fn diagnose(report: &mut Report, error: cargo_scan::Error) {
 #[derive(Default)]
 pub(super) struct Analysis {
     pub usage: BTreeMap<String, unreferenced::Observation>,
+    pub usage_ready: bool,
     raw: Vec<Finding>,
     inactive: waivers::ExcludedTargets,
     pub report: Report,
@@ -172,9 +173,15 @@ pub(super) fn analyze(
                 r.coverage
                     .gaps
                     .extend(findings.gaps.iter().map(|g| Diagnostic::parse(g)));
-                if r.coverage.gaps.is_empty() {
+                // Missing position evidence changes an API count. The
+                // complete type set still establishes usage and rule health.
+                state.usage_ready = r.coverage.gaps.is_empty() && r.configuration_errors.is_empty();
+                if state.usage_ready {
                     raw.extend(p.health(&scan.refs));
                 }
+                r.coverage
+                    .gaps
+                    .extend(findings.position_gaps.iter().map(|g| Diagnostic::parse(g)));
             }
             if observe_modules {
                 state.observed_refs = scan.refs;

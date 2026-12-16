@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 pub(crate) struct BoundaryResult {
     pub findings: Vec<Finding>,
     pub gaps: Vec<String>,
+    pub position_gaps: BTreeSet<String>,
 }
 
 fn allowed(patterns: &[String], r: &Reference) -> bool {
@@ -59,7 +60,7 @@ impl BoundaryPolicy {
                         && target(&rule.forbid_types, r)
                     {
                         if r.uncertain_parameter {
-                            result.gaps.push(format!(
+                            result.position_gaps.insert(format!(
                                 "driver_io_error: {}: cannot match expanded parameters at {}:{}:{} to the public signature. Spell out the parameters and recheck",
                                 rule.id, r.file, r.line, r.column
                             ));

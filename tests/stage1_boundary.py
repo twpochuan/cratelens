@@ -219,15 +219,21 @@ def position_control(cli, workspace, env, flags):
     policy = workspace / "cratelens.toml"
     original = policy.read_text()
     source.write_text("pub struct Input; #[doc(hidden)] pub fn sample(_: Input) {}")
+    # Keep the unused declaration in a different unit. Only a missing
+    # compilation can hide a caller, an uncertain parameter count cannot.
+    app = workspace / "app/src/lib.rs"
+    app.write_text(app.read_text() + "\nfn idle() {}\n")
+    unused = '[[rules.unreferenced]]\nid="unused"\nfrom="app::idle"\nseverity="error"\n'
     api = ('[[rules.public_api_forbid]]\nid="api"\ncrate="withheld"\n'
            'forbid_types=["withheld::Input"]\ninclude_doc_hidden=true\n')
     forced = {**env, "BOUNDARY_FACT_GAP": "position"}
     assert_trusted_finding(check(cli, workspace, forced, 1, *flags))
     policy.write_text(original + api.replace("true", "false"))
     assert_trusted_finding(check(cli, workspace, forced, 1, *flags))
-    policy.write_text(original + api)
+    policy.write_text(original + api + unused)
     mixed = check(cli, workspace, forced, 2, *flags)
     assert_trusted_finding(mixed)
+    assert "app::idle" in mixed and "unreferenced" in mixed, mixed
     assert "driver_io_error" in mixed and "expanded parameters" in mixed, mixed
     policy.write_text("version=1\n" + api)
     policy.write_text(reviewed(command([cli, "init"], workspace, env)))
@@ -239,7 +245,7 @@ def position_control(cli, workspace, env, flags):
         assert (row["observed"], row["allowed"], row["open"]) == (1, 1, 0), row
         assert report["verdict"] == "INCOMPLETE" and report["coverage"]["gaps"]
     assert not command([cli, "init"], workspace, forced, 2)
-    policy.write_text(original)
+    policy.write_text(original + unused)
 
 
 def run(cli: Path):
@@ -295,12 +301,15 @@ def run(cli: Path):
         selection(instrumented, workspace, env, log, host, generic, member)
 
         flags = ("--profile", "release", "--features", "switch", "--target", host)
+        policy = workspace / "cratelens.toml"
+        original_policy = policy.read_text()
         position_control(instrumented, workspace, env, flags)
         records(log)
         for mode in ("withhold", "truncate"):
             shutil.rmtree(workspace / "target", ignore_errors=True)
             output = check(instrumented, workspace, {**env, "BOUNDARY_FACT_GAP": mode}, 2, *flags)
             assert_trusted_finding(output)
+            assert "app::idle" not in output, output
             assert "driver_io_error" in output and "withheld" in output and "compile_failed" not in output, output
             trace = records(log)
             runs = [row for row in trace if row["role"] == "cargo"]
@@ -311,6 +320,8 @@ def run(cli: Path):
         output = check(instrumented, workspace, env, 2, *flags)
         assert_trusted_finding(output)
         assert "compile_failed" in output and "withheld" in output, output
+        assert "app::idle" not in output, output
+        policy.write_text(original_policy)
         assert any(row["role"] == "cargo" and row["status"] != 0 for row in records(log))
 
         (workspace / "withheld" / "src" / "lib.rs").write_text("pub fn healthy() {}\n")

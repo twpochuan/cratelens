@@ -125,9 +125,10 @@ fn analyze_selected(
                 }
             }
         }
-        let complete = missing_usage.is_empty() && runs.iter().all(|run| run.analysis.complete());
+        let usage_ready =
+            missing_usage.is_empty() && runs.iter().all(|run| run.analysis.usage_ready);
         let mut reached = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
-        if complete {
+        if usage_ready {
             for run in &runs {
                 for (id, observation) in &run.analysis.usage {
                     reached
