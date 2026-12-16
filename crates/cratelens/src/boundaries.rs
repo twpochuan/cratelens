@@ -2,7 +2,7 @@ mod bindings;
 mod graph;
 mod rules;
 
-use crate::judge::{Reference, matches as path_matches};
+use crate::judge::{CountChecks, Reference, matches as path_matches};
 use crate::report::Finding;
 pub(crate) use bindings::link_bindings;
 pub(crate) use rules::{
@@ -17,13 +17,12 @@ pub(crate) struct BoundaryResult {
     pub findings: Vec<Finding>,
     pub gaps: Vec<String>,
     pub count_gaps: BTreeSet<String>,
+    counts: CountChecks,
 }
 
 impl BoundaryResult {
     fn record(&mut self, r: &Reference, hit: Finding) {
-        if let Some(gap) = &r.count_gap {
-            self.count_gaps.insert(gap.to_string());
-        }
+        self.counts.hit(&hit, r.count_evidence.as_ref());
         self.findings.push(hit);
     }
 }
@@ -134,6 +133,7 @@ impl BoundaryPolicy {
                 &mut result.count_gaps,
             );
         }
+        std::mem::take(&mut result.counts).finish(&mut result.count_gaps);
         result.findings = crate::judge::distinct(result.findings);
         result.gaps.sort();
         result.gaps.dedup();

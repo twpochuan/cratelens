@@ -16,7 +16,10 @@ pub(super) fn gates(tokens: &TokenStream, sites: &mut Vec<Span>) -> bool {
     let mut items = tokens.iter();
     match (items.next(), items.next()) {
         // An attribute supplied by the caller may itself be a cfg.
-        (Some(TokenTree::Token(name, _)), _) if name.kind == TokenKind::Dollar => true,
+        (Some(TokenTree::Token(name, _)), _) if name.kind == TokenKind::Dollar => {
+            sites.push(name.span);
+            true
+        }
         (Some(TokenTree::Token(name, _)), Some(TokenTree::Delimited(_, _, _, args))) => {
             name.is_ident_named(sym::cfg)
                 || name.is_ident_named(sym::cfg_attr) && has_cfg(args, sites)

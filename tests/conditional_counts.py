@@ -92,6 +92,10 @@ only_from=[]
         assert (row["observed"], row["allowed"], row["open"]) == (2, 1, 1), row
 
     shared_source(ws / "paired", checks, run)
+    matching_units(ws, cli, run, checks, direct, cycle)
+    declarations(ws, cli, run, checks)
+    guards(ws, cli, run, checks, direct)
+    branches(ws, cli, run, checks, direct)
 
 
 def shared_source(root, checks, run):
@@ -138,3 +142,248 @@ to=["paired::{module}::write"]
     targets = json.loads(run(checks, root, 1))
     assert not targets["coverage"]["gaps"]
     assert [c["observed"] for c in targets["waiver_counts"]] == [2, 2]
+
+
+def matching_units(ws, cli, run, checks, direct, cycle):
+    # Conditional copies can resolve to different sources or definitions.
+    # A single match is precise even if two builds share the template.
+    source = ws / "src/lib.rs"
+    policy = ws / "cratelens.toml"
+    template = """pub mod infra {
+    pub fn write() { #[cfg(test)] crate::calls::back(); }
+    pub fn read() { #[cfg(test)] crate::calls::back(); }
+}
+pub mod calls {
+    #[cfg(test)] use crate::infra::write as dispatch;
+    #[cfg(not(test))] use crate::infra::read as dispatch;
+    macro_rules! batch { ($($name:ident => $skip:meta),+) => {
+        $( #[cfg_attr($skip, cfg(any()))] pub fn $name() { dispatch(); } )+
+    } }
+    batch!(send => not(test), OTHER => test);
+    pub fn back() {}
+}
+"""
+    # Test both a changing target and a changing caller. Only one unit
+    # contributes to the cycle. Both matching policies can be waived.
+    selected = direct.replace("calls::**", "calls::send")
+    for other, dest in [("send", "read"), ("receive", "write")]:
+        code = template.replace("OTHER", other).replace("read as dispatch", dest + " as dispatch")
+        source.write_text(code, encoding="utf-8")
+        policy.write_text("version=1\n" + selected + cycle, encoding="utf-8")
+        result = json.loads(run(checks, ws, 1))
+        assert not result["coverage"]["gaps"]
+        counts = result["waiver_counts"]
+        assert {c["rule"] for c in counts} == {"direct", "gate", "cycle"}, counts
+        assert [c["observed"] for c in counts if c["rule"] == "direct"] == [1]
+        policy.write_text(reviewed(run([cli, "init"], ws)), encoding="utf-8")
+        assert json.loads(run(checks, ws))["verdict"] == "PASS"
+        # Both copies now contribute to the same logical direction.
+        source.write_text(code.replace("#[cfg(test)] crate", "crate"), encoding="utf-8")
+        policy.write_text("version=1\n" + cycle, encoding="utf-8")
+        conflict = json.loads(run(checks, ws, 2))
+        assert any("conditional macro" in g["detail"] for g in conflict["coverage"]["gaps"])
+        assert not run([cli, "init"], ws, 2)
+
+    # Observations A and B occur together in each unit, but swap targets.
+    # The two calls to First never use the same input. Counting the template
+    # before matching the rule would make the two differences cancel.
+    swap = """pub mod calls {
+    pub struct First;
+    pub struct Other;
+    impl First { pub fn write(){} }
+    impl Other { pub fn write(){} }
+    macro_rules! batch { ($($skip:meta => $a:ty,$b:ty);+) => {{ $({
+        #[cfg(test)] type Backend=$a;
+        #[cfg(not(test))] type Backend=$b;
+        #[cfg_attr($skip, cfg(any()))] Backend::write();
+    })+ }} }
+    pub fn submit(){ batch!(any()=>First,Other); }
+}
+"""
+    source.write_text(swap, encoding="utf-8")
+    policy.write_text("version=1\n" + direct.replace("infra::write", "calls::First::write"), encoding="utf-8")
+    policy.write_text(reviewed(run([cli, "init"], ws)), encoding="utf-8")
+    assert json.loads(run(checks, ws))["verdict"] == "PASS"
+    source.write_text(swap.replace("First,Other);", "First,Other;any()=>Other,First);"), encoding="utf-8")
+    report = json.loads(run(checks, ws, 2))
+    assert {c["rule"]: (c["observed"], c["allowed"]) for c in report["waiver_counts"]} == {
+        "direct": (1, 1), "gate": (1, 1)
+    }, report
+    assert not run([cli, "init"], ws, 2)
+
+
+def declarations(ws, cli, run, checks):
+    source = ws / "src/lib.rs"
+    policy = ws / "cratelens.toml"
+    rule = """version=1
+[[rules.unreferenced]]
+id="usage"
+from="macro_waiver::helper"
+roots=["macro_waiver::start"]
+include_tests=true
+severity="error"
+"""
+    template = """macro_rules! declare { ($($keep:meta),+) => {
+    $( #[cfg_attr(all(), cfg($keep))] fn helper() {} )+
+} }
+declare!(test,not(test));
+pub fn start() { #[cfg(not(test))] helper(); }
+"""
+    policy.write_text(rule, encoding="utf-8")
+    for call in ["#[cfg(not(test))] helper();", ""]:
+        source.write_text(template.replace("#[cfg(not(test))] helper();", call), encoding="utf-8")
+        report = json.loads(run(checks, ws, 2))
+        assert [c["observed"] for c in report["waiver_counts"]] == ([] if call else [1]), report
+        assert report["coverage"]["usage_only_gap"]
+        assert any("declarations" in g["detail"] for g in report["coverage"]["gaps"])
+        assert not run([cli, "init"], ws, 2)
+    for code, selected in [
+        (template, rule.replace("true", "false")),
+        (template.replace("#[cfg(not(test))] ", ""), rule),
+        (template.replace("test,not(test)", "all()"), rule),
+    ]:
+        source.write_text(code, encoding="utf-8")
+        policy.write_text(selected, encoding="utf-8")
+        assert json.loads(run(checks, ws))["verdict"] == "PASS"
+
+    # Each build by itself sees just one declaration. Compare the evidence
+    # between named scenarios before carrying a use from one to the other.
+    source.write_text(template.replace("test", 'feature="extra"'), encoding="utf-8")
+    scenarios = '[scenarios.default]\n[scenarios.extended]\nfeatures=["extra"]\n'
+    policy.write_text(rule.replace("true", "false") + scenarios, encoding="utf-8")
+    report = json.loads(run(checks, ws, 2))
+    assert set(report["scenarios"]) == {"default", "extended"}
+    for scenario in report["scenarios"].values():
+        assert scenario["coverage"]["usage_only_gap"] and scenario["verdict"] == "INCOMPLETE"
+
+    source.write_text(template.replace("test", 'feature="extra"')
+                      .replace('#[cfg(not(feature="extra"))] helper();', ''), encoding="utf-8")
+    independent = json.loads(run(checks, ws, 1))
+    for scenario in independent["scenarios"].values():
+        assert not scenario["coverage"]["gaps"]
+    assert [(c["scenario"], c["observed"]) for c in independent["waiver_counts"]] == [
+        ("default", 1), ("extended", 1)
+    ]
+    policy.write_text(reviewed(run([cli, "init"], ws)), encoding="utf-8")
+    assert json.loads(run(checks, ws))["verdict"] == "PASS"
+
+    # Within one scenario a legacy allowance cannot cover the unproven
+    # minimum, even if the two declarations are both unused.
+    source.write_text(template.replace("#[cfg(not(test))] helper();", "")
+                      .replace("test,not(test)", "all()"), encoding="utf-8")
+    policy.write_text(rule, encoding="utf-8")
+    policy.write_text(reviewed(run([cli, "init"], ws)), encoding="utf-8")
+    assert json.loads(run(checks, ws))["verdict"] == "PASS"
+    source.write_text(template.replace("#[cfg(not(test))] helper();", ""), encoding="utf-8")
+    result = json.loads(run(checks, ws, 2))
+    count, = result["waiver_counts"]
+    assert count["observed"] == count["allowed"] == 1 and count["open"] == 0
+    assert result["coverage"]["usage_only_gap"]
+    assert not run([cli, "init"], ws, 2)
+
+
+def guards(ws, cli, run, checks, direct):
+    # Keep the same public evidence keys. Only the conditional inputs change.
+    source = ws / "src/lib.rs"
+    policy = ws / "cratelens.toml"
+    prelude = """pub mod infra {
+    pub fn write() {}
+    pub fn mark() {}
+}
+pub mod calls {
+    macro_rules! guarded { ($target:expr; $($g:meta),+) => {{
+        $( #[cfg_attr(all(),cfg($g))] { crate::infra::mark(); $target; } )+
+    }} }
+    macro_rules! by_attr { ($($g:meta),+) => {{ $( #[$g] crate::infra::write(); )+ }} }
+    macro_rules! by_value { ($($g:literal),+) => {{
+        $( #[cfg_attr(any(all(test,target_endian=$g),all(not(test),not(target_endian=$g))),cfg(any()))] crate::infra::write(); )+
+    }} }
+    macro_rules! swap { ($($g:meta => $h:meta),+) => {{
+        $( #[cfg_attr($g, cfg(any()))] #[cfg_attr($h, cfg(all()))] crate::infra::write(); )+
+    }} }
+    macro_rules! relay { () => { swap!(PAIRS) } }
+    macro_rules! optional { ($($g:meta),+) => {{
+        $( #[cfg_attr(test,cfg_attr($g,cfg(any())))] crate::infra::write(); )+
+    }} }
+    pub fn caller() { guarded!(crate::infra::write(); GUARDS); }
+    pub fn attributes() { by_attr!(ATTRS); }
+    pub fn literals() { by_value!(VALUES); }
+    pub fn wrapper() { relay!(); }
+    pub fn shared() { optional!(any()); }
+}
+"""
+
+    def write(copies, mark):
+        params = [('PAIRS', 'any()=>all()', 'test=>not(test),not(test)=>test'),
+                  ('GUARDS', 'all()', 'test,not(test)'),
+                  ('ATTRS', 'cfg_attr(any(),cfg(any()))',
+                   'cfg_attr(test,cfg(any())),cfg_attr(not(test),cfg(any()))'),
+                  ('VALUES', '"little"', '"little","big"')]
+        code = prelude if mark else prelude.replace("crate::infra::mark(); ", "")
+        for name, single, two in params:
+            code = code.replace(name, two if copies else single)
+        source.write_text(code, encoding="utf-8")
+
+    policy.write_text("version=1\n" + direct, encoding="utf-8")
+    write(False, True)
+    policy.write_text(reviewed(run([cli, "init"], ws)), encoding="utf-8")
+    assert json.loads(run(checks, ws))["verdict"] == "PASS"
+    for mark in (True, False):
+        write(True, mark)
+        data = json.loads(run(checks, ws, 2))
+        lines = source.read_text(encoding="utf-8").splitlines()
+        expected = {i for i, line in enumerate(lines, 1)
+                    if any(f"pub fn {name}()" in line for name in ("caller", "attributes", "literals", "wrapper"))}
+        gaps = data["coverage"]["gaps"]
+        assert len(gaps) == len(expected) and all("confirmed minimum" in g["detail"] for g in gaps), gaps
+        for line in expected:
+            assert any(f"lib.rs:{line}:" in g["detail"] for g in gaps), gaps
+        assert len(data["waiver_counts"]) == 10, data["waiver_counts"]
+        for count in data["waiver_counts"]:
+            assert (count["observed"], count["allowed"], count["open"]) == (1, 1, 0), count
+            if count["key"]["source"].endswith("::caller"):
+                assert count["key"]["origin"] == "source"
+        assert not run([cli, "init"], ws, 2)
+
+
+def branches(ws, cli, run, checks, direct):
+    # Both the macro and its constant call have a surviving branch input.
+    source = ws / "src/lib.rs"
+    policy = ws / "cratelens.toml"
+    template = """pub mod calls {
+    macro_rules! batch { ($($skip:meta => $flag:expr),+) => {{
+        $( #[cfg_attr($skip,cfg(any()))] ACTION!($flag); )+
+    }} }
+    pub fn run(a:bool, b:bool) { batch!(ROWS); }
+}
+"""
+    for target, actions in [
+        ("core::panicking::panic", ["assert", "debug_assert"]),
+        ("core::macros::builtin::assert", ["assert"]),
+        ("core::macros::debug_assert", ["debug_assert"]),
+    ]:
+        for action in actions:
+            code = template.replace("ACTION", action)
+            policy.write_text("version=1\n" + direct.replace("macro_waiver::infra::write", target), encoding="utf-8")
+            source.write_text(code.replace("ROWS", "any()=>a"), encoding="utf-8")
+            policy.write_text(reviewed(run([cli, "init"], ws)), encoding="utf-8")
+            assert json.loads(run(checks, ws))["verdict"] == "PASS"
+            source.write_text(code.replace("ROWS", "test=>a,not(test)=>b"), encoding="utf-8")
+            data = json.loads(run(checks, ws, 2))
+            assert {c["rule"] for c in data["waiver_counts"]} == {"direct", "gate"}
+            for count in data["waiver_counts"]:
+                assert (count["observed"], count["allowed"], count["open"]) == (1, 1, 0)
+            assert not run([cli, "init"], ws, 2)
+
+    # A conditional sibling does not identify the separate write.
+    prefix = """pub mod infra { pub fn write() {} pub fn mark() {} }
+macro_rules! custom { ($flag:expr) => {{
+    #[cfg(test)] if !$flag { crate::infra::mark() }
+    if true { crate::infra::write() }
+}} }
+"""
+    source.write_text(prefix + template.replace("ACTION", "custom").replace("ROWS", "any()=>a"), encoding="utf-8")
+    policy.write_text("version=1\n" + direct, encoding="utf-8")
+    result = json.loads(run(checks, ws, 1))
+    assert not result["coverage"]["gaps"]
+    assert [c["observed"] for c in result["waiver_counts"]] == [1, 1]

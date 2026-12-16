@@ -379,10 +379,14 @@ substituted lint can look like a selector. Use a fixed
 attribute, put the guarded invocation inside a block such as
 #[cfg(test)] { log!(value); } or split the call sites, then recheck.
 
-A guard on a nested invocation such as #[cfg($condition)] via!(); can
-disappear. If repetitions then look identical across builds, the report
-and draft can undercount calls even in strict mode. Check the expected
-static count. If unsure, split the call sites or avoid a waiver."#,
+An uncertain declaration can also prevent unreferenced from proving
+whether an item is unused. Give the declarations distinct names or sites.
+
+A guard directly on a nested call such as #[cfg($condition)] via!();
+or #[cfg($condition)] assert!(ENABLED); can disappear. If repetitions
+then look identical across builds, the report and draft can undercount
+calls even in strict mode. Check the expected static count. If unsure,
+split the call sites or avoid a waiver."#,
     ),
     (
         "reports",

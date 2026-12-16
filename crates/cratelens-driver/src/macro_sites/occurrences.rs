@@ -15,6 +15,9 @@ pub(crate) struct Expansions {
     roots: BTreeMap<BytePos, Span>,
     nested: HashMap<SyntaxContext, Vec<Span>>,
     matched: HashMap<HirId, Option<u64>>,
+    conditions: HashMap<HirId, Option<u64>>,
+    markers: HashMap<ExpnId, Option<u64>>,
+    branches: HashMap<HirId, u64>,
     templates: Templates,
     parameters: HashMap<LocalDefId, Vec<Parameter<LocalDefId>>>,
 }
@@ -229,7 +232,27 @@ impl Expansions {
                 self.substitutions(tcx, site.source_callsite(), call).direct
             });
             if direct.is_empty() {
-                break;
+                // The invocation may first appear on a statement outside
+                // the branch. Only a unique input can speak for it.
+                if self
+                    .templates
+                    .at(tcx, caller)
+                    .is_some_and(|t| t.selects_iteration(caller))
+                {
+                    if let Some(witness) = self.branch_input(tcx, call, expn) {
+                        self.branches.insert(call, witness);
+                        self.markers
+                            .entry(expn)
+                            .and_modify(|old| {
+                                if *old != Some(witness) {
+                                    *old = None;
+                                }
+                            })
+                            .or_insert(Some(witness));
+                    }
+                    break;
+                }
+                continue;
             }
             if projected {
                 if self.selected(tcx, caller) {
@@ -265,6 +288,34 @@ impl Expansions {
             .collect()
     }
 
+    // A call with constant arguments can be inside an input-dependent
+    // branch. Never use a sibling branch to identify that call.
+    fn branch_input(&mut self, tcx: TyCtxt<'_>, call: HirId, expn: ExpnId) -> Option<u64> {
+        let mut child = call;
+        for (id, node) in tcx
+            .hir_parent_iter(call)
+            .take_while(|(p, _)| p.owner == call.owner)
+        {
+            if let hir::Node::Expr(expr) = node
+                && let hir::ExprKind::If(cond, ..) = expr.kind
+            {
+                if child == cond.hir_id || !emitted_by(expr.span, expn) {
+                    return None;
+                }
+                if let Some(witness) = self.conditions.get(&cond.hir_id) {
+                    return *witness;
+                }
+                let invocation = expr.span.source_callsite();
+                let direct = self.substitutions(tcx, invocation, cond.hir_id).direct;
+                let witness = (!direct.is_empty()).then(|| fingerprint(&direct));
+                self.conditions.insert(cond.hir_id, witness);
+                return witness;
+            }
+            child = id;
+        }
+        None
+    }
+
     pub(super) fn identify(
         &mut self,
         tcx: TyCtxt<'_>,
@@ -272,7 +323,7 @@ impl Expansions {
         site: Span,
         output: Option<ExpnId>,
         hash: &mut DefaultHasher,
-    ) -> Option<(BTreeSet<BytePos>, Option<ExpnId>)> {
+    ) -> Option<(u64, Option<ExpnId>)> {
         let (repetition, independent) = self.repetition(tcx, site)?;
         let invocation = site.source_callsite();
         let call = input_node(tcx, id);
@@ -341,6 +392,14 @@ impl Expansions {
         }
         if let Some(expn) = output {
             self.outputs.get(&expn).hash(hash);
+            if selected && !self.outputs.contains_key(&expn) {
+                return self
+                    .markers
+                    .get(&expn)
+                    .copied()
+                    .flatten()
+                    .map(|w| (w, output));
+            }
             return None;
         }
 
@@ -373,7 +432,12 @@ impl Expansions {
         if independent && !inputs.direct.is_empty() {
             inputs.uncertain.clear();
         }
-        selected.then_some((inputs.uncertain, enclosing))
+        let empty = inputs.direct.is_empty() && inputs.uncertain.is_empty();
+        let mut evidence = fingerprint(&inputs.uncertain);
+        if empty && let Some(&witness) = self.branches.get(&call?) {
+            evidence = witness;
+        }
+        selected.then_some((evidence, enclosing))
     }
 }
 

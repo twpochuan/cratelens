@@ -229,7 +229,7 @@ pub(super) fn reconcile(
     let mut owners = BTreeMap::<String, Rc<str>>::new();
     let mut inputs = BTreeMap::<String, BTreeSet<PathBuf>>::new();
     let mut observations = Vec::new();
-    let mut ambiguous = BTreeMap::<u64, String>::new();
+    let mut ambiguous = BTreeSet::new();
     for artifact in &build.artifacts {
         let Some(package) = packages.get(&artifact.package_id) else {
             continue;
@@ -313,12 +313,7 @@ pub(super) fn reconcile(
                     ));
                 }
                 if normalized && unit.refs.iter().all(valid_reference) {
-                    for template in unit.ambiguous_templates.into_iter().map(scoped) {
-                        let name = ambiguous.entry(template).or_default();
-                        if name.is_empty() || label < *name {
-                            name.clone_from(&label);
-                        }
-                    }
+                    ambiguous.extend(unit.ambiguous_templates.into_iter().map(scoped));
                     // Test harnesses and normal builds of the same Cargo
                     // target share approvals. Sibling targets never do.
                     if let Some(first) = unit.refs.first() {

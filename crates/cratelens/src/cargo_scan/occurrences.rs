@@ -1,4 +1,4 @@
-use crate::judge::{Identity, Reference};
+use crate::judge::{Conditional, Identity, Reference};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
@@ -63,7 +63,7 @@ fn shadows(references: &mut [Reference]) {
 pub(super) fn reconcile(
     references: &mut [Reference],
     observations: Vec<(std::ops::Range<usize>, String)>,
-    ambiguous: BTreeMap<u64, String>,
+    ambiguous: BTreeSet<u64>,
 ) {
     shadows(references);
     let mut routes = BTreeMap::<u64, BTreeSet<u64>>::new();
@@ -81,13 +81,10 @@ pub(super) fn reconcile(
                 .or_insert_with(|| r.forwarded.iter().map(|&(path, _)| path).collect());
         }
     }
-    let mut prior = BTreeMap::new();
-    let mut gaps = BTreeMap::<u64, Rc<str>>::new();
-    let mut guards = BTreeMap::<_, Counts>::new();
     for (range, label) in observations {
         let unit = range.start;
         let refs = &mut references[range];
-        let mut local = BTreeMap::<_, BTreeMap<_, usize>>::new();
+        let label: Rc<str> = label.into();
         for r in refs.iter_mut() {
             let template = r.occurrence.0;
             let instance = r.substitution.take();
@@ -96,10 +93,8 @@ pub(super) fn reconcile(
                 .map(|(kind, value)| ((kind, 0), value))
                 .collect::<Vec<_>>();
             let mut forwarded = std::mem::take(&mut r.forwarded);
-            let unresolved = ambiguous.get(&template);
-            if unresolved.is_none()
-                && let Some(instance) = instance
-            {
+            let unresolved = ambiguous.contains(&template);
+            if !unresolved && let Some(instance) = instance {
                 // A constant arm can erase the common path of two other
                 // observations. Retain their evidence for conflict checks.
                 forwarded.retain(|&(path, value)| {
@@ -121,22 +116,16 @@ pub(super) fn reconcile(
                 (r.occurrence.0, leaf).hash(&mut hash);
                 r.occurrence.0 = hash.finish();
             }
-            let site = r.occurrence.0;
-            if let Some(name) = unresolved {
-                if prior.insert(site, unit).is_some_and(|other| other != unit) {
-                    gaps.entry(site).or_insert_with(|| format!(
-                        "driver_io_error: {name}: ambiguous conditional macro substitutions across units at {}:{}:{}, showing confirmed minimum counts", r.file, r.line, r.column
-                    ).into());
-                }
-            } else {
-                for (kind, value) in evidence {
-                    let key = (site, kind, r.file.clone(), r.line, r.column);
-                    *local.entry(key).or_default().entry(value).or_default() += 1;
-                }
+            // Keep conflicting evidence local to each observation until
+            // the rule has selected the references it actually combines.
+            if unresolved || !evidence.is_empty() {
+                r.count_evidence = Some(Rc::new(Conditional {
+                    unit,
+                    label: label.clone(),
+                    unresolved,
+                    inputs: evidence,
+                }));
             }
-        }
-        for (key, observed) in local {
-            guards.entry(key).or_default().observe(observed, &label);
         }
         // Two references in one unit can have the same displayed location
         // and different routes. Preserve both before combining units.
@@ -148,46 +137,6 @@ pub(super) fn reconcile(
                 r.occurrence.1 = rank;
             }
         }
-    }
-    for ((site, _, file, line, column), counts) in guards {
-        if counts.conflict() {
-            gaps.entry(site).or_insert_with(|| format!(
-                "driver_io_error: {}: incompatible conditional macro evidence across units at {file}:{line}:{column}, split the call sites and recheck", counts.label
-            ).into());
-        }
-    }
-    // A later unit can invalidate an earlier match. Keep this uncertainty
-    // on every copy until a rule actually needs its occurrence count.
-    if !gaps.is_empty() {
-        for r in references {
-            r.count_gap = gaps.get(&r.occurrence.0).cloned();
-        }
-    }
-}
-
-#[derive(Default)]
-struct Counts {
-    maxima: BTreeMap<u64, usize>,
-    largest: usize,
-    label: String,
-}
-
-impl Counts {
-    fn observe(&mut self, values: BTreeMap<u64, usize>, label: &str) {
-        self.largest = self.largest.max(values.values().sum());
-        for (value, count) in values {
-            let seen = self.maxima.entry(value).or_default();
-            *seen = (*seen).max(count);
-        }
-        if self.label.is_empty() || label < self.label.as_str() {
-            label.clone_into(&mut self.label);
-        }
-    }
-
-    // AAB and ABB require incompatible copies. AAB already covers AB.
-    // A conflict cannot establish a larger grantable count.
-    fn conflict(&self) -> bool {
-        self.maxima.values().sum::<usize>() > self.largest
     }
 }
 
@@ -202,26 +151,4 @@ fn site(r: &Reference) -> impl Ord + '_ {
         r.origin_key.name(&r.origin),
         r.occurrence.0,
     )
-}
-
-#[test]
-fn reconcile_repeated_witnesses_in_either_unit_order() {
-    for (a, b, conflict) in [
-        ("aab", "abb", true),
-        ("aab", "ab", false),
-        ("aab", "baa", false),
-        ("ab", "bc", true),
-    ] {
-        for units in [[a, b], [b, a]] {
-            let mut counts = Counts::default();
-            for unit in units {
-                let mut observed = BTreeMap::new();
-                for witness in unit.bytes() {
-                    *observed.entry(u64::from(witness)).or_default() += 1;
-                }
-                counts.observe(observed, unit);
-            }
-            assert_eq!(counts.conflict(), conflict, "{units:?}");
-        }
-    }
 }

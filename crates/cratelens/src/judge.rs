@@ -1,4 +1,7 @@
+mod counts;
 mod identity;
+
+pub(crate) use counts::{Conditional, Copies, CountChecks};
 
 use crate::report::{Finding, Location, Paths};
 pub(crate) use identity::{Identity, ScanName};
@@ -52,7 +55,7 @@ pub(crate) struct Reference {
     #[serde(default)]
     pub uncertain_parameter: bool,
     #[serde(skip)]
-    pub count_gap: Option<Rc<str>>,
+    pub count_evidence: Option<Rc<Conditional>>,
     pub categories: (String, String),
     pub source_index: u32,
     pub target_index: u32,
@@ -348,18 +351,18 @@ pub(crate) fn direct(
     gaps: &mut BTreeSet<String>,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
+    let mut counts = CountChecks::default();
     for rule in rules {
         for r in refs.iter().filter(|r| r.is_dependency()) {
             if (matches(&rule.from, &r.source_module) || matches(&rule.from, &r.source))
                 && let Some(hit) = r.denied(&rule.to, &rule.id, &rule.reason)
             {
-                if let Some(gap) = &r.count_gap {
-                    gaps.insert(gap.to_string());
-                }
+                counts.hit(&hit, r.count_evidence.as_ref());
                 findings.push(hit);
             }
         }
     }
+    counts.finish(gaps);
     distinct(findings)
 }
 

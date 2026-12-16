@@ -188,6 +188,38 @@ pub(crate) fn occurrence_site(
     }
 }
 
+// A whole expression supplied by the caller can retain source hygiene
+// inside a guarded block. Only use the enclosing expansion for matching.
+// The original call still determines its location and origin.
+pub(crate) fn template_site(
+    tcx: TyCtxt<'_>,
+    id: HirId,
+    site: Span,
+    sites: &mut Expansions,
+) -> Option<Span> {
+    if site.from_expansion() {
+        return Some(site);
+    }
+    std::iter::once(id)
+        .chain(tcx.hir_parent_id_iter(id))
+        .take_while(|p| p.owner == id.owner)
+        .find_map(|node| {
+            let attrs = tcx.hir_attrs(node);
+            let trace = hir::find_attr!(attrs, CfgAttrTrace(t) => t)?;
+            // Prefer the outer attribute. A nested cfg_attr may be
+            // present in just one build of a shared expression.
+            trace
+                .iter()
+                .map(|(_, attr)| *attr)
+                .filter(|a| {
+                    a.from_expansion()
+                        && a.source_callsite().contains(site)
+                        && sites.can_remove(tcx, *a)
+                })
+                .max_by_key(|a| a.hi() - a.lo())
+        })
+}
+
 // Distinct cfg branches can share an outer call site. Identify the template
 // spans on the way out, using file offsets rather than session-global IDs.
 pub(crate) struct Identity {
@@ -235,7 +267,7 @@ pub(crate) fn template(
         span = span.ctxt().outer_expn_data().call_site;
     }
     let mut optional = None;
-    let mut predicates = BTreeSet::new();
+    let mut predicates = [BTreeSet::new(), BTreeSet::new()];
     // Repetitions can substitute different cfg predicates at the same span.
     // Hash rustc's spelling, not its session-local spans and symbol IDs.
     // Optional cfg_attr output can vary even when the same call survives.
@@ -247,11 +279,22 @@ pub(crate) fn template(
                     && !output.is_some_and(|expn| emitted_by(*attr, expn))
                     && sites.can_remove(tcx, *attr)
                 {
+                    // A wrapper or a substituted literal can retain the
+                    // predicate value without a caller-relative position.
+                    let mut witness = DefaultHasher::new();
+                    hash_site(tcx, paths, *attr, &mut witness);
+                    cfg.to_string().hash(&mut witness);
                     conditions::predicate_sources(cfg, &mut |input| {
                         if span.contains(input) {
-                            predicates.insert(input.lo() - span.lo());
+                            (input.lo() - span.lo()).hash(&mut witness);
                         }
                     });
+                    // An optional inner trace may be absent in one unit.
+                    // Keep it separate from the enclosing predicate.
+                    let nested = trace
+                        .iter()
+                        .any(|(_, outer)| outer.contains(*attr) && !outer.source_equal(*attr));
+                    predicates[usize::from(nested)].insert(witness.finish());
                 }
             }
         }
@@ -293,8 +336,10 @@ pub(crate) fn template(
     let mut conditional = Vec::new();
     // A condition can survive even when cfg_attr did not emit a cfg.
     // Conflicting predicates disprove a match without granting a new site.
-    if !predicates.is_empty() {
-        conditional.push((4, fingerprint(&predicates)));
+    for (kind, values) in [4, 5].into_iter().zip(&predicates) {
+        if !values.is_empty() {
+            conditional.push((kind, fingerprint(values)));
+        }
     }
     if let Some(optional) = optional {
         conditional.push((0, optional.finish()));
@@ -302,7 +347,7 @@ pub(crate) fn template(
     let mut emitter = output;
     if let Some((inputs, enclosing)) = projection {
         emitter = enclosing;
-        conditional.push((1, fingerprint(&inputs)));
+        conditional.push((1, inputs));
     }
     let direct = (instance != template).then_some(instance);
     if let Some(expn) = emitter

@@ -266,12 +266,14 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             |id, def, span| self.record(id, def, span, "macro", Vec::new()),
         );
         // References are append-only until the sort, including those from reconciliation.
-        let ids = self
-            .templates
-            .iter()
-            .filter_map(|&(index, id, ..)| (self.references[index].kind != "macro").then_some(id));
+        let ids = self.templates.iter().filter_map(|&(index, id, site, _)| {
+            (site.from_expansion() && self.references[index].kind != "macro").then_some(id)
+        });
         sites.outputs(self.tcx, ids);
         for (index, id, site, original) in self.templates.drain(..) {
+            let Some(site) = crate::macro_sites::template_site(self.tcx, id, site, sites) else {
+                continue;
+            };
             let r = &mut self.references[index];
             let key = crate::macro_sites::template(
                 self.tcx,
@@ -339,7 +341,8 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         via.retain(|path| path != &target);
         via.sort();
         via.dedup();
-        if !site.ctxt().is_root() {
+        if site.from_expansion() || matches!(self.tcx.hir_node(id), Node::Expr(_) | Node::Block(_))
+        {
             self.templates.push((self.references.len(), id, site, span));
         }
         let unit = self.tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE);

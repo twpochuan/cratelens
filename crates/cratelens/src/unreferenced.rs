@@ -77,6 +77,7 @@ pub(crate) struct Observation {
     possible: BTreeSet<ItemKey>,
     pending: BTreeMap<Site, BTreeMap<String, Members>>,
     confirmed: Vec<Candidate>,
+    conditional: Vec<sites::ConditionalItem>,
     pub uncertain: bool,
 }
 
@@ -261,6 +262,15 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
         let used = reached.contains(&node);
         let selected = reference.selected_by(&rule.from);
         let ambiguous = selected && !used && possible.contains(&node);
+        let mut conditional = |site: &ItemKey, owner: &Option<Anchor>| {
+            if (selected || used)
+                && let Some(copy) = &reference.count_evidence
+            {
+                result
+                    .conditional
+                    .push(((site.clone(), owner.clone()), used, copy.clone()));
+            }
+        };
         let symbol = reference.target_key.name(&reference.target);
         let paths = || {
             [
@@ -280,6 +290,7 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
                 .unwrap_or_else(|| symbol.rsplit("::").next().unwrap_or(""));
             let mut site = key.clone();
             site.name.0 = reference.owner_path(&format!("{}:{leaf}", reference.categories.1));
+            conditional(&site, &anchor);
             let members = result
                 .pending
                 .entry((site, anchor))
@@ -294,6 +305,7 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
             }
             continue;
         }
+        conditional(&key, &None);
         if used {
             result.reached.insert(key.clone());
         } else if ambiguous {
@@ -341,7 +353,7 @@ impl Observation {
                     .extend(units.into_values().map(|m| (i, m)));
             }
         }
-        let mut gaps = Vec::new();
+        let mut gaps = sites::declaration_gaps(rule, runs.iter().map(|run| &run.conditional));
         let mut ambiguous = false;
         for ((site, owner), units) in groups {
             let location = site.location;
