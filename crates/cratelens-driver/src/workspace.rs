@@ -30,6 +30,7 @@ struct Unit {
     ambiguous_templates: BTreeSet<u64>,
     unattributed_references: usize,
     api_gap: Option<String>,
+    default_inputs: BTreeMap<String, Vec<(u64, bool)>>,
     inactive_items: BTreeSet<(String, usize, usize, &'static str)>,
     unmatched_macro: Option<(String, usize, usize)>,
 }
@@ -113,7 +114,9 @@ impl Callbacks for Capture {
                 Some((file, line, column, condition))
             })
             .collect();
+        let pointers = self.sites.pointer_sites(tcx, &mut self.paths);
         let mut collector = Collector::new(tcx, &mut self.paths);
+        collector.pointers = pointers;
         if let Some(parameters) = self.sites.parameters(tcx) {
             collector.parameters = parameters;
         } else {
@@ -182,6 +185,7 @@ impl Callbacks for Capture {
             ambiguous_templates: std::mem::take(&mut self.sites.ambiguous),
             unattributed_references: collector.unattributed + missing_macros.len(),
             api_gap: collector.api_gap,
+            default_inputs: collector.default_inputs,
             unmatched_macro: missing_macros
                 .into_iter()
                 .filter_map(|span| self.paths.location(tcx.sess.source_map(), span))

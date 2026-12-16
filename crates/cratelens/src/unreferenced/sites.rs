@@ -86,8 +86,8 @@ pub(super) fn derived_owner(
 // declarations, while a written site stays fixed throughout one scan.
 #[derive(Default)]
 pub(super) struct MacroRoots {
-    anchors: BTreeSet<ItemKey>,
-    live: BTreeSet<ItemKey>,
+    anchors: BTreeSet<(String, ItemKey)>,
+    live: BTreeSet<(String, ItemKey)>,
     collisions: Vec<(String, Vec<(ItemKey, bool)>)>,
 }
 
@@ -104,14 +104,16 @@ impl MacroRoots {
                     .or_default()
                     .insert(format!("explicit: {name}"));
                 if r.written_macro() {
-                    evidence.anchors.insert(item_key(r));
+                    evidence.anchors.insert(((*name).into(), item_key(r)));
                 }
             }
         }
         for ((unit, name), group) in groups {
             if group.len() > 1 {
                 for r in group {
-                    if r.written_macro() && evidence.anchors.contains(&item_key(r)) {
+                    if r.written_macro()
+                        && evidence.anchors.contains(&((*name).into(), item_key(r)))
+                    {
                         entries
                             .entry((unit, r.target_index))
                             .or_default()
@@ -136,7 +138,7 @@ impl MacroRoots {
             let node = (unit, r.target_index);
             let key = item_key(r);
             if reached.contains(&node) && r.written_macro() {
-                self.live.insert(key.clone());
+                self.live.insert((name.into(), key.clone()));
             }
             // A root proven only by another scenario can identify the
             // declaration but cannot retroactively visit conditional edges.
@@ -157,19 +159,21 @@ impl MacroRoots {
         let mut live = BTreeSet::new();
         let mut collisions = Vec::new();
         for run in runs {
-            anchors.extend(&run.anchors);
-            live.extend(&run.live);
+            anchors.extend(run.anchors.iter().map(|(name, key)| (name, key)));
+            live.extend(run.live.iter().map(|(name, key)| (name, key)));
             collisions.extend(&run.collisions);
         }
         for (name, group) in collisions {
             // Independent callers may already account for both siblings.
             if group
                 .iter()
-                .all(|(key, pending)| !pending && live.contains(key))
+                .all(|(key, pending)| !pending && live.contains(&(name, key)))
             {
                 continue;
             }
-            let mut matches = group.iter().filter(|(key, _)| anchors.contains(key));
+            let mut matches = group
+                .iter()
+                .filter(|(key, _)| anchors.contains(&(name, key)));
             if !matches!(matches.next(), Some((_, false))) || matches.next().is_some() {
                 return Some(name);
             }

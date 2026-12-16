@@ -3,17 +3,18 @@ use crate::symbols::{api_kind, definition_path};
 use crate::workspace_paths::WorkspacePaths;
 use rustc_hir::def::{DefKind, Res};
 use rustc_hir::def_id::{DefId, LocalDefId};
-use rustc_hir::{self as hir, ExprKind, HirId, ItemKind, Node, QPath};
+use rustc_hir::{self as hir, HirId, ItemKind, Node, QPath};
 use rustc_middle::ty::{self, TyCtxt, TypeckResults};
 use rustc_span::hygiene::{ExpnId, ExpnKind};
 use rustc_span::{BytePos, Span, Symbol};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 mod api;
 mod arity;
 mod bindings;
 mod bounds;
+mod spelling;
 mod type_arguments;
 mod visit;
 
@@ -96,8 +97,10 @@ pub(crate) struct Collector<'a, 'tcx> {
     imports: HashMap<(LocalDefId, Symbol, DefId), Vec<LocalDefId>>,
     pub(crate) references: Vec<Reference>,
     pub(crate) parameters: HashMap<HirId, Span>,
+    pub(crate) pointers: HashMap<Span, Vec<u64>>,
     pub(crate) unattributed: usize,
     pub(crate) api_gap: Option<String>,
+    pub(crate) default_inputs: BTreeMap<String, Vec<(u64, bool)>>,
 }
 
 impl<'a, 'tcx> Collector<'a, 'tcx> {
@@ -116,8 +119,10 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             block_imports: HashMap::new(),
             imports: HashMap::new(),
             parameters: HashMap::new(),
+            pointers: HashMap::new(),
             unattributed: 0,
             api_gap: None,
+            default_inputs: BTreeMap::new(),
         }
     }
 
@@ -242,6 +247,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
                 id,
                 site,
                 r.kind == "macro",
+                r.occurrence.0,
                 sites,
                 self.paths,
             );
@@ -405,29 +411,6 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             reference.target = format!("@{kind}");
             reference.target_key = Identity::Plain;
         }
-    }
-
-    fn record_resolved(
-        &mut self,
-        id: HirId,
-        mut target: DefId,
-        span: Span,
-        mut kind: &'static str,
-        mut via: Vec<String>,
-    ) {
-        if let Node::Expr(expr) = self.tcx.hir_node(id)
-            && let Node::Expr(parent) = self.tcx.parent_hir_node(id)
-            && let ExprKind::Call(callee, _) = parent.kind
-            && callee.hir_id == id
-            && let Some(types) = self.types(id)
-            && let Some((declared, args)) = crate::compiler::function(types.expr_ty(expr))
-        {
-            kind = "call";
-            via.push(definition_path(self.tcx, self.nominal(target)));
-            via.push(definition_path(self.tcx, self.nominal(declared)));
-            target = args.map_or(declared, |args| self.dispatch(id, declared, args));
-        }
-        self.record(id, target, span, kind, via);
     }
 
     fn dispatch(&self, id: HirId, declared: DefId, args: ty::GenericArgsRef<'tcx>) -> DefId {

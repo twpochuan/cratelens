@@ -42,9 +42,9 @@ impl<'tcx> Visitor<'tcx> for Collector<'_, 'tcx> {
     fn visit_item(&mut self, item: &'tcx hir::Item<'tcx>) {
         if let Some(ident) = item.kind.ident() {
             self.marker(item.hir_id(), ident.span, "definition");
-        } else if matches!(item.kind, ItemKind::Use(..)) && item.span.from_expansion() {
-            // A generated glob or group may have no identifier. Its
-            // producer matters even if the macro first emitted a private item.
+        } else if matches!(item.kind, ItemKind::Use(..)) {
+            // A glob or group supplied to a generated module can
+            // have neither an identifier nor its own expansion.
             self.marker(item.hir_id(), item.span, "definition");
         }
         if matches!(item.kind, ItemKind::Use(..)) {
@@ -297,6 +297,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         });
         let mut via = Vec::new();
         let mut upstream = Vec::new();
+        let mut used = HashSet::new();
         for res in std::iter::once(path.res).chain(constructor) {
             let selected = hir::Path {
                 span: path.span,
@@ -325,6 +326,9 @@ impl<'tcx> Collector<'_, 'tcx> {
                     upstream: links.clone(),
                 });
             }
+            if leaf.is_none() {
+                used = route;
+            }
             if res == path.res {
                 via = paths;
                 upstream = links;
@@ -339,6 +343,7 @@ impl<'tcx> Collector<'_, 'tcx> {
             upstream.sort();
             upstream.dedup();
             reference.upstream = upstream;
+            reference.import_route(self.tcx, used.into_iter());
             if let Some(leaf) = leaf {
                 let label = leaf.label(path.res.ns());
                 reference.source_key = reference.source_key.imported(&reference.source, &label);

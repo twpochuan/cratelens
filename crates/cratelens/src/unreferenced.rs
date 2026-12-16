@@ -138,12 +138,15 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
                 }
             }
             for selector in &rule.roots {
-                if r.categories.1 == "macro" && selector == r.target_key.name(&r.target) {
+                if !r.selected_by(selector) {
+                    continue;
+                }
+                if r.categories.1 == "macro" && !selector.ends_with("**") {
                     exact
                         .entry((target.0, selector.as_str()))
                         .or_default()
                         .push(r);
-                } else if r.selected_by(selector) {
+                } else {
                     entries
                         .entry(target)
                         .or_default()
@@ -200,10 +203,6 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
             // A macro may contribute the export itself, even when it
             // did not generate the declaration being exported.
             exposed.entry(module).or_default().extend([source, target]);
-            // Follow only the selected imports, without exposing their siblings.
-            for &link in &r.route {
-                graph.entry(source).or_default().insert((source.0, link));
-            }
             exports.push((module, target, &r.source));
         } else if matches!(r.kind.as_str(), "api" | "api_hidden" | "usage_signature") {
             if !r.restricted_trait {
@@ -213,6 +212,9 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
             || r.kind == "construct"
         {
             graph.entry(source).or_default().insert(target);
+        }
+        for &link in &r.route {
+            graph.entry(source).or_default().insert((source.0, link));
         }
     }
     // Only a public route can expose a signature. A workspace-only

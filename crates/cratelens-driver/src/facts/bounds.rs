@@ -1,10 +1,12 @@
 use super::arity::arguments;
+use super::spelling::{Signatures, Spelling};
 use super::type_arguments::{Input, bound_arguments, object_arguments};
 use rustc_hir as hir;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::ty::{self, TyCtxt, Upcast};
 use rustc_span::Span;
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 fn trait_target(tcx: TyCtxt<'_>, id: DefId) -> Option<DefId> {
     let lang = tcx.lang_items();
@@ -67,7 +69,7 @@ fn collect<'tcx>(
                 }
             }
         }
-        for input in bound_arguments(tcx, id, &supplied, parents) {
+        for input in bound_arguments(tcx, id, &supplied, args, parents) {
             out.push((b.span(), Bound::Type(input)));
         }
         for c in args.constraints {
@@ -156,40 +158,67 @@ pub(super) fn signature_types<'tcx>(
     tcx: TyCtxt<'tcx>,
     input: Input<'tcx>,
     usage_only: bool,
-    out: &mut Vec<DefId>,
+    positions: &std::collections::HashMap<Span, Vec<u64>>,
+    out: &mut Vec<(DefId, u64)>,
+    uses: &mut Vec<super::type_arguments::Use>,
 ) -> Result<(), &'static str> {
     let mut result = Vec::new();
     let mut status = Ok(());
     // A short chain of aliases like B = fn(A, A) can double the work
     // at each level. Charge each scheduled input, including primitives.
     let mut remaining = 4096usize;
+    let mut source_budget = 4 * 4096 + 1;
     let mut exact = true;
-    let mut pending = vec![input];
+    let site = input.spelling(tcx);
+    let mut pending = vec![(input, 0, site)];
     let mut opaque = HashSet::new();
-    while let Some(input) = pending.pop() {
+    while let Some((input, slot, spelling)) = pending.pop() {
         exact &= input.exact;
         let syntax = input.syntax;
         let mut symbols = HashSet::new();
         let mut params = HashSet::new();
         let mut parts = input.ty.walk();
+        let mut signatures = None;
+        let mut next = |principal| -> Result<Option<Spelling<'tcx>>, &'static str> {
+            if signatures.is_none() {
+                signatures = Some(Signatures::collect(
+                    tcx,
+                    spelling.clone(),
+                    &mut source_budget,
+                )?);
+            }
+            let sites = signatures.as_mut().unwrap();
+            // The type walker may skip repeated marker objects.
+            while let Some(site) = sites.pop() {
+                if site.matches(principal) {
+                    return Ok(Some(site));
+                }
+            }
+            Ok(None)
+        };
         while let Some(arg) = parts.next() {
             let Some(part) = arg.as_type() else { continue };
             let before = pending.len();
-            let mut schedule = |input| -> Result<(), &'static str> {
+            let mut push = |input, position, ptr| -> Result<(), &'static str> {
                 remaining = remaining.checked_sub(1)
                     .ok_or("public type expansion exceeded 4096 inputs and results. Simplify nested callback aliases")?;
-                pending.push(input);
+                pending.push((input, position, ptr));
                 Ok(())
             };
-            let part = input.slot(tcx, part);
+            let mut schedule = |input: Input<'tcx>| {
+                let source = input.spelling(tcx);
+                push(input, slot, source)
+            };
             let target = match *part.kind() {
+                ty::Param(_) if input.ordinary() => continue,
                 ty::Param(p) => {
-                    let (nested, extra) = input.repeated(tcx, p.index, !params.insert(p.index));
+                    let (nested, extra) =
+                        input.repeated(tcx, p.index, !params.insert(p.index), slot, uses);
                     if nested {
                         parts.visited.clear();
                     }
-                    if let Some(extra) = extra {
-                        schedule(extra)?;
+                    if let Some((extra, site)) = extra {
+                        push(extra, slot, site)?;
                     }
                     continue;
                 }
@@ -197,13 +226,31 @@ pub(super) fn signature_types<'tcx>(
                 ty::Foreign(def) => def,
                 ty::FnPtr(sig, _) => {
                     parts.skip_current_subtree();
+                    if input.ordinary() {
+                        continue;
+                    }
                     // A later sibling can have the same interned wrapper.
                     // Revisit it only after opening a new signature slot.
                     parts.visited.clear();
-                    sig.skip_binder()
-                        .inputs_and_output
-                        .iter()
-                        .try_for_each(|ty| schedule(input.nested(ty, syntax)))?;
+                    let types = sig.skip_binder().inputs_and_output;
+                    let site = next(None)?;
+                    let written = site.as_ref().and_then(Spelling::pointer);
+                    let spans = written.and_then(|(t, _)| positions.get(&t.span.with_parent(None)));
+                    if spans.is_some_and(|spans| spans.len() + 1 != types.len()) {
+                        status = Err(
+                            "cannot match expanded function pointer parameters to the lowered signature",
+                        );
+                    }
+                    for (i, ty) in types.iter().enumerate() {
+                        let mut tag = slot;
+                        let source = site.as_ref().and_then(|s| s.parameter(i));
+                        if let Some(position) = spans.and_then(|v| v.get(i)) {
+                            let mut hash = DefaultHasher::new();
+                            (slot, position).hash(&mut hash);
+                            tag = hash.finish();
+                        }
+                        push(input.nested(ty, syntax), tag, source)?;
+                    }
                     continue;
                 }
                 ty::Dynamic(predicates, _) => {
@@ -213,15 +260,37 @@ pub(super) fn signature_types<'tcx>(
                         continue;
                     };
                     let tr = principal.skip_binder();
+                    let site = next(Some(tr.def_id))?;
+                    if input.ordinary() {
+                        symbols.insert(tr.def_id);
+                        continue;
+                    }
                     // The outer argument can make two symbolic
                     // projections one and the same concrete instance.
                     let projections: Vec<_> = predicates
                         .projection_bounds()
                         .map(|p| (p, input.actual(tcx, p)))
                         .collect();
-                    object_arguments(tcx, principal, projections.iter().map(|&(_, p)| p), &input)
-                        .into_iter()
-                        .try_for_each(&mut schedule)?;
+                    let explicit = site
+                        .as_ref()
+                        .map(|s| s.inputs(tcx, tr.def_id))
+                        .unwrap_or_default();
+                    let mut written = explicit.iter().cloned();
+                    for arg in object_arguments(
+                        tcx,
+                        principal,
+                        projections.iter().map(|&(_, p)| p),
+                        &input,
+                        &explicit,
+                        site.as_ref().and_then(|s| s.written_count(tr.def_id)),
+                    ) {
+                        let site = written.next().or_else(|| {
+                            arg.syntax
+                                .filter(|t| Some(t.hir_id) != syntax.map(|s| s.hir_id))
+                                .and_then(|_| arg.spelling(tcx))
+                        });
+                        push(arg, slot, site)?;
+                    }
                     let mut results = HashSet::new();
                     for (p, _) in projections
                         .into_iter()
@@ -230,7 +299,10 @@ pub(super) fn signature_types<'tcx>(
                         let p = p.skip_binder();
                         if let Some(ty) = p.term.as_type() {
                             let written = syntax.filter(|_| !implied(tcx, tr.def_id, p.def_id));
-                            schedule(input.nested(ty, written))?;
+                            let source = site
+                                .as_ref()
+                                .and_then(|s| s.result(tcx, tr.def_id, p.def_id));
+                            push(input.nested(ty, written), slot, source)?;
                         }
                     }
                     if pending.len() > before {
@@ -253,6 +325,9 @@ pub(super) fn signature_types<'tcx>(
                     // Opaque bounds carry written inputs even if rustc
                     // has merged their predicates. Never walk the body.
                     parts.skip_current_subtree();
+                    if input.ordinary() {
+                        continue;
+                    }
                     let first = opaque.insert(definition);
                     if !definition.is_local() {
                         if !first {
@@ -264,7 +339,7 @@ pub(super) fn signature_types<'tcx>(
                     for (_, bound) in opaque_bounds(tcx, definition) {
                         match bound {
                             Bound::Type(input) => schedule(input)?,
-                            Bound::Trait(id) if first => result.push(id),
+                            Bound::Trait(id) if first => result.push((id, slot)),
                             Bound::Trait(_) => {}
                         }
                     }
@@ -280,7 +355,7 @@ pub(super) fn signature_types<'tcx>(
             symbols.insert(target);
         }
         if !input.nested_only {
-            result.extend(symbols);
+            result.extend(symbols.into_iter().map(|id| (id, slot)));
         }
     }
     *out = result;

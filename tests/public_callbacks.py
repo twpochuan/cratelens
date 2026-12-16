@@ -227,15 +227,25 @@ pub fn client() {
     omitted = original.replace("&Local,&Local", "&dyn Pair<Input,Input>,&dyn Omitted", 1)
     mixed = original.replace("together(_: (&Local,&Local)", "together(_: (&Self,&Local)")
     client = caller.read_text()
-    variants = [foreign, child, other, fixed, omitted, mixed]
-    for source in [original, *variants]:
+    variants = [foreign, child, other, fixed, omitted]
+    for source in [original, *variants, mixed]:
         if source == mixed:
             caller.write_text(client.replace("together((&Input,", "together((&Holder(Box::new(Input)),"))
         code.write_text(source)
         subprocess.run(["cargo", "check", "--quiet", "--offline"], cwd=caller.parents[1], check=True)
     partial = foreign.replace("&Local,&peer", "&Known,&peer")
     nested = original + "pub fn extra(_: &peer::Wrap<fn(Input)>) {}"
-    for source in [*variants, original.replace("Defaulted<u8>", "Defaulted"), partial, nested]:
+    # Two local objects with different arities can be paired through
+    # Self and a type alias. Foreign or inherited arguments cannot.
+    for source, name, allowed in [(mixed, "together", 2),
+                                  (original.replace("Defaulted<u8>", "Defaulted"), "explicit", 1)]:
+        code.write_text(source)
+        report = check(root, 1, "--strict-waivers", "--base", baseline)
+        active, = [r for r in report["waiver_counts"] if r["open"]]
+        assert active["key"]["source"].split("::")[-1].split("@")[0] == name
+        assert (active["observed"], active["allowed"], active["open"]) == (3, allowed, 3 - allowed)
+        assert not report["coverage"]["gaps"]
+    for source in [*variants, partial, nested]:
         code.write_text(source)
         incomplete = check(root, 2, "--strict-waivers", "--base", baseline)
         assert incomplete["verdict"] == "INCOMPLETE"
@@ -345,5 +355,6 @@ fn unused() {}
     finding, = check(root, 1)["findings"]
     assert finding["kind"] == "unreferenced" and finding["paths"]["source"] == "demo::unused"
     code.write_text(original.replace("trait Internal", "pub trait Internal"))
-    missing = check(root, 2)
-    assert any("implicit trait object" in gap["detail"] for gap in missing["coverage"]["gaps"])
+    exposed = check(root, 1)
+    assert not exposed["coverage"]["gaps"]
+    assert sum(f["rule"] == "api" for f in exposed["findings"]) == 3, exposed

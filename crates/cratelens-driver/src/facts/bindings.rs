@@ -3,11 +3,34 @@ use crate::compiler::{self, Reexport};
 use crate::symbols::definition_path;
 use rustc_hir::def::{DefKind, Namespace, Res};
 use rustc_hir::def_id::{DefId, LocalDefId};
-use rustc_hir::{self as hir, HirId, ItemKind, Node};
-use rustc_span::{Symbol, kw};
+use rustc_hir::{self as hir, ExprKind, HirId, ItemKind, Node};
+use rustc_span::{Span, Symbol, kw};
 use std::collections::HashSet;
 
 impl<'tcx> Collector<'_, 'tcx> {
+    pub(super) fn record_resolved(
+        &mut self,
+        id: HirId,
+        mut target: DefId,
+        span: Span,
+        mut kind: &'static str,
+        mut via: Vec<String>,
+    ) {
+        if let Node::Expr(expr) = self.tcx.hir_node(id)
+            && let Node::Expr(parent) = self.tcx.parent_hir_node(id)
+            && let ExprKind::Call(callee, _) = parent.kind
+            && callee.hir_id == id
+            && let Some(types) = self.types(id)
+            && let Some((declared, args)) = crate::compiler::function(types.expr_ty(expr))
+        {
+            kind = "call";
+            via.push(definition_path(self.tcx, self.nominal(target)));
+            via.push(definition_path(self.tcx, self.nominal(declared)));
+            target = args.map_or(declared, |args| self.dispatch(id, declared, args));
+        }
+        self.record(id, target, span, kind, via);
+    }
+
     fn import_chain(&mut self, scope: HirId, name: Symbol, target: DefId) -> Vec<LocalDefId> {
         let module = self.tcx.parent_module(scope).to_local_def_id();
         // Each block's item bindings apply throughout the block, including before the use.

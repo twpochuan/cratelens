@@ -7,6 +7,28 @@ use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::{self as hir, HirId, ItemKind};
 use rustc_span::Span;
 
+impl super::Reference {
+    // Only the selected use leaves can keep their producers reachable.
+    pub(super) fn import_route(
+        &mut self,
+        tcx: rustc_middle::ty::TyCtxt<'_>,
+        route: impl Iterator<Item = LocalDefId>,
+    ) {
+        self.route = route
+            .filter(|&def| tcx.def_kind(def) == DefKind::Use)
+            .map(|def| {
+                tcx.local_def_id_to_hir_id(def)
+                    .owner
+                    .def_id
+                    .local_def_index
+                    .as_u32()
+            })
+            .collect();
+        self.route.sort_unstable();
+        self.route.dedup();
+    }
+}
+
 impl<'tcx> Collector<'_, 'tcx> {
     fn public_name(&self, definition: LocalDefId) -> String {
         let tcx = self.tcx;
@@ -58,14 +80,48 @@ impl<'tcx> Collector<'_, 'tcx> {
         kind: &'static str,
     ) {
         let mut targets = Vec::new();
-        if let Err(reason) =
-            signature_types(self.tcx, input, kind == "usage_signature", &mut targets)
-        {
+        let mut uses = Vec::new();
+        if let Err(reason) = signature_types(
+            self.tcx,
+            input,
+            kind == "usage_signature",
+            &self.pointers,
+            &mut targets,
+            &mut uses,
+        ) {
             self.api_gap
                 .get_or_insert_with(|| format!("{source}: {reason}"));
         }
-        for target in targets {
+        if !uses.is_empty()
+            && kind != "usage_signature"
+            && let Some((file, line, column)) = self
+                .paths
+                .location(self.tcx.sess.source_map(), span.source_callsite())
+        {
+            for usage in uses {
+                let mut key = format!(
+                    "{source} at {file}:{line}:{column} through {} argument {}",
+                    definition_path(self.tcx, usage.owner),
+                    usage.parameter
+                );
+                if let Some(site) = usage.argument
+                    && let Some((path, row, col)) =
+                        self.paths.location(self.tcx.sess.source_map(), site)
+                {
+                    key.push_str(&format!(" at {path}:{row}:{col}"));
+                }
+                self.default_inputs
+                    .entry(key)
+                    .or_default()
+                    .push((usage.slot, usage.counted));
+            }
+        }
+        for (target, slot) in targets {
+            let index = self.references.len();
             self.api_record(id, source, target, span, kind);
+            if let Some(reference) = self.references.get_mut(index) {
+                reference.occurrence.0 = slot;
+            }
         }
     }
 
@@ -203,19 +259,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         let index = self.references.len();
         self.api_record(id, &source, target, span, "usage_export");
         if let Some(hit) = self.references.get_mut(index) {
-            hit.route = route
-                .filter(|&def| self.tcx.def_kind(def) == DefKind::Use)
-                .map(|def| {
-                    self.tcx
-                        .local_def_id_to_hir_id(def)
-                        .owner
-                        .def_id
-                        .local_def_index
-                        .as_u32()
-                })
-                .collect();
-            hit.route.sort_unstable();
-            hit.route.dedup();
+            hit.import_route(self.tcx, route);
         }
         match self.tcx.def_kind(target) {
             DefKind::Struct

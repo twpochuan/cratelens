@@ -172,6 +172,7 @@ pub(crate) fn template(
     id: HirId,
     mut span: Span,
     is_macro: bool,
+    slot: u64,
     sites: &mut Expansions,
     paths: &mut WorkspacePaths,
 ) -> Identity {
@@ -185,12 +186,11 @@ pub(crate) fn template(
     };
     let mut hash = DefaultHasher::new();
     let map = tcx.sess.source_map();
+    if slot != 0 {
+        slot.hash(&mut hash);
+    }
     while !span.ctxt().is_root() {
-        if !span.is_dummy() {
-            let loc = map.lookup_byte_offset(span.lo());
-            hash_file(tcx, paths, span, &loc.sf, &mut hash);
-            (loc.pos, span.hi() - span.lo()).hash(&mut hash);
-        }
+        hash_site(tcx, paths, span, &mut hash);
         span = span.ctxt().outer_expn_data().call_site;
     }
     let mut optional = None;
@@ -258,6 +258,38 @@ pub(crate) fn template(
         direct,
         forwarded,
         conditional,
+    }
+}
+
+impl Expansions {
+    pub(crate) fn pointer_sites(
+        &mut self,
+        tcx: TyCtxt<'_>,
+        paths: &mut WorkspacePaths,
+    ) -> HashMap<Span, Vec<u64>> {
+        let mut result = HashMap::new();
+        for (pointer, spans) in self.templates.pointers.drain() {
+            let positions = spans
+                .into_iter()
+                .map(|param| {
+                    let mut hash = DefaultHasher::new();
+                    for site in call_chain(param) {
+                        hash_site(tcx, paths, site, &mut hash);
+                    }
+                    hash.finish()
+                })
+                .collect();
+            result.insert(pointer, positions);
+        }
+        result
+    }
+}
+
+fn hash_site(tcx: TyCtxt<'_>, paths: &mut WorkspacePaths, span: Span, hash: &mut DefaultHasher) {
+    if !span.is_dummy() {
+        let loc = tcx.sess.source_map().lookup_byte_offset(span.lo());
+        hash_file(tcx, paths, span, &loc.sf, hash);
+        (loc.pos, span.hi() - span.lo()).hash(hash);
     }
 }
 

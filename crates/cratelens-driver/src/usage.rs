@@ -193,8 +193,17 @@ pub(crate) fn declaration(tcx: TyCtxt<'_>, id: DefId) -> Option<Declaration> {
         } else {
             None
         };
-    // A generated module can contain a whole item supplied by the
-    // caller. Inherit its producers without changing the item's identity.
+    // A macro can insert a whole caller-supplied item. Keep the
+    // enclosing producer separate from the item's written identity.
+    if let Some(parent) = tcx.opt_parent(id)
+        && matches!(tcx.def_kind(parent), DefKind::Impl { .. } | DefKind::Trait)
+        && let Some(local) = parent.as_local()
+    {
+        add(
+            tcx.hir_span_with_body(tcx.local_def_id_to_hir_id(local)),
+            &mut generated_by,
+        );
+    }
     if kind == DefKind::Mod {
         for (_, parent) in tcx.hir_parent_iter(node) {
             if let rustc_hir::Node::Item(item) = parent

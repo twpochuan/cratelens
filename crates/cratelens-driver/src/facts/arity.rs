@@ -3,7 +3,7 @@ use rustc_hir as hir;
 use rustc_hir::def::{DefKind, Res};
 use rustc_hir::def_id::DefId;
 use rustc_hir::intravisit::{self, Visitor};
-use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt};
+use rustc_middle::ty::{self, Ty, TyCtxt};
 use std::collections::HashSet;
 
 pub(super) fn arguments<'tcx>(
@@ -33,7 +33,7 @@ pub(super) fn parameters(tcx: TyCtxt<'_>, id: DefId) -> impl Iterator<Item = Opt
 }
 
 // rustc expands dyn Pair<T, U=T> before reporting its arguments. Only
-// consult local syntax for defaults that could repeat a supplied input.
+// consult syntax for defaults that could change the count or its source.
 struct Arity<'tcx> {
     tcx: TyCtxt<'tcx>,
     trait_id: DefId,
@@ -122,10 +122,18 @@ pub(super) fn written_count<'tcx>(
 
 // A primitive argument (e.g. T=u8 in U=Option<T>) introduces no
 // further type references. Self is a placeholder for substitution only.
-pub(super) fn adds_evidence(default: Ty<'_>, args: ty::GenericArgsRef<'_>) -> bool {
-    default.has_non_region_param()
-        && default.walk().filter_map(|a| a.as_type()).any(|t| {
-            matches!(t.kind(), ty::Param(p) if p.index != 0 && !args.type_at(p.index as usize).is_primitive())
+pub(super) fn adds_evidence(id: DefId, default: Ty<'_>, args: ty::GenericArgsRef<'_>) -> bool {
+    default
+        .walk()
+        .filter_map(|a| a.as_type())
+        .any(|t| match t.kind() {
+            ty::Param(p) => p.index != 0 && !args.type_at(p.index as usize).is_primitive(),
+            // A fixed local callback can carry distinct cfg positions
+            // even when it never mentions a trait parameter.
+            ty::FnPtr(sig, _) => {
+                id.is_local() && sig.skip_binder().inputs().iter().copied().any(recordable)
+            }
+            _ => false,
         })
 }
 
@@ -195,4 +203,54 @@ pub(super) fn instantiated<'tcx>(
         }
         tcx.mk_param_from_def(param)
     })
+}
+
+pub(super) fn signature(ty: Ty<'_>) -> bool {
+    matches!(
+        ty.kind(),
+        ty::FnPtr(..)
+            | ty::Dynamic(..)
+            | ty::Alias(
+                ..,
+                ty::AliasTy {
+                    kind: ty::AliasTyKind::Opaque { .. },
+                    ..
+                }
+            )
+    )
+}
+
+// A bare parameter, primitive, or reference to one cannot itself
+// produce a public type finding, even in two different cfg branches.
+pub(super) fn recordable(ty: Ty<'_>) -> bool {
+    ty.walk().filter_map(|a| a.as_type()).any(|t| {
+        matches!(
+            t.kind(),
+            ty::Adt(..) | ty::Foreign(..) | ty::Alias(..) | ty::Dynamic(..)
+        )
+    })
+}
+
+pub(super) fn indices(ty: Ty<'_>) -> impl Iterator<Item = u32> {
+    ty.walk().filter_map(|a| match a.as_type()?.kind() {
+        ty::Param(p) => Some(p.index),
+        _ => None,
+    })
+}
+
+// Follow parameter positions only through parents that contribute
+// inputs to this object. A marker without a projection is not one.
+pub(super) fn forwarded<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    tr: ty::TraitRef<'tcx>,
+    parents: &HashSet<DefId>,
+) -> HashSet<u32> {
+    if parents.is_empty() {
+        return HashSet::new();
+    }
+    let root = ty::Binder::dummy(ty::TraitRef::identity(tcx, tr.def_id));
+    ty::elaborate::supertraits(tcx, root)
+        .filter(|p| parents.contains(&p.def_id()))
+        .flat_map(|p| p.skip_binder().args.types().skip(1).flat_map(indices))
+        .collect()
 }

@@ -15,7 +15,7 @@ pub(crate) struct Expansions {
     roots: BTreeMap<BytePos, Span>,
     nested: HashMap<SyntaxContext, Vec<Span>>,
     matched: HashMap<HirId, Option<u64>>,
-    templates: Templates,
+    pub(super) templates: Templates,
     parameters: HashMap<LocalDefId, Vec<Span>>,
 }
 

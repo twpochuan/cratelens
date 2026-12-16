@@ -78,8 +78,11 @@ A forwarded default wrapper counts where it is used. With
 C<T,U=T,V=fn(T,U)>, C<Input> exposes Input at two callback parameters.
 Ambiguous argument counts can sometimes be resolved by expanding
 aliases locally or separating parameters. Overlapping inherited inputs or
-missing syntax can still prevent exact counts. Simplify aliases that expand past
-4096 nested inputs and results per type. Either gap makes the scan
+missing syntax can still prevent exact counts. Build-specific function
+pointer parameters count separately. If a forwarded default cannot
+be matched across builds, spell out the callback type and recheck.
+Simplify aliases that expand past 4096 nested inputs and results or
+exhaust the source traversal budget. These gaps make the scan
 INCOMPLETE, even for other rules. Rerun before drafting waivers.
 Bounds written only on an enclosing impl are not yet checked.
 Async and opaque results expose their public constraints. A private

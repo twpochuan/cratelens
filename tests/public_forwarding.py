@@ -2,6 +2,7 @@
 import json
 import subprocess
 
+import public_positions
 from public_routes import library
 from review_waivers import reviewed
 
@@ -48,6 +49,7 @@ impl<T,F:Fn(fn(T,T))> Deep<T> for F {}
 
 
 def verify(ws, cli, check):
+    public_positions.verify(ws / "positions", cli, check)
     defaults(ws / "defaults", cli, check)
     substitutions(ws / "substitutions", cli, check)
     code = library(ws, "demo")
