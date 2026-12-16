@@ -60,6 +60,7 @@ pub(crate) struct Reference {
     via: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     former_target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     os_export: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     import_leaf: Option<String>,
@@ -406,10 +407,15 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
     fn marker(&mut self, id: HirId, span: Span, kind: &'static str) {
         let before = self.references.len();
         self.record(id, id.owner.to_def_id(), span, kind, Vec::new());
-        if self.references.len() != before && matches!(kind, "unsafe" | "ffi") {
-            let reference = self.references.last_mut().unwrap();
+        if matches!(kind, "unsafe" | "ffi")
+            && let Some(reference) = self.references.get_mut(before)
+        {
             reference.target = format!("@{kind}");
             reference.target_key = Identity::Plain;
+            // The owner describes the source, never a route to a marker.
+            reference.via.clear();
+            reference.former_target = None;
+            reference.os_export = None;
         }
     }
 

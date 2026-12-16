@@ -7,7 +7,16 @@ OLD = "std::io::error::"
 CURRENT = "core::io::error::"
 
 
-def verify(ws, check):
+def check_counts(report):
+    fields = ("source", "target", "kind", "origin")
+    expected = {(f["rule"], *(f[k] for k in fields)) for f in report["findings"]}
+    counts = report["waiver_counts"]
+    assert len(counts) == len(expected) == len(report["findings"])
+    assert {(c["rule"], *(c["key"][k] for k in fields)) for c in counts} == expected
+    assert {(c["observed"], c["allowed"], c["open"]) for c in counts} == {(1, 0, 1)}
+
+
+def verify(ws, check, cli):
     (ws / "src").mkdir(parents=True)
     (ws / "Cargo.toml").write_text('[package]\nname="demo"\nversion="0.1.0"\nedition="2021"\n')
     src = ws / "src/lib.rs"
@@ -59,7 +68,7 @@ pub fn extension() { get().faux(); }
     for f in findings:
         notices = [l["message"] for l in f.get("related", []) if "previous compiler path" in l["message"]]
         assert bool(notices) == (moved and f["rule"] != "both"), f
-    assert all(count["observed"] == 1 for count in report["waiver_counts"])
+    check_counts(report)
 
     # Same spelling, different compiler identity. Include a genuine core
     # type that has never been behind a std::io::error::** definition.
@@ -87,6 +96,8 @@ include_doc_hidden=true
 
     (ws / "Cargo.toml").write_text('[package]\nname="demo"\nversion="0.1.0"\nedition="2021"\n')
     native_methods(ws, src, check)
+    markers(ws, src, check)
+    mixed_grants(ws, cli)
 
 
 def native_methods(ws, src, check):
@@ -135,4 +146,80 @@ only_from = ["demo::qualified", "demo::generic", "demo::inferred", "demo::alias"
         for f in hits:
             if path != f["paths"]["target"] and path not in f.get("via", []):
                 assert any(r["message"] == f"Matched public trait path {path}" for r in f["related"]), f
-        assert all(c["observed"] == 1 for c in report["waiver_counts"] if c["rule"] == rule)
+    check_counts(report)
+
+
+def markers(ws, src, check):
+    # An unsafe block or FFI call in a method is not a call to that method.
+    platform, read, write = (("windows", "seek_read", "seek_write") if os.name == "nt"
+                             else ("unix", "read_at", "write_at"))
+    trait = f"std::os::{platform}::fs::FileExt"
+    methods = f"""unsafe extern "C" {{ fn native(); }}
+pub trait Local {{ fn extra(&self); }}
+impl Local for std::io::Error {{
+    fn extra(&self) {{ unsafe {{ native(); }} }}
+}}
+pub struct File;
+impl {trait} for File {{
+    fn {read}(&self, _: &mut [u8], _: u64) -> std::io::Result<usize> {{
+        unsafe {{ native(); }}
+        Ok(0)
+    }}
+    fn {write}(&self, _: &[u8], _: u64) -> std::io::Result<usize> {{ Ok(0) }}
+}}
+"""
+    policy = f"""[[rules.gateway]]
+id="methods"
+targets=["{OLD}Error::extra","{trait}::{read}"]
+only_from=[]
+"""
+    src.write_text(methods)
+    assert not check(ws, policy, 0)["findings"]
+    src.write_text(methods + f"""pub fn call(e: std::io::Error) {{
+    e.extra();
+    let _ = {trait}::{read}(&File, &mut [], 0);
+}}
+""")
+    hits = check(ws, policy + """[[rules.gateway]]
+id="markers"
+targets=["@unsafe","@ffi"]
+only_from=[]
+""", 1)["findings"]
+    assert sorted(f["kind"] for f in hits if f["rule"] == "methods") == ["call", "method"], hits
+    sensitive = [f for f in hits if f["rule"] == "markers"]
+    assert sorted(f["kind"] for f in sensitive) == ["ffi"] * 3 + ["unsafe"] * 2, hits
+    assert all(not f.get("via") and not f.get("related") for f in sensitive)
+
+
+def mixed_grants(ws, cli):
+    from evidence_owners import approve, check
+
+    family, method = ("windows", "encode_wide") if os.name == "nt" else ("unix", "as_bytes")
+    other = "windows" if family == "unix" else "unix"
+    path = f"std::os::{family}::ffi::OsStrExt"
+    portable = "pub fn portable(s: String) { std::mem::drop(s); }\n"
+    cfg = ws / "cratelens.toml"
+    cfg.write_text(f"""version=1
+[scenarios.native]
+[[rules.gateway]]
+id="mixed"
+targets=["{path}::{method}", "std::mem::drop"]
+only_from=[]
+""")
+    src = ws / "src/lib.rs"
+    src.write_text(portable + f"""pub fn generic<T: {path}>(s: &T) {{ let _ = s.{method}(); }}
+pub fn concrete(s: &std::ffi::OsStr) {{ use {path} as _; let _ = s.{method}(); }}
+""")
+    assert len(approve(cli, ws)) == 3
+    # Simulate the other family in the selector and real definition keys.
+    # Private trait modules and impl identities differ from the public path.
+    cfg.write_text(cfg.read_text().replace(f"std::os::{family}::", f"std::os::{other}::"))
+    src.write_text(portable)
+    report = check(cli, ws, 0)
+    assert sorted(w["status"] for w in report["waiver_counts"]) == [
+        "active", "not-applicable-on-host", "not-applicable-on-host"], report
+    before = ws / "before.json"
+    before.write_text(json.dumps(report))
+    src.write_text("pub fn portable(_: String) {}")
+    unused, = check(cli, ws, 1, "--base", before)["findings"]
+    assert unused["kind"] == "unused_allow" and unused["target"] == "core::mem::drop", unused

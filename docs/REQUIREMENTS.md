@@ -82,7 +82,7 @@ For a failed Cargo check, give a diagnostic command with the analysis compiler, 
 | `uncovered_cfg` | A required file, target, feature or conditional region the run did not observe, with the attempted configurations. |
 | `driver_io_error` | Missing, truncated, unreadable or mismatched facts, or failed report I/O. Identify the affected unit or file. |
 
-A positively identified platform restriction produces the informational disposition `not-applicable-on-host` on the other host. For example, a Windows-only rule target need not exist in a Linux compilation. An unknown cfg, unavailable required target or missing unit still makes the relevant check incomplete. A declared multi-host matrix reports a missing required host separately.
+A positively identified platform restriction produces the informational disposition `not-applicable-on-host` on the other host. For example, a Windows-only rule target need not exist in a Linux compilation. When a rule mixes portable and OS selectors, preserve an unobserved allowance whose definition belongs to the excluded `std::os::unix` or `std::os::windows` family. An impl or private module can differ from the public selector. Check portable allowances and observed uses normally. An unknown cfg, unavailable required target or missing unit still makes the relevant check incomplete. A declared multi-host matrix reports a missing required host separately.
 
 ## 3. Inputs and compiler facts
 

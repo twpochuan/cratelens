@@ -364,7 +364,7 @@ def main():
         legacy_roots(Path(tmp) / "legacy")
         cross_crate_facades(ws)
         compiler_ports.imports(Path(tmp) / "ports", check)
-        compiler_io.verify(Path(tmp) / "compiler-io", check)
+        compiler_io.verify(Path(tmp) / "compiler-io", check, CLI)
         cycle_sites.verify(Path(tmp) / "cycles", CLI)
         evidence_owners.verify(Path(tmp) / "owners", CLI)
     print(

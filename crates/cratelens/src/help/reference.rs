@@ -20,6 +20,7 @@ call. Calling a helper outside domain that reads the file is indirect.
 To cover all routes to a definition, use paths.target. An
 alias behind a dependency outside the workspace can be missing from via
 when compiler metadata omits the upstream binding.
+See 'cratelens help public_api_forbid' for moved I/O paths and OS traits.
 
 In a disposable copy, call std::fs::read("input") from app::domain::load.
 Run 'cratelens check --config cratelens.toml'. Expect domain-files at the
@@ -42,6 +43,7 @@ in infra and excludes submodules. This checks direct references including
 imports, types and function values, even in test code.
 Provide at least one target. List permitted source modules or items.
 Use only_from = [] to deny every source.
+See 'cratelens help public_api_forbid' for moved I/O paths and OS traits.
 
 Special targets for gateway only
   @unsafe    Unsafe declarations and blocks, including macro output.

@@ -293,6 +293,12 @@ pub(crate) fn target_family(pattern: &str) -> Option<&str> {
         .filter(|p| matches!(*p, "windows" | "unix"))
 }
 
+// An unavailable OS selector can name a public trait while a grant names
+// its private definition or impl. Only the OS namespace survives in both.
+pub(crate) fn same_os_family(pattern: &str, target: &str) -> bool {
+    target_family(pattern).is_some_and(|family| target_family(target) == Some(family))
+}
+
 // A terminal recursive wildcard covers the named module itself and its descendants.
 pub(crate) fn matches(pattern: &str, path: &str) -> bool {
     match pattern.strip_suffix("::**") {

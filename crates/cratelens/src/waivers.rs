@@ -141,11 +141,13 @@ pub(crate) fn apply(
     let mut health = Vec::new();
     for w in waivers {
         let id = (w.rule.clone(), w.key.clone());
-        let unavailable = excluded.get(&w.rule).is_some_and(|targets| {
-            targets
-                .iter()
-                .any(|p| crate::judge::matches(p, &w.key.target))
-        });
+        let unavailable = !seen.contains_key(&id)
+            && excluded.get(&w.rule).is_some_and(|targets| {
+                targets.contains("**")
+                    || targets
+                        .iter()
+                        .any(|p| crate::judge::same_os_family(p, &w.key.target))
+            });
         let applicable = w.scenario == scenario && !unavailable;
         let n = if applicable {
             seen.get(&id).copied().unwrap_or_default()
