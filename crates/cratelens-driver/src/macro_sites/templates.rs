@@ -293,7 +293,7 @@ impl Groups {
     }
 }
 
-pub(super) fn fingerprint<T: Hash>(inputs: &BTreeSet<T>) -> u64 {
+pub(super) fn fingerprint<T: Hash>(inputs: &T) -> u64 {
     let mut hash = DefaultHasher::new();
     inputs.hash(&mut hash);
     hash.finish()

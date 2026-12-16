@@ -12,6 +12,15 @@ pub(super) fn call_chain(span: Span) -> impl Iterator<Item = Span> {
     })
 }
 
+// A macro can receive an expression or a whole item through another
+// expansion. Compare them before both collapse to the outermost call.
+pub(super) fn receives(outer: Span, input: Span) -> bool {
+    call_chain(outer).skip(1).any(|call| {
+        call_chain(input)
+            .any(|arg| call.ctxt() == arg.ctxt() && call.contains(arg) && !call.source_equal(arg))
+    })
+}
+
 // A reference and its emitting macro must use the same inputs. A
 // callee's arguments belong to the parent call. Field reads, types,
 // function values and unsafe blocks carry their own substitutions.

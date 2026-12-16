@@ -195,11 +195,22 @@ pub mod nested {
     forwarded = code.replace("BODY", "#[cfg(test)] $i #[cfg(not(test))] $i")
     expr = code.replace("$i:item", "$i:expr").replace("make!(pub fn run() { send!(); });", "make!(send!());")
     pair = "#[cfg_attr(test, cfg(any()))] BODY #[cfg_attr(not(test), cfg(any()))] BODY"
+    # The immediate call in the wrapper distinguishes a forwarded item
+    # from an expression received by two generated functions.
+    def wrap(program):
+        return program.replace("    make!(", "    macro_rules! outer { () => { make!(").replace(
+            ");\n}", "); } } outer!();\n}")
+
+    separate = expr.replace("BODY", pair.replace("BODY", "pub fn run() { $i; }"))
+    whole = wrap(forwarded.replace("#[cfg(test)]", "pub fn spare() {} #[cfg(test)]"))
     for variant, n in [
+        (whole, 1),
+        (whole.replace("send!();", "send!(); send!();"), 2),
+        (wrap(separate), 2),
         (forwarded, 1),
         (forwarded.replace("send!();", "send!(); send!();"), 2),
         (expr.replace("BODY", "#[cfg_attr(test, cfg(all()))] pub fn run() { $i; }"), 1),
-        (expr.replace("BODY", pair.replace("BODY", "pub fn run() { $i; }")), 2),
+        (separate, 2),
         (expr.replace("BODY", "pub fn run() { " + pair.replace("BODY", "{ $i; }") + " }"), 2),
     ]:
         source.write_text(variant)

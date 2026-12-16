@@ -13,7 +13,7 @@ use rustc_span::hygiene::{ExpnData, MacroKind};
 use rustc_span::{DUMMY_SP, ExpnId, ExpnKind, LocalExpnId, Span, Symbol};
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use substitutions::call_chain;
+use substitutions::{call_chain, receives};
 use templates::fingerprint;
 
 // The pinned compiler assigns dense, append-only local expansion IDs but has no
@@ -151,11 +151,7 @@ pub(crate) fn occurrence_site(
                 .unwrap_or_else(|| tcx.hir_span_with_body(node));
             // Type macros can provide the argument through another call.
             // A shared caller alone does not identify the receiving slot.
-            if call_chain(site).skip(1).any(|call| {
-                call_chain(span).any(|arg| {
-                    call.ctxt() == arg.ctxt() && call.contains(arg) && !call.source_equal(arg)
-                })
-            }) {
+            if receives(site, span) {
                 return site;
             }
         }
@@ -205,9 +201,7 @@ fn receiver(
         .flatten()
         .map(|(_, attr)| *attr)
         .filter(|a| {
-            a.from_expansion()
-                && a.source_callsite().contains(site)
-                && !a.source_callsite().source_equal(site)
+            receives(*a, site)
                 && sites
                     .templates
                     .at(tcx, *a)
@@ -216,30 +210,9 @@ fn receiver(
         .max_by_key(|a| a.hi() - a.lo())
 }
 
-// A whole expression supplied by the caller can retain source hygiene
-// inside a guarded block. Only use the enclosing expansion for matching.
-// The original call still determines its location and origin.
-pub(crate) fn template_site(
-    tcx: TyCtxt<'_>,
-    id: HirId,
-    site: Span,
-    sites: &mut Expansions,
-) -> Option<Span> {
-    if site.from_expansion() {
-        return Some(site);
-    }
-    std::iter::once(id)
-        .chain(tcx.hir_parent_id_iter(id))
-        // A whole source item can be forwarded through either arm.
-        // Its own guard does not duplicate the calls inside its body.
-        .take_while(|p| {
-            p.owner == id.owner && (!p.is_owner() || tcx.hir_span_with_body(*p).from_expansion())
-        })
-        .find_map(|node| receiver(tcx, sites, tcx.hir_attrs(node), site))
-}
-
 // Distinct cfg branches can share an outer call site. Identify the template
 // spans on the way out, using file offsets rather than session-global IDs.
+#[derive(Default)]
 pub(crate) struct Identity {
     pub template: u64,
     pub direct: Option<u64>,
@@ -250,13 +223,38 @@ pub(crate) struct Identity {
 pub(crate) fn template(
     tcx: TyCtxt<'_>,
     id: HirId,
-    (mut span, original): (Span, Span),
+    (site, original): (Span, Span),
     kind: &str,
     module: &str,
     sites: &mut Expansions,
     paths: &mut WorkspacePaths,
 ) -> Identity {
-    let template_span = span;
+    // A caller input keeps its source hygiene regardless of the HIR
+    // node chosen to represent it. Only a receiving guard supplies a
+    // new template. Stable block positions can only disprove a match.
+    let mut template = site.from_expansion().then_some(site);
+    let mut blocks = Vec::new();
+    for node in std::iter::once(id)
+        .chain(tcx.hir_parent_id_iter(id))
+        .take_while(|p| p.owner == id.owner)
+    {
+        blocks.extend(sites.templates.block_position(tcx, node));
+        if template.is_none() && (!node.is_owner() || tcx.hir_span_with_body(node).from_expansion())
+        {
+            template = receiver(tcx, sites, tcx.hir_attrs(node), site);
+        }
+    }
+    let mut conditional = Vec::new();
+    if !blocks.is_empty() {
+        conditional.push((7, fingerprint(&blocks)));
+    }
+    let Some(template_span) = template else {
+        return Identity {
+            conditional,
+            ..Identity::default()
+        };
+    };
+    let mut span = template_span;
     let output = if kind == "macro" {
         call_chain(tcx.hir_span_with_body(id))
             .find(|s| s.from_expansion() && s.ctxt().outer_expn_data().call_site == span)
@@ -300,27 +298,20 @@ pub(crate) fn template(
         });
         witness.finish()
     };
-    let mut block = None;
     let mut received = false;
     for node in std::iter::once(id).chain(tcx.hir_parent_id_iter(id)) {
-        if block.is_none() && node.owner == id.owner {
-            block = sites.templates.block_position(tcx, node);
-        }
         let attrs = tcx.hir_attrs(node);
         if attrs.is_empty() {
             continue;
         }
         let skip = |attr: Span| {
             output.is_some_and(|expn| emitted_by(attr, expn))
-                || (node.is_owner() && attr.from_expansion() && {
-                    let item = tcx.hir_span_with_body(node);
-                    !item.from_expansion() && attr.source_callsite().contains(item)
-                })
+                || (node.is_owner() && receives(attr, tcx.hir_span_with_body(node)))
         };
         // A caller may supply a macro invocation instead of a plain
         // expression. Keep the inner expansion and its receiving site.
         if !received
-            && let Some(guard) = receiver(tcx, sites, attrs, span)
+            && let Some(guard) = receiver(tcx, sites, attrs, template_span)
             && !skip(guard)
         {
             hash_site(tcx, paths, guard, &mut hash);
@@ -373,16 +364,12 @@ pub(crate) fn template(
     let template = hash.finish();
     let projection = sites.identify(tcx, id, template_span, output, &mut hash);
     let instance = hash.finish();
-    let mut conditional = Vec::new();
     // A condition can survive even when cfg_attr did not emit a cfg.
     // Conflicting predicates disprove a match without granting a new site.
     for (kind, values) in [(4, &guards), (5, &nested_guards), (0, &emitted)] {
         if !values.is_empty() {
             conditional.push((kind, fingerprint(values)));
         }
-    }
-    if let Some(position) = block {
-        conditional.push((7, position));
     }
     let mut emitter = output;
     if let Some((inputs, enclosing)) = projection {

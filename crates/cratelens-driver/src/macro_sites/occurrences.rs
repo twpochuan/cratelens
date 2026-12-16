@@ -225,25 +225,25 @@ impl Expansions {
             let direct = inputs.get_or_insert_with(|| {
                 self.substitutions(tcx, site.source_callsite(), call).direct
             });
+            // A shared argument need not identify the enclosing branch.
+            // Only a unique branch input can speak for the invocation.
+            let selectable = self
+                .templates
+                .at(tcx, caller)
+                .is_some_and(|t| t.selects_iteration(caller));
+            if selectable && let Some(witness) = self.branch_input(tcx, call, expn) {
+                self.branches.insert(call, witness);
+                self.markers
+                    .entry(expn)
+                    .and_modify(|old| {
+                        if *old != Some(witness) {
+                            *old = None;
+                        }
+                    })
+                    .or_insert(Some(witness));
+            }
             if direct.is_empty() {
-                // The invocation may first appear on a statement outside
-                // the branch. Only a unique input can speak for it.
-                if self
-                    .templates
-                    .at(tcx, caller)
-                    .is_some_and(|t| t.selects_iteration(caller))
-                {
-                    if let Some(witness) = self.branch_input(tcx, call, expn) {
-                        self.branches.insert(call, witness);
-                        self.markers
-                            .entry(expn)
-                            .and_modify(|old| {
-                                if *old != Some(witness) {
-                                    *old = None;
-                                }
-                            })
-                            .or_insert(Some(witness));
-                    }
+                if selectable {
                     break;
                 }
                 continue;
@@ -294,8 +294,12 @@ impl Expansions {
             if let hir::Node::Expr(expr) = node
                 && let hir::ExprKind::If(cond, ..) = expr.kind
             {
-                if child == cond.hir_id || !emitted_by(expr.span, expn) {
+                if !emitted_by(expr.span, expn) {
                     break;
+                }
+                if child == cond.hir_id {
+                    child = id;
+                    continue;
                 }
                 if let Some(witness) = self.conditions.get(&cond.hir_id) {
                     inputs.extend(*witness);
@@ -388,7 +392,7 @@ impl Expansions {
         }
         if let Some(expn) = output {
             self.outputs.get(&expn).hash(hash);
-            if selected && !self.outputs.contains_key(&expn) {
+            if selected {
                 return self
                     .markers
                     .get(&expn)
@@ -416,7 +420,9 @@ impl Expansions {
             self.outputs.get(&expn).hash(hash);
             enclosing = Some(expn);
         }
-        let mut inputs = self.substitutions(tcx, invocation, call?);
+        let call = call?;
+        let branch = self.branches.get(&call).copied();
+        let mut inputs = self.substitutions(tcx, invocation, call);
         inputs.repeated_subject();
         inputs.uncertain.retain(|p| !inputs.direct.contains(p));
         fingerprint(&inputs.direct).hash(hash);
@@ -428,12 +434,10 @@ impl Expansions {
         if independent && !inputs.direct.is_empty() {
             inputs.uncertain.clear();
         }
-        let empty = inputs.direct.is_empty() && inputs.uncertain.is_empty();
-        let mut evidence = fingerprint(&inputs.uncertain);
-        if empty && let Some(&witness) = self.branches.get(&call?) {
-            evidence = witness;
-        }
-        selected.then_some((evidence, enclosing))
+        selected.then(|| {
+            let evidence = fingerprint(&(inputs.uncertain, branch));
+            (evidence, enclosing)
+        })
     }
 }
 

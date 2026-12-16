@@ -271,9 +271,6 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         });
         sites.outputs(self.tcx, ids);
         for (index, id, site, original) in self.templates.drain(..) {
-            let Some(site) = crate::macro_sites::template_site(self.tcx, id, site, sites) else {
-                continue;
-            };
             let r = &mut self.references[index];
             let key = crate::macro_sites::template(
                 self.tcx,
@@ -341,10 +338,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         via.retain(|path| path != &target);
         via.sort();
         via.dedup();
-        if site.from_expansion() || matches!(self.tcx.hir_node(id), Node::Expr(_) | Node::Block(_))
-        {
-            self.templates.push((self.references.len(), id, site, span));
-        }
+        self.templates.push((self.references.len(), id, site, span));
         let unit = self.tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE);
         self.references.push(Reference {
             occurrence: (0, 0),

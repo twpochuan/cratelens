@@ -207,3 +207,119 @@ only_from=[]
     policy = config.read_text(encoding="utf-8").replace(";features=;", ";features=extra;")
     config.write_text(policy, encoding="utf-8")
     verify_counts([*check, "--features", "extra"], 2)
+    received_inputs(ws, cli, run)
+
+
+def received_inputs(ws, cli, run):
+    # A statement, pattern and type can all carry the caller's spans.
+    # Count the selected references, including the invocation itself.
+    source = ws / "src/lib.rs"
+    policy = ws / "cratelens.toml"
+    command = [cli, "check", "--strict-waivers", "--format", "json"]
+
+    def accept(code, targets):
+        source.write_text(code, encoding="utf-8")
+        paths = json.dumps(["macro_waiver::" + t for t in targets])
+        policy.write_text(f"""version=1
+[[rules.forbid]]
+id="direct"
+from="macro_waiver::calls::run"
+to={paths}
+[[rules.gateway]]
+id="gate"
+targets={paths}
+only_from=[]
+""", encoding="utf-8")
+        policy.write_text(reviewed(run([cli, "init"], ws)), encoding="utf-8")
+        assert json.loads(run(command, ws))["verdict"] == "PASS"
+
+    def verify(code, status, counts):
+        source.write_text(code, encoding="utf-8")
+        result = json.loads(run(command, ws, status))
+        rows = result["waiver_counts"]
+        actual = {(c["rule"], c["key"]["kind"]): (c["observed"], c["allowed"], c["open"]) for c in rows}
+        assert len(rows) == len(actual)
+        assert actual == {(r, k): v for r in ("direct", "gate") for k, v in counts.items()}, rows
+        if status == 2:
+            gaps = result["coverage"]["gaps"]
+            assert gaps and all("conditional macro" in g["detail"] for g in gaps), result
+            assert not run([cli, "init"], ws, 2)
+        else:
+            assert not result["coverage"]["gaps"]
+
+    inputs = """pub mod infra {
+    pub struct Packet { pub value: u8 }
+    pub struct Tag;
+    pub fn write() {}
+}
+pub mod calls {
+    macro_rules! send { () => { crate::infra::write() } }
+    macro_rules! guarded { ($input:expr; $($g:meta),+) => {{
+        $( #[cfg($g)] { $input; } )+
+    }} }
+    pub fn run(p: crate::infra::Packet) {
+        guarded!({ let crate::infra::Packet { value } = p; let _ = value; }; ROWS);
+        guarded!({ let _: Option<crate::infra::Tag> = None; }; ROWS);
+        guarded!(send!(); ROWS);
+    }
+}
+"""
+    accept(inputs.replace("ROWS", "all()"), ["infra::Packet::value", "infra::Tag", "infra::write", "calls::send"])
+    kinds = ("field", "type", "macro", "call")
+    split = inputs.replace("ROWS", "test,not(test)")
+    verify(split, 1, dict.fromkeys(kinds, (2, 1, 1)))
+    verify(split.replace("cfg($g)", "cfg_attr(all(),cfg($g))"), 2, dict.fromkeys(kinds, (1, 1, 0)))
+
+    # One shared argument must not hide distinct enclosing branch inputs.
+    branch = """pub mod infra { pub fn write(_: u8) -> bool { true } }
+pub mod calls {
+    macro_rules! send { ($flag:expr,$v:expr) => {{ if !$flag { BODY } }} }
+    macro_rules! guarded { ($value:expr; $($skip:meta => $flag:expr),+) => {{
+        $( #[cfg_attr($skip,cfg(any()))] send!($flag,$value); )+
+    }} }
+    pub fn run(a: bool, b: bool) { guarded!(1; ROWS); }
+}
+"""
+    shared = branch.replace("BODY", "crate::infra::write($v);")
+    accept(shared.replace("ROWS", "any()=>a"), ["infra::write", "calls::send"])
+    for variant in (shared, branch.replace("BODY", "if crate::infra::write(1) {}")):
+        verify(variant.replace("ROWS", "test=>a,not(test)=>b"), 2, dict.fromkeys(("call", "macro"), (1, 1, 0)))
+    verify(shared.replace("ROWS", "any()=>a,any()=>b"), 1, dict.fromkeys(("call", "macro"), (2, 1, 1)))
+
+    # Neither sibling alone describes the shared invocation.
+    siblings = """pub mod calls {
+    fn mark() {}
+    macro_rules! send { ($a:expr,$b:expr,$c:expr) => {{
+        #[cfg(test)] if $a { mark(); }
+        if $b { mark(); }
+        #[cfg(not(test))] if $c { mark(); }
+    }} }
+    macro_rules! guarded { ($($skip:meta => $a:expr,$b:expr,$c:expr);+) => {{
+        $( #[cfg_attr($skip,cfg(any()))] send!($a,$b,$c); )+
+    }} }
+    pub fn run(a: bool, b: bool, c: bool) { guarded!(any()=>a,b,c); }
+}
+"""
+    accept(siblings, ["calls::send"])
+    verify(siblings, 0, {"macro": (1, 1, 0)})
+
+    # Both the inner and outer positions separately look like {0, 1}
+    # in each unit. The selected pairs change across the diagonal.
+    blocks = """pub mod infra { pub fn send() {} pub use send as a; pub use send as z; }
+pub mod calls {
+    macro_rules! batch { ($t:expr; $($n:literal: $($l:ident=>$r:ident),+);+) => {{ $({
+        let _ = $n;
+        $({
+            #[cfg(test)] use crate::infra::$l as dispatch;
+            #[cfg(not(test))] use crate::infra::$r as dispatch;
+            $t;
+        })+
+    })+ }} }
+    pub fn run() { batch!(dispatch(); ROWS); }
+}
+"""
+    steady = blocks.replace("ROWS", "1:z=>z,a=>a;2:z=>z,a=>a")
+    accept(steady, ["infra::z"])
+    expected = {"call": (2, 2, 0), "import": (4, 4, 0)}
+    verify(steady, 0, expected)
+    verify(blocks.replace("ROWS", "1:z=>a,a=>z;2:a=>z,z=>a"), 2, expected)
