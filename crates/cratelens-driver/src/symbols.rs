@@ -1,3 +1,4 @@
+use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::ty::TyCtxt;
 
@@ -22,6 +23,16 @@ pub(crate) fn exported_macro(tcx: TyCtxt<'_>, id: DefId) -> Option<String> {
         ));
     }
     None
+}
+
+pub(crate) fn module_of(tcx: TyCtxt<'_>, mut definition: DefId) -> String {
+    while tcx.def_kind(definition) != DefKind::Mod {
+        let Some(parent) = tcx.opt_parent(definition) else {
+            break;
+        };
+        definition = parent;
+    }
+    definition_path(tcx, definition)
 }
 
 pub(crate) fn api_kind(tcx: TyCtxt<'_>, definition: LocalDefId) -> Option<&'static str> {

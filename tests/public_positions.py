@@ -13,6 +13,7 @@ def verify(ws, cli, check):
     independent(ws / "independent", cli, check)
     macros(ws / "imports", cli, check)
     producers(ws / "producers", check)
+    ambiguous(ws / "ambiguous", cli, check)
 
 
 API = ('version=1\n[[rules.public_api_forbid]]\nid="api"\ncrate="demo"\n'
@@ -35,6 +36,8 @@ pub fn call(_: &dyn Pair<Input>) {}
 pub fn alias(_: &peer::Alias<Input>) {}
 pub fn callback(_: fn(Input)) {}
 pub fn result(_: Input) {}
+pub fn iter(_: Input) {}
+pub fn together(_: Input) {}
 pub fn distinct(_: (Input, u8)) {}
 pub fn bounded<T: Pair<Input>>(_: T) {}
 pub fn nested(_: (Input, impl Pair<Input>)) {}
@@ -53,13 +56,14 @@ pub fn hidden() -> impl Sized { Input }
     policy.write_text(reviewed(subprocess.check_output([cli, "init"], cwd=root).decode()))
     before = check(root, 0, "--strict-waivers")
     assert sorted(r["key"]["source"].split("::")[-1] for r in before["waiver_counts"]) == sorted(
-        "call alias callback result distinct bounded nested opaque future first constant lifetime tree".split())
+        "call alias callback result iter together distinct bounded nested opaque future first constant lifetime tree".split())
     assert all((r["observed"], r["allowed"], r["open"]) == (1, 1, 0) for r in before["waiver_counts"])
     baseline = root / "before.json"
     baseline.write_text(json.dumps(before))
 
     # Equivalent defaults and repeated nested uses retain the same allowance.
     same = (lib.read_text().replace("dyn Pair<Input>", "dyn Pair<Input,Input>")
+            .replace("together(_: Input)", "together(_: (Input, impl Iterator<Item=impl Into<Input>>))")
             .replace("fn(Input)", "fn(#[cfg(test)] Input, #[cfg(not(test))] Input)->Input")
             .replace("Fn(Input) { |_|{} }", "Fn(Input, Input) { |_,_|{} }"))
     lib.write_text(same)
@@ -68,6 +72,8 @@ pub fn hidden() -> impl Sized { Input }
     assert before["waiver_counts"] == unchanged["waiver_counts"]
 
     lib.write_text(same.replace("call(_: &dyn Pair<Input,Input>)", "call(_: &dyn Pair<Input,Input>, _: Input)")
+                   .replace("iter(_: Input)", "iter(_: Input, _: impl Iterator<Item=impl Iterator<Item=Input>>)")
+                   .replace("impl Into<Input>", "impl Into<Other>")
                    .replace("result(_: Input) {}", "result(_: Input) -> Input { Input }")
                    .replace("distinct(_: (Input, u8))", "distinct(_: (Input, Other))")
                    .replace("pub first:", "pub second: Input, pub first:")
@@ -75,6 +81,8 @@ pub fn hidden() -> impl Sized { Input }
     client.write_text("""use demo::*;
 pub async fn run() {
     call(&(), Input); alias(&()); callback(|i| i); let _: Input = result(Input);
+    iter(Input, [[Input].into_iter()].into_iter());
+    together((Input,[Other].into_iter()));
     distinct((Input,Other)); bounded(()); nested((Input,())); opaque()(Input,Input);
     let _: Input = future().await(Input);
     let _ = Item { first: (Input,Input), second: Input };
@@ -85,8 +93,9 @@ pub async fn run() {
     rows = sorted((r["key"]["source"].split("::")[-1], r["key"]["target"].split("::")[-1],
                    r["observed"], r["allowed"], r["open"]) for r in after["waiver_counts"] if r["open"])
     assert rows == [("bounded", "Input", 2, 1, 1), ("call", "Input", 2, 1, 1),
-                    ("distinct", "Other", 1, 0, 1), ("result", "Input", 2, 1, 1),
-                    ("second", "Input", 1, 0, 1)], rows
+                    ("distinct", "Other", 1, 0, 1), ("iter", "Input", 2, 1, 1),
+                    ("result", "Input", 2, 1, 1), ("second", "Input", 1, 0, 1),
+                    ("together", "Other", 1, 0, 1)], rows
     current = root / "current.json"
     current.write_text(json.dumps(after))
     diff = json.loads(subprocess.check_output([cli, "diff", baseline, current, "--format", "json"], cwd=root))
@@ -284,10 +293,33 @@ other!(pub use crate::ready as alias;);
         ("pub fn visible(){use hidden::alias; let _=alias!();}", 0),
         ("fn dead(){hidden::alias!();} pub fn visible(){}", 1),
         ("#[test] fn used(){hidden::alias!();} pub fn visible(){}", 1),
+        ("pub fn visible(){use hidden as h; let _=h::alias!();}", 0),
+        ("macro_rules! wrap {()=>{hidden::alias!()}} pub fn visible(){let _=wrap!();}", 0),
+        ("use hidden as h; pub fn visible(){use crate::sibling as h; let _=h::alias!();}", 1),
+        ("use hidden as h; pub fn visible(){let _=crate::h::alias!(); use crate::sibling as h;}", 0),
+        ("use sibling as h; pub fn visible(){use crate::{hidden as h}; {let _=h::alias!();}}", 0),
     ]:
         lib.write_text(generated + source)
         hits = check(root, expected)["findings"]
         assert [f["paths"]["source"] for f in hits] == ["demo::make"] * expected, hits
+
+    # The first item does not control reachability of the entire expansion.
+    for items, expected in [("fn dead(){} pub fn live(){}", 0),
+                            ("pub fn live(){} fn dead(){}", 0), ("fn dead(){}", 1)]:
+        lib.write_text(generated.replace("{ 1 }", "{" + items + "}") + "hidden::alias!();")
+        hits = check(root, expected)["findings"]
+        assert [f["paths"]["source"] for f in hits] == ["demo::make"] * expected, hits
+
+    # The resolved macro is known even when two globs offer the same name.
+    policy.write_text('version=1\n[[rules.acyclic]]\nscope="module"\n')
+    lib.write_text("""#![allow(unused)]
+mod def { #[macro_export] macro_rules! ready { () => { 1 } } }
+mod one { pub use crate::ready as alias; }
+mod two { pub use crate::ready as alias; }
+pub fn visible(){use one::*; use two::*; let _=alias!();}
+""")
+    assert not check(root, 0)["coverage"]["gaps"]
+    policy.write_text(gate)
 
     # Both calls resolve to the same definition. Moving the definition
     # before the module makes its same-name import redundant.
@@ -332,3 +364,46 @@ pub use consumer::call as visible;
     policy.write_text('version=1\n[[rules.unreferenced]]\nseverity="error"\ninclude_tests=false\n')
     unused, = check(root, 1)["findings"]
     assert unused["paths"]["source"] == "demo::private", unused
+
+
+def ambiguous(ws, cli, check):
+    lib = library(ws, "demo")
+    root = ws / "demo"
+    policy = root / "cratelens.toml"
+    src = """#![allow(unused, non_camel_case_types)]
+mod def { #[macro_export] macro_rules! actual { () => { 1 } } }
+macro_rules! make { () => { mod one { pub use crate::actual as emit; } } }
+macro_rules! second { () => { mod two { pub use crate::actual as emit; pub struct emit; } } }
+macro_rules! third { () => {} }
+make!(); second!();
+pub fn run() { use one::*; use two::*; let _: emit = emit; let _ = emit!(); }
+"""
+    lib.write_text(src)
+    assert check(root, 0)["verdict"] == "OBSERVED"
+    assert subprocess.check_output([cli, "init"], cwd=root)
+    policy.write_text('version=1\n[[rules.acyclic]]\nscope="module"\n')
+    assert not check(root, 0)["coverage"]["gaps"]
+    usage = ('version=1\n[[rules.unreferenced]]\nid="usage"\nseverity="error"\n'
+             'from="demo::make"\ninclude_tests=false\n')
+    policy.write_text(usage)
+    for body in [src, src.replace("one::*; use two::*", "two::*; use one::*")]:
+        lib.write_text(body)
+        report = check(root, 2, "--strict-waivers")
+        assert "ambiguous macro imports" in str(report["coverage"]["gaps"])
+        assert report["coverage"]["usage_only_gap"] and not report["findings"]
+    lib.write_text(src)
+    policy.write_text(usage.replace("demo::make", "demo::**"))
+    incomplete = check(root, 2)
+    assert [f["paths"]["source"] for f in incomplete["findings"]] == ["demo::third"]
+    draft = subprocess.run([cli, "init"], cwd=root, capture_output=True)
+    assert draft.returncode == 2 and not draft.stdout
+    policy.write_text(usage)
+    for body, expected in [
+        (src.replace("pub fn run", "fn run"), 1),
+        (src.replace("emit!()", "one::emit!()"), 0),
+        (src.replace("emit!()", "two::emit!()"), 1),
+        (src + "pub fn other() { let _ = one::emit!(); }", 0),
+    ]:
+        lib.write_text(body)
+        hits = check(root, expected)["findings"]
+        assert [f["paths"]["source"] for f in hits] == ["demo::make"] * expected

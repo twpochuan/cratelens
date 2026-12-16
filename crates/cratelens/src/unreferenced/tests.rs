@@ -206,3 +206,59 @@ fn an_exact_macro_root_follows_the_same_site_and_its_edges() {
             .all(|run| run.uncertain && run.findings(&rule, &BTreeSet::new()).is_empty())
     );
 }
+
+#[test]
+fn a_possible_import_only_matters_when_it_can_change_a_selected_absence() {
+    let rule = Rule {
+        from: "app::produce".into(),
+        include_tests: false,
+        ..Default::default()
+    };
+    let source = "app::main";
+    let target = "app::produce";
+    let mut chain = vec![
+        declaration("app", source, true),
+        declaration("app", target, false),
+        call("app", source, "app", "macro"),
+        call("app", "alias", "app", "macro"),
+        call("app", "leaf", "app", target),
+    ];
+    chain[2].possible_route = vec![index("alias")];
+    chain[3].possible_route = vec![index("leaf")];
+    let mut unknown = observe(&rule, &chain);
+    assert!(!unknown.reached.contains(&item_key(&chain[1])));
+    let gaps = Observation::reconcile([&mut unknown].into_iter(), &rule.id, &BTreeSet::new());
+    assert_eq!(gaps.len(), 1);
+    assert!(unknown.uncertain && unknown.findings(&rule, &BTreeSet::new()).is_empty());
+
+    // A test-only edge cannot introduce uncertainty in production.
+    chain[2].test_unit = true;
+    let mut dead = observe(&rule, &chain);
+    assert!(Observation::reconcile([&mut dead].into_iter(), &rule.id, &BTreeSet::new()).is_empty());
+    assert_eq!(dead.findings(&rule, &BTreeSet::new()).len(), 1);
+
+    // Either kind of declaration can have a proven use in another build.
+    chain[2].test_unit = false;
+    for written in [false, true] {
+        if written {
+            chain[1].categories.1 = "macro".into();
+            chain[1].usage.as_mut().unwrap().written_macro = true;
+        }
+        let unknown = observe(&rule, &chain);
+        let definite = observe(
+            &rule,
+            &[
+                chain[0].clone(),
+                chain[1].clone(),
+                call("app", source, "app", target),
+            ],
+        );
+        let global = definite.reached.clone();
+        let mut runs = [unknown, definite];
+        assert!(Observation::reconcile(runs.iter_mut(), &rule.id, &global).is_empty());
+        assert!(
+            runs.iter()
+                .all(|run| !run.uncertain && run.findings(&rule, &global).is_empty())
+        );
+    }
+}

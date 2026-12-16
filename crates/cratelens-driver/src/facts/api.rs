@@ -1,5 +1,5 @@
 use super::Collector;
-use super::bounds::{input_types, signature_types, written};
+use super::bounds::{input_types, result_types, signature_types, written};
 use crate::symbols::{api_kind, definition_path};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
@@ -71,8 +71,15 @@ impl<'tcx> Collector<'_, 'tcx> {
             }
         }
         if let hir::FnRetTy::Return(output) = sig.decl.output {
-            for target in signature_types(self.tcx, signature.output()) {
+            let (symbols, restricted) = result_types(self.tcx, signature.output());
+            let start = self.references.len();
+            for target in symbols {
                 self.api_record(id, &source, target, output.span, kind);
+            }
+            if restricted {
+                for hit in &mut self.references[start..] {
+                    hit.restricted_trait = true;
+                }
             }
         }
     }

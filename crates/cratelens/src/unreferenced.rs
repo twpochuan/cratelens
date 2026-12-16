@@ -64,6 +64,7 @@ type Candidate = (ItemKey, [String; 3]);
 struct Members {
     declarations: usize,
     used: bool,
+    possible: bool,
     absent: Vec<Candidate>,
 }
 
@@ -73,6 +74,7 @@ pub(crate) struct Observation {
     pub reached: BTreeSet<ItemKey>,
     candidates: BTreeMap<ItemKey, [String; 3]>,
     explicit: MacroRoots,
+    possible: BTreeSet<ItemKey>,
     pending: BTreeMap<Site, BTreeMap<String, Members>>,
     confirmed: Vec<Candidate>,
     pub uncertain: bool,
@@ -98,6 +100,7 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
     let mut exact = BTreeMap::<_, Vec<_>>::new();
     let mut exports = Vec::new();
     let mut declarations = BTreeMap::new();
+    let mut alternatives = Vec::new();
     let selected = refs.iter().filter(|r| rule.include_tests || !r.test_unit);
     let workspace_units: BTreeSet<_> = selected.clone().map(|r| r.unit.as_str()).collect();
     for r in selected {
@@ -194,9 +197,11 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
         {
             graph.entry(source).or_default().insert(target);
         }
+        let caller = if r.usage.is_some() { target } else { source };
         for &link in &r.route {
-            graph.entry(source).or_default().insert((source.0, link));
+            graph.entry(caller).or_default().insert((source.0, link));
         }
+        alternatives.extend(r.possible_route.iter().map(|&i| (caller, (source.0, i))));
     }
     // Only a public route can expose a signature. A workspace-only
     // dependency can still supply a public type through a facade.
@@ -225,6 +230,16 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
             explicit.observe(unit, name, &group, &graph, &reached);
         }
     }
+    // Only declarations whose use depends on the unresolved path
+    // lose their absence proof. A dead caller cannot introduce a gap.
+    let mut seeds = Vec::new();
+    for (from, to) in alternatives {
+        graph.entry(from).or_default().insert(to);
+        if reached.contains(&from) {
+            seeds.push(to);
+        }
+    }
+    let possible = visit(&graph, seeds);
     let mut result = Observation {
         explicit,
         ..Observation::default()
@@ -245,6 +260,7 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
         let key = item_key(reference);
         let used = reached.contains(&node);
         let selected = reference.selected_by(&rule.from);
+        let ambiguous = selected && !used && possible.contains(&node);
         let symbol = reference.target_key.name(&reference.target);
         let paths = || {
             [
@@ -272,13 +288,16 @@ pub(crate) fn observe(rule: &Rule, refs: &[Reference]) -> Observation {
                 .or_default();
             members.declarations += 1;
             members.used |= used;
-            if selected && !used {
+            members.possible |= ambiguous;
+            if selected && !used && !ambiguous {
                 members.absent.push((key, paths()));
             }
             continue;
         }
         if used {
             result.reached.insert(key.clone());
+        } else if ambiguous {
+            result.possible.insert(key.clone());
         }
         if selected {
             result.candidates.insert(key, paths());
@@ -323,6 +342,7 @@ impl Observation {
             }
         }
         let mut gaps = Vec::new();
+        let mut ambiguous = false;
         for ((site, owner), units) in groups {
             let location = site.location;
             let used = units.iter().filter(|(_, m)| m.used).count();
@@ -337,10 +357,12 @@ impl Observation {
                 }
                 _ => {}
             }
-            if units
-                .iter()
-                .any(|(_, m)| !m.absent.is_empty() && used > usize::from(m.used))
-            {
+            let possible = units.iter().filter(|(_, m)| m.possible).count();
+            ambiguous |= possible > 0;
+            if units.iter().any(|(_, m)| {
+                !m.absent.is_empty()
+                    && (used > usize::from(m.used) || possible > usize::from(m.possible))
+            }) {
                 gaps.push(format!(
                     "{rule}: cannot distinguish declarations at {}:{}:{} across builds. Give them distinct names or source sites and recheck.",
                     location.file, location.line, location.column
@@ -361,6 +383,16 @@ impl Observation {
             for (i, members) in per_run {
                 runs[i].confirmed.extend(members);
             }
+        }
+        let possible: BTreeSet<_> = runs
+            .iter()
+            .flat_map(|r| r.possible.difference(reached).cloned())
+            .collect();
+        if ambiguous || !possible.is_empty() {
+            for run in &mut runs {
+                run.candidates.retain(|key, _| !possible.contains(key));
+            }
+            gaps.push(format!("{rule}: ambiguous macro imports could affect usage. Qualify the macro call or use an explicit import and recheck."));
         }
         for run in runs {
             run.uncertain = !gaps.is_empty();

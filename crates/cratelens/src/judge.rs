@@ -147,6 +147,8 @@ pub(crate) struct Reference {
     #[serde(default)]
     pub route: Vec<u32>,
     #[serde(default)]
+    pub possible_route: Vec<u32>,
+    #[serde(default)]
     pub upstream: Vec<(String, String)>,
     #[serde(default)]
     pub exports: Vec<Export>,

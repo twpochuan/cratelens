@@ -252,7 +252,8 @@ pub fn call() {
                                              "demo::higher", "demo::callbacks"]
              for target in ["dep::Blocked", "dep::Param"]]
             + [("demo::callbacks", "dep::Blocked"), ("demo::projected", "dep::Blocked"),
-               ("demo::projected", "dep::Param"), ("demo::nested", "dep::Blocked"),
+               ("demo::projected", "dep::Blocked"), ("demo::projected", "dep::Param"),
+               ("demo::nested", "dep::Blocked"),
                ("demo::concrete", "dep::R")]), pairs
 
         policy.write_text('version=1\n[[rules.unreferenced]]\nseverity="error"\n'
@@ -275,11 +276,18 @@ pub fn call() {
         assert failed.returncode and b"E0599" in failed.stderr, failed.stderr
         dead, = check(libroot, 1)["findings"]
         assert dead["paths"]["source"].endswith("::inspect"), dead
-        lib.write_text(hidden.replace("pub trait", "pub(crate) trait") + make)
-        failed = subprocess.run(cargo, cwd=top / "client", capture_output=True)
-        assert failed.returncode and b"private" in failed.stderr, failed.stderr
-        dead, = check(libroot, 1)["findings"]
-        assert dead["paths"]["source"].endswith("::inspect"), dead
+        restricted = hidden.replace("pub trait", "pub(crate) trait")
+        for bounds in ["private::Values", "private::Values + Iterator<Item=private::Value>",
+                       "Iterator<Item=private::Value> + private::Values"]:
+            lib.write_text(restricted + make.replace("private::Values", bounds))
+            failed = subprocess.run(cargo, cwd=top / "client", capture_output=True)
+            assert failed.returncode and b"private" in failed.stderr, failed.stderr
+            dead, = check(libroot, 1)["findings"]
+            assert dead["paths"]["source"].endswith("::inspect"), dead
+        lib.write_text(restricted + make + "pub fn valid()->private::Value {private::Value}")
+        client.write_text("pub fn read(){demo::valid().inspect();}")
+        subprocess.run(cargo, cwd=top / "client", check=True)
+        assert not check(libroot, 0)["findings"]
         client.write_text("pub fn read(mut x:impl demo::Public){x.next().unwrap().inspect();}")
         for definition in [hidden, hidden.replace("pub trait", "pub(crate) trait")]:
             lib.write_text(definition + "pub trait Public:private::Values {}")

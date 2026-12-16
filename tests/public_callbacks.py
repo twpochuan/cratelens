@@ -218,6 +218,8 @@ def fixed_output(ws, check):
     library(ws, "peer").write_text("""pub struct Blocked;
 pub trait Rows: Iterator<Item=Blocked> {}
 impl<I:Iterator<Item=Blocked>> Rows for I {}
+pub trait Values: Iterator<Item:Into<Blocked>> {}
+impl<I:Iterator<Item=Blocked>> Values for I {}
 pub trait View {}
 impl View for Blocked {}
 pub trait Independent where Blocked: View {}
@@ -237,6 +239,8 @@ pub fn independent() -> impl peer::Independent { () }
     assert not check(root, 0)["coverage"]["gaps"]
     source.write_text(hidden + """pub fn rows() -> impl peer::Rows { [peer::Blocked].into_iter() }
 pub async fn later() -> impl peer::Rows { rows() }
+pub fn values() -> impl peer::Values { rows() }
+pub fn take(_: impl peer::Values) {}
 pub fn nested() -> impl Iterator<Item=impl peer::Rows> { [rows()].into_iter() }
 pub fn object(_: &mut dyn peer::Rows) {}
 pub fn generic<T: peer::Rows>(_: T) {}
@@ -247,6 +251,8 @@ impl Source for () { fn get(&self) -> impl peer::Rows { rows() } }
     caller.write_text("""use demo::*;
 pub async fn use_rows() {
     let _: peer::Blocked = rows().next().unwrap();
+    let _: peer::Blocked = values().next().unwrap().into();
+    take(rows());
     let _: peer::Blocked = later().await.next().unwrap();
     let _: peer::Blocked = nested().next().unwrap().next().unwrap();
     let _: peer::Blocked = ().get().next().unwrap();
@@ -257,4 +263,4 @@ pub async fn use_rows() {
     report = check(root, 1)
     assert not report["coverage"]["gaps"]
     hits = [r["paths"]["source"].split("::")[-1] for r in report["findings"]]
-    assert sorted(hits) == "argument generic get get later nested object rows".split(), hits
+    assert sorted(hits) == "argument generic get get later nested object rows take values".split(), hits

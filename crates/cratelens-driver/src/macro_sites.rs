@@ -9,7 +9,7 @@ use rustc_hir::{self as hir, HirId, def_id::DefId};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::hygiene::{ExpnData, MacroKind};
 use rustc_span::{DUMMY_SP, ExpnId, ExpnKind, LocalExpnId, Span, Symbol};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use substitutions::call_chain;
 use templates::fingerprint;
@@ -38,7 +38,7 @@ fn local_expansions(tcx: TyCtxt<'_>) -> impl Iterator<Item = ExpnId> {
 pub(crate) fn reconcile(
     tcx: TyCtxt<'_>,
     sites: &mut Expansions,
-    seen: HashSet<ExpnId>,
+    seen: impl Fn(ExpnId) -> bool,
     member: impl Fn(DefId) -> bool,
     mut record: impl FnMut(HirId, DefId, Span),
 ) -> Vec<Span> {
@@ -51,7 +51,7 @@ pub(crate) fn reconcile(
             continue;
         }
         sites.invocation(span);
-        if seen.contains(&id) {
+        if seen(id) {
             attributed.entry(span.ctxt()).or_default().push(span);
             continue;
         }

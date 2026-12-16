@@ -254,17 +254,81 @@ pub(crate) fn textual_macro(tcx: TyCtxt<'_>, id: HirId, name: Symbol, target: De
     false
 }
 
+// Block items take precedence over the enclosing module. Macro paths
+// have no HIR segments, so their first component can name a local module.
+pub(crate) fn block_bindings<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    scope: HirId,
+    name: Symbol,
+    target: Option<DefId>,
+    index: &mut HashMap<HirId, Vec<Import<'tcx>>>,
+) -> Vec<(LocalDefId, DefId)> {
+    let module = tcx.parent_module(scope).to_local_def_id();
+    let selected = |d| target.map_or_else(|| tcx.def_kind(d) == DefKind::Mod, |t| t == d);
+    for (_, node) in tcx.hir_parent_iter(scope) {
+        if matches!(node, hir::Node::Item(item) if matches!(item.kind, ItemKind::Mod(..))) {
+            break;
+        }
+        let hir::Node::Block(block) = node else {
+            continue;
+        };
+        let items = || {
+            block.stmts.iter().filter_map(|stmt| match stmt.kind {
+                hir::StmtKind::Item(id) => Some(tcx.hir_item(id)),
+                _ => None,
+            })
+        };
+        if target.is_none()
+            && let Some(item) =
+                items().find(|i| matches!(i.kind, ItemKind::Mod(m, _) if m.name == name))
+        {
+            return vec![(item.owner_id.def_id, item.owner_id.to_def_id())];
+        }
+        let imports = index
+            .entry(block.hir_id)
+            .or_insert_with(|| items().flat_map(imports).collect());
+        let mut globs = Vec::new();
+        for &Import {
+            path, def, alias, ..
+        } in imports.iter()
+        {
+            if let Some(alias) = alias {
+                if alias.name == name
+                    && let Some(d) = path
+                        .res
+                        .present_items()
+                        .filter_map(|r| r.opt_def_id())
+                        .find(|d| selected(*d))
+                {
+                    return vec![(def, d)];
+                }
+            } else if let Some(origin) = path.res.present_items().find_map(|r| r.opt_def_id())
+                && let Some(child) = children(tcx, origin).iter().find(|c| {
+                    c.ident.name == name
+                        && c.res.opt_def_id().is_some_and(selected)
+                        && c.vis.is_accessible_from(module, tcx)
+                })
+            {
+                globs.push((def, child.res.opt_def_id().unwrap()));
+            }
+        }
+        if !globs.is_empty() {
+            return globs;
+        }
+    }
+    Vec::new()
+}
+
 // Macro invocations do not leave a HIR path. On a qualified local
 // path require a module at each prefix and the exact resolved leaf.
 pub(crate) fn macro_bindings<'tcx>(
     tcx: TyCtxt<'tcx>,
-    id: HirId,
-    path: Symbol,
+    mut module: LocalDefId,
+    path: &str,
     target: DefId,
 ) -> Option<Vec<&'tcx ModChild>> {
-    let mut module = tcx.parent_module(id).to_local_def_id();
     let mut links = Vec::new();
-    let mut parts = path.as_str().split("::").peekable();
+    let mut parts = path.split("::").peekable();
     while let Some(name) = parts.next() {
         match name {
             "crate" => module = hir::def_id::CRATE_DEF_ID,

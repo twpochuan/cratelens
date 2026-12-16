@@ -62,6 +62,8 @@ pub(crate) struct Reference {
     import_leaf: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     route: Vec<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    possible_route: Vec<u32>,
     upstream: Vec<(String, String)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     exports: Vec<Export>,
@@ -104,7 +106,8 @@ pub(crate) struct Collector<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     names: Names<'tcx>,
     paths: &'a mut WorkspacePaths,
-    macros_seen: HashSet<ExpnId>,
+    macros_seen: HashMap<ExpnId, (Vec<u32>, Vec<u32>)>,
+    declarations: Vec<(usize, DefId)>,
     guarded: HashMap<BytePos, Span>,
     templates: Vec<(usize, HirId, Span)>,
     indexed_modules: HashSet<LocalDefId>,
@@ -125,7 +128,8 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             tcx,
             paths,
             references: Vec::new(),
-            macros_seen: HashSet::new(),
+            macros_seen: HashMap::new(),
+            declarations: Vec::new(),
             guarded: HashMap::new(),
             templates: Vec::new(),
             indexed_modules: HashSet::new(),
@@ -238,10 +242,22 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         member: impl Fn(DefId) -> bool,
     ) -> Vec<Span> {
         sites.guards(std::mem::take(&mut self.guarded));
+        // All products of an expansion use the same import path, even
+        // when the first generated item is private and never reached.
+        let routes = std::mem::take(&mut self.macros_seen);
+        for (index, target) in self.declarations.drain(..) {
+            let hit = &mut self.references[index];
+            hit.usage = crate::usage::declaration(self.tcx, target, |id| {
+                if let Some((known, possible)) = routes.get(&id) {
+                    hit.route.extend(known);
+                    hit.possible_route.extend(possible);
+                }
+            });
+        }
         let missing = crate::macro_sites::reconcile(
             self.tcx,
             sites,
-            std::mem::take(&mut self.macros_seen),
+            |id| routes.contains_key(&id),
             member,
             |id, def, span| self.record(id, def, span, "macro", Vec::new()),
         );
@@ -316,7 +332,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             ));
         }
         via.extend(crate::symbols::exported_macro(self.tcx, target));
-        let target_module = self.module_of(target);
+        let target_module = crate::symbols::module_of(self.tcx, target);
         if self.tcx.is_foreign_item(target)
             && self.tcx.def_kind(self.tcx.parent(self.tcx.parent(target))) == DefKind::Mod
             && let Some(name) = self.tcx.opt_item_name(target)
@@ -324,11 +340,9 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             via.push(format!("{target_module}::{name}"));
         }
         let target_unit = format!("{:?}", self.tcx.stable_crate_id(target.krate));
-        let usage = if kind == "definition" || kind == "module" {
-            crate::usage::declaration(self.tcx, target)
-        } else {
-            None
-        };
+        if kind == "definition" || kind == "module" {
+            self.declarations.push((self.references.len(), target));
+        }
         let owner = self.source_owner(id);
         let source = definition_path(self.tcx, owner);
         let source_key = self.names.evidence(owner, &source);
@@ -364,7 +378,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             } else {
                 None
             },
-            usage,
+            usage: None,
             categories: (
                 crate::identity::category(self.tcx.def_kind(owner)),
                 crate::identity::category(self.tcx.def_kind(resolved)),
@@ -377,6 +391,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             restricted_trait: false,
             uncertain_parameter: false,
             route: Vec::new(),
+            possible_route: Vec::new(),
             upstream: Vec::new(),
             exports: Vec::new(),
             via,
@@ -385,16 +400,6 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             line,
             column,
         });
-    }
-
-    fn module_of(&self, mut definition: DefId) -> String {
-        while self.tcx.def_kind(definition) != DefKind::Mod {
-            let Some(parent) = self.tcx.opt_parent(definition) else {
-                break;
-            };
-            definition = parent;
-        }
-        definition_path(self.tcx, definition)
     }
 
     fn construct_trait(&self, id: HirId) -> Option<String> {

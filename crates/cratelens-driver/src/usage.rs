@@ -62,7 +62,11 @@ fn written_parent(tcx: TyCtxt<'_>, id: DefId) -> Option<DefId> {
     None
 }
 
-pub(crate) fn declaration(tcx: TyCtxt<'_>, id: DefId) -> Option<Declaration> {
+pub(crate) fn declaration(
+    tcx: TyCtxt<'_>,
+    id: DefId,
+    mut route: impl FnMut(rustc_span::ExpnId),
+) -> Option<Declaration> {
     let local = id.as_local()?;
     let kind = tcx.def_kind(id);
     let candidate = matches!(
@@ -185,6 +189,7 @@ pub(crate) fn declaration(tcx: TyCtxt<'_>, id: DefId) -> Option<Declaration> {
         let expansion = id.expn_data();
         if let Some(issuer) = expansion.macro_def_id {
             generated_by.push(symbol(issuer));
+            route(id);
         }
         id = expansion.parent;
     }

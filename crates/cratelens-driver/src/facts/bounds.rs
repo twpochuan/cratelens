@@ -16,15 +16,15 @@ fn trait_target(tcx: TyCtxt<'_>, id: DefId) -> Option<DefId> {
     (!implicit.contains(&Some(id))).then_some(id)
 }
 
-// Expand only predicates on Self. A supertrait can fix a public
-// result (Rows: Iterator<Item = Row>) without spelling it at the use.
+// rustc supplies the predicates on Self and its associated types.
+// A supertrait can constrain Item without spelling it at the use.
 fn clauses<'tcx>(
     tcx: TyCtxt<'tcx>,
     bounds: impl IntoIterator<Item = ty::Clause<'tcx>>,
     symbols: &mut HashSet<DefId>,
     pending: &mut Vec<Ty<'tcx>>,
 ) {
-    for clause in ty::elaborate::elaborate(tcx, bounds).filter_only_self() {
+    for clause in ty::elaborate::elaborate(tcx, bounds) {
         let subject = match clause.kind().skip_binder() {
             ty::ClauseKind::Trait(t) => {
                 symbols.extend(trait_target(tcx, t.trait_ref.def_id));
@@ -52,7 +52,12 @@ fn clauses<'tcx>(
 // shared subtrees. Opaque results expose bounds, never their concrete
 // implementations or all the generics they happen to capture.
 pub(super) fn signature_types<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> HashSet<DefId> {
+    result_types(tcx, ty).0
+}
+
+pub(super) fn result_types<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> (HashSet<DefId>, bool) {
     let mut symbols = HashSet::new();
+    let mut restricted = false;
     let mut pending = vec![ty];
     let mut expanded = HashSet::new();
     while let Some(current) = pending.pop() {
@@ -90,6 +95,13 @@ pub(super) fn signature_types<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> HashSet<
                         continue;
                     }
                     let bounds = tcx.explicit_item_bounds(definition).skip_binder();
+                    // A private trait on the opaque result itself prevents
+                    // downstream use, even alongside another public bound.
+                    // Inherited private bounds do not have this effect.
+                    restricted |= bounds.iter().any(|(c, _)| {
+                        c.as_trait_clause()
+                            .is_some_and(|t| !tcx.visibility(t.def_id()).is_public())
+                    });
                     clauses(tcx, bounds.iter().map(|b| b.0), &mut symbols, &mut pending);
                     continue;
                 }
@@ -98,7 +110,7 @@ pub(super) fn signature_types<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> HashSet<
             symbols.insert(target);
         }
     }
-    symbols
+    (symbols, restricted)
 }
 
 // Do not use a flattened list of compiler clauses for written bounds.
@@ -178,22 +190,48 @@ pub(super) fn input_types<'tcx>(
     def: LocalDefId,
     input: Ty<'tcx>,
 ) -> HashSet<DefId> {
-    let mut symbols = signature_types(tcx, input);
-    if let Some(generics) = tcx.hir_get_generics(def) {
-        for p in generics.predicates {
-            if let hir::WherePredicateKind::BoundPredicate(bound) = p.kind
-                && bound.origin == hir::PredicateOrigin::ImplTrait
-                && let Some((id, _)) = bound.bounded_ty.as_generic_param()
-                && let Some(index) = tcx.generics_of(def).param_def_id_to_index(tcx, id)
-                && input
-                    .walk()
-                    .filter_map(|a| a.as_type())
-                    .any(|t| matches!(t.kind(), ty::Param(param) if param.index == index))
-            {
-                for b in bound.bounds {
-                    collect(tcx, b, &mut symbols);
-                }
+    let generics = tcx.generics_of(def);
+    if !generics.has_impl_trait() {
+        return signature_types(tcx, input);
+    }
+    let mut symbols = HashSet::new();
+    let mut pending = vec![input];
+    let mut remaining: HashSet<_> = generics
+        .own_params
+        .iter()
+        .filter(|p| p.kind.is_synthetic())
+        .map(|p| p.index)
+        .collect();
+    #[cfg(not(rustc_100))]
+    let predicates = tcx.explicit_predicates_of(def).predicates;
+    #[cfg(rustc_100)]
+    let predicates = tcx.explicit_clauses_of(def).clauses;
+    while let Some(ty) = pending.pop() {
+        symbols.extend(signature_types(tcx, ty));
+        // Nested impl Trait introduces a second synthetic parameter.
+        // Only follow parameters reached from this input's own bounds.
+        for arg in ty.walk().filter_map(|a| a.as_type()) {
+            let ty::Param(param) = arg.kind() else {
+                continue;
+            };
+            if !remaining.remove(&param.index) {
+                continue;
             }
+            let own = predicates.iter().filter_map(|&(clause, _)| {
+                let mut subject = match clause.kind().skip_binder() {
+                    ty::ClauseKind::Trait(t) => t.self_ty(),
+                    ty::ClauseKind::Projection(p) => p.self_ty(),
+                    ty::ClauseKind::TypeOutlives(p) => p.0,
+                    _ => return None,
+                };
+                while let ty::Alias(.., alias) = *subject.kind()
+                    && matches!(alias.kind, ty::AliasTyKind::Projection { .. })
+                {
+                    subject = alias.self_ty();
+                }
+                (subject == arg).then_some(clause)
+            });
+            clauses(tcx, own, &mut symbols, &mut pending);
         }
     }
     symbols
