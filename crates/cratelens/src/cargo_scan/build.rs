@@ -258,8 +258,9 @@ pub(super) fn build(
     if private_lock {
         // Cargo distinguishes absent locks from existing locks that need updating. Only
         // the absent case may resolve a new graph, using an entirely private lockfile.
-        let mut isolated = command();
-        isolated.env("CARGO_RESOLVER_LOCKFILE_PATH", run.0.join("Cargo.lock"));
+        let isolated = run
+            .with_private_lock(command())
+            .map_err(Error::Incomplete)?;
         outcome = collect(root, isolated)?;
     }
     let CargoResult {
@@ -349,8 +350,7 @@ pub(super) fn clear_workspace_products(
         return true;
     }
     missing_lock_message(&String::from_utf8_lossy(&o.stderr))
-        && command()
-            .env("CARGO_RESOLVER_LOCKFILE_PATH", run.0.join("Cargo.lock"))
-            .output()
-            .is_ok_and(|res| res.status.success())
+        && run
+            .with_private_lock(command())
+            .is_ok_and(|mut retry| retry.output().is_ok_and(|res| res.status.success()))
 }

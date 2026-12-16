@@ -215,8 +215,11 @@ If the driver cannot load or the compiler does not match
   Keep cratelens and cratelens-driver from the same archive together.
   Check 'rustc -vV' and any RUSTC override. Use rustup to select the required
   toolchain for each command, or set RUSTUP_TOOLCHAIN for the session.
-  The CLI honors an explicit RUSTC. The Action binds RUSTC to its
-  toolchain input, RUSTUP_TOOLCHAIN or the archive pin, in that order.
+  The CLI honors RUSTC and CARGO. When the lockfile is missing, use stable
+  Cargo 1.97 or later for private resolution. Clear conflicting overrides.
+  The Action selects rustc and Cargo from its toolchain input,
+  RUSTUP_TOOLCHAIN or the archive pin, in that order. On a compiler
+  mismatch it uses the archive's Cargo to report the failure.
   Keep your project's own compiler for its compatibility builds. The
   workspace and its dependencies must also compile on the analyzer pin.
 

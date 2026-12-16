@@ -153,7 +153,13 @@ def main():
     cli = binary / ("cratelens.exe" if os.name == "nt" else "cratelens")
     command = env["CL_COMMAND"]
     if command == "check":
-        expected = select_compiler(env, workspace, manifest)
+        try:
+            expected = select_compiler(env, workspace, manifest)
+        except (OSError, subprocess.CalledProcessError) as error:
+            print(f"CrateLens toolchain setup failed: {error}\nCheck the working directory and rustup. "
+                  f"Verify rustc and cargo for {env['RUSTUP_TOOLCHAIN']} and the archive toolchain "
+                  f"{manifest['toolchain']}.", file=sys.stderr)
+            return 1
         args = [cli, "check"]
         for option in ["base", "config"]:
             if value := env.get("CL_" + option.upper()):

@@ -247,6 +247,15 @@ fn check_sources(
     Ok(())
 }
 
+// The same resolver failure can also be reported by the workspace build.
+fn metadata_gap(out: &mut Observations, error: String) {
+    if error.starts_with("toolchain_mismatch: ") {
+        out.gaps.push(error);
+    } else {
+        out.missing(error);
+    }
+}
+
 pub(super) fn check(
     root: &Path,
     selection: &Selection,
@@ -279,12 +288,12 @@ pub(super) fn check(
                     }
                 }
             }
-            Err(e) => out.missing(e),
+            Err(e) => metadata_gap(out, e),
         }
     }
     if !policy.resolved_sources.is_empty()
         && let Err(e) = check_sources(root, selection, host, &policy.resolved_sources, out)
     {
-        out.missing(e);
+        metadata_gap(out, e);
     }
 }

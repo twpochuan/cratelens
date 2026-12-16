@@ -29,11 +29,8 @@ pub(crate) fn selected_metadata<T: DeserializeOwned>(
         .map_err(|e| e.to_string())?;
     if !output.status.success() && missing_lock_message(&String::from_utf8_lossy(&output.stderr)) {
         let temporary = RunDir::create().map_err(|e| e.to_string())?;
-        output = command()
-            .env(
-                "CARGO_RESOLVER_LOCKFILE_PATH",
-                temporary.0.join("Cargo.lock"),
-            )
+        output = temporary
+            .with_private_lock(command())?
             .output()
             .map_err(|e| e.to_string())?;
     }

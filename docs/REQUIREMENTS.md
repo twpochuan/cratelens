@@ -300,7 +300,9 @@ Track the latest stable Rust release. The launcher has its own Cargo minimum ver
 
 Older Rust editions and MSRVs can be analyzed when the selected workspace, dependencies and build scripts compile on the analyzer's compiler. Use `rustup run` or `RUSTUP_TOOLCHAIN` without changing the project's own toolchain. Keep its own compatibility builds. A successful scan certifies only the selected build. A project requiring an older exact compiler needs a corresponding historical CrateLens release if available.
 
-The CLI respects `RUSTC`. For `check` the composite Action resolves the first available selection from its `toolchain` input, `RUSTUP_TOOLCHAIN` and the archive manifest. Set `RUSTC` and `CARGO` in the child process from that rustup toolchain, overriding inherited paths. On a mismatch use the archive's Cargo while retaining the requested compiler for diagnostics. An older Cargo can ignore the private lockfile path even during feature selection. Only accept a completed analysis whose release, host and commit match the selected compiler and archive. Preserve an actual toolchain mismatch with its diagnostic. Offline `diff` requires no compiler. For PR comparisons build and run each checkout with its own pin.
+The CLI respects `RUSTC` and `CARGO`. Ask Cargo to use the configured lockfile read-only. Only a confirmed missing lock permits a retry with a private lockfile. Before retrying, verify stable Cargo 1.97 or later for `resolver.lockfile-path` support. If unverified, report incomplete coverage and leave the checkout untouched. A failed cache cleanup can use a fresh build directory. Existing locks require no version probe.
+
+For `check` the composite Action resolves the first available selection from its `toolchain` input, `RUSTUP_TOOLCHAIN` and the archive manifest. Set `RUSTC` and `CARGO` in the child process from that rustup toolchain, overriding inherited paths. On a mismatch use the archive's Cargo while retaining the requested compiler for diagnostics. An older Cargo can ignore the private lockfile path even during feature selection. Only accept a completed analysis whose release, host and commit match the selected compiler and archive. If rustup cannot provide the required tools, explain the setup failure and stop before publishing a report directory or a verdict. Preserve an actual toolchain mismatch with its diagnostic. Offline `diff` requires no compiler. For PR comparisons build and run each checkout with its own pin.
 
 Compare old and new binaries on name resolution, macro attribution, conditional traces, concrete and unresolved calls, API paths and allowance identities. Include a known violation when migrating a policy. For example, `std::io::Error` moved from `std::io::error::Error` to `core::io::error::Error` between Rust 1.97.1 and 1.100.1.
 
@@ -330,7 +332,7 @@ Self-checks run the repository policy with strict waivers in both dev and releas
 
 ### Product version promotion
 
-Use `major.minor.patch` throughout, with three nonnegative decimal integers and no leading zeros. The workspace and lockfile store `0.1.0`; its Git release tag is `v0.1.0`. The release process owns these product versions. The policy format, report schema, Rust toolchain and SARIF version have independent lifecycles.
+Use `major.minor.patch` throughout, with three nonnegative decimal integers and no leading zeros. For example, a workspace and lockfile at `0.1.0` use the Git release tag `v0.1.0`. The release process owns these product versions. The policy format, report schema, Rust toolchain and SARIF version have independent lifecycles.
 
 The first release PR proposes `0.1.0`. After a release, calculate the highest applicable change since the last product tag on the default branch's release lineage. Use Conventional Commit subjects and breaking-change footers, including on squash merges.
 
