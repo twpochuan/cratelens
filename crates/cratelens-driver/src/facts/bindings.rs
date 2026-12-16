@@ -3,68 +3,111 @@ use crate::compiler::{self, Reexport};
 use crate::symbols::definition_path;
 use rustc_hir::def::{DefKind, Namespace, Res};
 use rustc_hir::def_id::{DefId, LocalDefId};
-use rustc_hir::{self as hir, HirId, ItemKind, Node};
+use rustc_hir::{self as hir, HirId};
 use rustc_span::{Symbol, kw};
 use std::collections::HashSet;
 
 impl<'tcx> Collector<'_, 'tcx> {
-    fn import_chain(&mut self, scope: HirId, name: Symbol, target: DefId) -> Vec<LocalDefId> {
-        let module = self.tcx.parent_module(scope).to_local_def_id();
-        // Each block's item bindings apply throughout the block, including before the use.
-        for (_, node) in self.tcx.hir_parent_iter(scope) {
-            if matches!(node, Node::Item(item) if matches!(item.kind, ItemKind::Mod(..))) {
-                break;
-            }
-            let Node::Block(block) = node else {
-                continue;
+    // The expansion stores the spelling chosen by rustc. Follow only
+    // bindings that lead to its resolved macro, never another alias of it.
+    pub(super) fn macro_route(
+        &mut self,
+        id: HirId,
+        path: Symbol,
+        target: DefId,
+        call: rustc_span::Span,
+        index: usize,
+    ) -> (Vec<u32>, Vec<u32>) {
+        let module = self.tcx.parent_module(id).to_local_def_id();
+        let mut imports = Vec::new();
+        let mut parts = path.as_str().splitn(2, "::");
+        let name = Symbol::intern(parts.next().unwrap());
+        let tail = parts.next();
+        if tail.is_none() && compiler::textual_macro(self.tcx, id, name, target) {
+            return Default::default();
+        }
+        let mut roots = if name.is_path_segment_keyword() {
+            Vec::new()
+        } else {
+            compiler::block_bindings(
+                self.tcx,
+                id,
+                name,
+                tail.is_none().then_some(target),
+                &mut self.block_imports,
+            )
+        };
+        // The glob map records names, not namespaces. More than one
+        // matching leaf can still be used for different purposes.
+        if roots.len() > 1 {
+            let used = &self.tcx.resolutions(()).glob_map;
+            let active = |(def, _): &(LocalDefId, DefId)| {
+                used.get(def).is_some_and(|names| names.contains(&name))
             };
-            let imports = self.block_imports.entry(block.hir_id).or_insert_with(|| {
-                block
-                    .stmts
-                    .iter()
-                    .filter_map(|stmt| match stmt.kind {
-                        hir::StmtKind::Item(id) => Some(self.tcx.hir_item(id)),
-                        _ => None,
-                    })
-                    .flat_map(compiler::imports)
-                    .collect()
-            });
-            let mut globs = Vec::new();
-            for &compiler::Import {
-                path, def, alias, ..
-            } in imports.iter()
-            {
-                if let Some(alias) = alias
-                    && alias.name == name
-                    && path
-                        .res
-                        .present_items()
-                        .any(|r| r.opt_def_id() == Some(target))
-                {
-                    return vec![def];
-                }
-                if alias.is_none()
-                    && let Some(origin) = path.res.present_items().find_map(|r| r.opt_def_id())
-                {
-                    let children = compiler::children(self.tcx, origin);
-                    if children.iter().any(|c| {
-                        c.ident.name == name
-                            && c.res.opt_def_id() == Some(target)
-                            && c.vis.is_accessible_from(module, self.tcx)
-                    }) {
-                        globs.push(def);
-                    }
-                }
-            }
-            if globs.len() == 1 {
-                return globs;
-            }
-            if globs.len() > 1 {
-                // The definition is known, but the compiler table does not select a facade.
-                self.unattributed += 1;
-                return Vec::new();
+            if roots.iter().any(active) {
+                roots.retain(active);
             }
         }
+        let ambiguous = roots.len() > 1;
+        if let Some(tail) = tail {
+            let (start, suffix) = match roots.first() {
+                Some((_, first)) => {
+                    let Some(local) = first.as_local() else {
+                        return Default::default();
+                    };
+                    (local, tail)
+                }
+                None => (module, path.as_str()),
+            };
+            let Some(bindings) = compiler::macro_bindings(self.tcx, start, suffix, target, call)
+            else {
+                return Default::default();
+            };
+            for binding in bindings {
+                self.follow(binding, "", &mut imports, &mut Vec::new());
+            }
+        } else if roots.is_empty() {
+            roots.extend(
+                self.module_imports(module, name, target)
+                    .into_iter()
+                    .map(|def| (def, target)),
+            );
+        }
+        imports.extend(
+            roots
+                .into_iter()
+                .map(|(leaf, def)| (leaf, name, def, String::new())),
+        );
+        let mut seen = HashSet::new();
+        self.trace_imports(imports, &mut seen, &mut Vec::new(), &mut Vec::new());
+        let hit = &mut self.references[index];
+        hit.import_route(self.tcx, seen.into_iter());
+        if ambiguous {
+            hit.possible_route = std::mem::take(&mut hit.route);
+        }
+        (hit.route.clone(), hit.possible_route.clone())
+    }
+
+    fn import_chain(&mut self, scope: HirId, name: Symbol, target: DefId) -> Vec<LocalDefId> {
+        let module = self.tcx.parent_module(scope).to_local_def_id();
+        match compiler::block_bindings(self.tcx, scope, name, Some(target), &mut self.block_imports)
+            .as_slice()
+        {
+            [(leaf, _)] => vec![*leaf],
+            [] => self.module_imports(module, name, target),
+            _ => {
+                self.unattributed += 1;
+                Vec::new()
+            }
+        }
+    }
+
+    fn module_imports(
+        &mut self,
+        module: LocalDefId,
+        name: Symbol,
+        target: DefId,
+    ) -> Vec<LocalDefId> {
         if self.indexed_modules.insert(module) {
             for binding in self.tcx.module_children_local(module) {
                 if let Some(id) = binding.res.opt_def_id()
@@ -84,7 +127,7 @@ impl<'tcx> Collector<'_, 'tcx> {
             .unwrap_or_default()
     }
 
-    fn binding_key(&self, id: DefId, namespace: Option<Namespace>) -> String {
+    pub(super) fn binding_key(&self, id: DefId, namespace: Option<Namespace>) -> String {
         format!("{:?}/{namespace:?}", self.tcx.def_path_hash(id))
     }
 
@@ -118,7 +161,11 @@ impl<'tcx> Collector<'_, 'tcx> {
         links
     }
 
-    fn glob_members(&self, import: &compiler::Import<'tcx>, origin: DefId) -> Vec<Export> {
+    pub(super) fn glob_members(
+        &self,
+        import: &compiler::Import<'tcx>,
+        origin: DefId,
+    ) -> Vec<Export> {
         if import.alias.is_some() || self.tcx.def_kind(origin) != DefKind::Mod {
             return vec![];
         }
@@ -172,7 +219,7 @@ impl<'tcx> Collector<'_, 'tcx> {
         }
     }
 
-    fn provenance(
+    pub(super) fn provenance(
         &mut self,
         path: &hir::Path<'tcx>,
         prefix: &[&'tcx hir::PathSegment<'tcx>],
@@ -264,6 +311,32 @@ impl<'tcx> Collector<'_, 'tcx> {
                 self.follow(binding, &tail, &mut imports, upstream);
             }
         }
+        self.trace_imports(imports, seen, upstream, &mut via);
+        via
+    }
+
+    // Only the child chosen by the glob can contribute a producer.
+    // Following its leaf also accounts for aliases in an earlier prefix.
+    pub(super) fn glob_route(
+        &mut self,
+        child: &compiler::ModChild,
+        member: DefId,
+    ) -> HashSet<LocalDefId> {
+        let mut seen = HashSet::new();
+        if let Some(leaf) = child.reexport_chain.get(1).and_then(|r| r.id()?.as_local()) {
+            let imports = vec![(leaf, child.ident.name, member, String::new())];
+            self.trace_imports(imports, &mut seen, &mut Vec::new(), &mut Vec::new());
+        }
+        seen
+    }
+
+    fn trace_imports(
+        &mut self,
+        mut imports: Vec<(LocalDefId, Symbol, DefId, String)>,
+        seen: &mut HashSet<LocalDefId>,
+        upstream: &mut Vec<(String, String)>,
+        via: &mut Vec<String>,
+    ) {
         while let Some((import, name, selected, suffix)) = imports.pop() {
             if !seen.insert(import) {
                 continue;
@@ -324,50 +397,41 @@ impl<'tcx> Collector<'_, 'tcx> {
                 }
             }
         }
-        via
     }
 
-    pub(super) fn referred_path(
-        &mut self,
+    pub(super) fn path_target(
+        &self,
         path: &hir::Path<'tcx>,
         id: HirId,
-        import: Option<(&'static str, &compiler::Import<'tcx>)>,
-    ) {
+    ) -> Option<(DefId, rustc_span::Span, &'static str)> {
         let (category, target) = match path.res {
             Res::Def(category, target) => (category, target),
             Res::SelfTyAlias { alias_to, .. } | Res::SelfCtor(alias_to) => {
-                let Some(adt) = self
+                let adt = self
                     .tcx
                     .type_of(alias_to)
                     .instantiate_identity()
                     .skip_norm_wip()
-                    .ty_adt_def()
-                else {
-                    return;
-                };
+                    .ty_adt_def()?;
                 (self.tcx.def_kind(adt.did()), adt.did())
             }
-            _ => return,
+            _ => return None,
         };
         if matches!(
             category,
             DefKind::TyParam | DefKind::LifetimeParam | DefKind::ConstParam
         ) {
-            return;
+            return None;
         }
-        let span = path.segments.last().map_or(path.span, |s| s.ident.span);
+        let mut span = path.segments.last().map_or(path.span, |s| s.ident.span);
         // A generated segment can point into the macro definition, even for
         // local macros. The HIR node at the same byte range retains the call site.
-        let span = if span.ctxt().is_root() {
+        if span.ctxt().is_root() {
             let node = self.tcx.hir_span_with_body(id);
             if node.source_equal(span) && !node.ctxt().is_root() {
-                node
-            } else {
-                span
+                span = node;
             }
-        } else {
-            span
-        };
+        }
         let inferred_kind = match category {
             DefKind::Trait | DefKind::TraitAlias => "trait",
             DefKind::TyAlias
@@ -377,71 +441,6 @@ impl<'tcx> Collector<'_, 'tcx> {
             | DefKind::AssocTy => "type",
             _ => "value",
         };
-        let kind = import.map(|(kind, _)| kind);
-        let leaf = import.map(|(_, leaf)| leaf);
-        let prefix = leaf.map_or(&[][..], |i| i.prefix.as_slice());
-        let public = leaf.filter(|i| self.tcx.visibility(i.def).is_public());
-        let mut exports = public.map_or_else(Vec::new, |i| self.glob_members(i, target));
-        // The type and its constructor count as one nominal import, but
-        // they can reach the leaf through different globs. Store each
-        // export's own route before combining paths on the import itself.
-        let constructor = leaf.and_then(|i| i.path.res.value_ns).filter(|res| {
-            path.res.ns() == Some(Namespace::TypeNS)
-                && matches!(res, Res::Def(DefKind::Ctor(..), ctor) if self.tcx.parent(*ctor) == target)
-        });
-        let mut via = Vec::new();
-        let mut upstream = Vec::new();
-        for res in std::iter::once(path.res).chain(constructor) {
-            let selected = hir::Path {
-                span: path.span,
-                res,
-                segments: path.segments,
-            };
-            let mut links = Vec::new();
-            let paths = self.provenance(&selected, prefix, id, &mut HashSet::new(), &mut links);
-            if let Some(public) = public {
-                let module = definition_path(self.tcx, self.tcx.parent_module(id).to_def_id());
-                let alias = match public.alias {
-                    Some(a) if a.name == kw::Underscore => None,
-                    Some(a) => Some(format!("{module}::{}", a.name)),
-                    None => Some(module), // The consumer appends the selected glob member.
-                };
-                exports.push(Export {
-                    key: self.binding_key(public.def.to_def_id(), res.ns()),
-                    paths: paths
-                        .iter()
-                        .cloned()
-                        .chain(alias)
-                        .chain([definition_path(self.tcx, self.nominal(target))])
-                        .collect(),
-                    upstream: links.clone(),
-                });
-            }
-            if res == path.res {
-                via = paths;
-                upstream = links;
-            } else {
-                via.extend(paths);
-                upstream.extend(links);
-            }
-        }
-        let prior = self.references.len();
-        self.record_resolved(id, target, span, kind.unwrap_or(inferred_kind), via);
-        if let Some(reference) = self.references.get_mut(prior) {
-            upstream.sort();
-            upstream.dedup();
-            reference.upstream = upstream;
-            reference.import_leaf = leaf.map(|leaf| {
-                // A shared terminal or alias alone cannot distinguish
-                // repetitions that substitute different module prefixes.
-                let inputs: Vec<_> = leaf
-                    .inputs()
-                    .filter(|s| !s.is_dummy())
-                    .filter_map(|s| self.paths.location(self.tcx.sess.source_map(), s))
-                    .collect();
-                format!("{} {inputs:?}", leaf.label(path.res.ns()))
-            });
-            reference.exports = exports;
-        }
+        Some((target, span, inferred_kind))
     }
 }

@@ -1,3 +1,4 @@
+mod conditions;
 mod occurrences;
 mod substitutions;
 mod templates;
@@ -9,7 +10,7 @@ use rustc_hir::{self as hir, HirId, def_id::DefId};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::hygiene::{ExpnData, MacroKind};
 use rustc_span::{DUMMY_SP, ExpnId, ExpnKind, LocalExpnId, Span, Symbol};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use substitutions::call_chain;
 use templates::fingerprint;
@@ -38,7 +39,7 @@ fn local_expansions(tcx: TyCtxt<'_>) -> impl Iterator<Item = ExpnId> {
 pub(crate) fn reconcile(
     tcx: TyCtxt<'_>,
     sites: &mut Expansions,
-    seen: HashSet<ExpnId>,
+    seen: impl Fn(ExpnId) -> bool,
     member: impl Fn(DefId) -> bool,
     mut record: impl FnMut(HirId, DefId, Span),
 ) -> Vec<Span> {
@@ -51,7 +52,7 @@ pub(crate) fn reconcile(
             continue;
         }
         sites.invocation(span);
-        if seen.contains(&id) {
+        if seen(id) {
             attributed.entry(span.ctxt()).or_default().push(span);
             continue;
         }
@@ -106,9 +107,61 @@ fn enclosing_body(tcx: TyCtxt<'_>, span: Span) -> Option<HirId> {
     })
 }
 
+// Rust lowers T::Item as a type-relative path. Preserve its existing
+// evidence kind while locating it like <T as Trait>::Item.
+fn type_reference(tcx: TyCtxt<'_>, id: HirId, kind: &str) -> bool {
+    matches!(kind, "type" | "trait")
+        || (kind == "value" && matches!(tcx.hir_node(id), hir::Node::Ty(_)))
+}
+
 // Keep the identifier span for display and waiver keys. A name supplied
 // by the caller can belong to several distinct references in the template.
-pub(crate) fn occurrence_site(tcx: TyCtxt<'_>, id: HirId, kind: &str, span: Span) -> Span {
+pub(crate) fn occurrence_site(
+    tcx: TyCtxt<'_>,
+    id: HirId,
+    kind: &str,
+    span: Span,
+    parameters: &HashMap<HirId, Option<Span>>,
+) -> Span {
+    let exposure = matches!(kind, "api" | "api_hidden" | "usage_signature");
+    if exposure {
+        if let Some(Some(input)) = parameters.get(&id) {
+            return *input;
+        }
+        // A type macro can have different definitions at one public
+        // position. Find its call within the surrounding declaration.
+        let owner = tcx.hir_span_with_body(id.owner.into());
+        if let Some(slot) = span.find_ancestor_inside_same_ctxt(owner) {
+            return slot;
+        }
+    }
+    if exposure || type_reference(tcx, id, kind) {
+        // An interpolated type can retain the caller's hygiene. Find
+        // the nearest parameter, bound or item that supplied the type.
+        for node in std::iter::once(id)
+            .chain(tcx.hir_parent_id_iter(id))
+            .take_while(|p| p.owner == id.owner)
+        {
+            let site = parameters
+                .get(&node)
+                .copied()
+                .flatten()
+                .filter(|p| p.from_expansion())
+                .unwrap_or_else(|| tcx.hir_span_with_body(node));
+            // Type macros can provide the argument through another call.
+            // A shared caller alone does not identify the receiving slot.
+            if call_chain(site).skip(1).any(|call| {
+                call_chain(span).any(|arg| {
+                    call.ctxt() == arg.ctxt() && call.contains(arg) && !call.source_equal(arg)
+                })
+            }) {
+                return site;
+            }
+        }
+        if exposure {
+            return span;
+        }
+    }
     if !span.ctxt().is_root() {
         return span;
     }
@@ -120,7 +173,8 @@ pub(crate) fn occurrence_site(tcx: TyCtxt<'_>, id: HirId, kind: &str, span: Span
         {
             expr.span
         }
-        "call" | "method" | "value" | "field" | "type" | "trait" | "import" | "reexport" => {
+        "definition" | "call" | "method" | "value" | "field" | "type" | "trait" | "import"
+        | "reexport" => {
             let node = tcx.hir_span_with_body(id);
             if kind == "call" && node.ctxt().is_root() {
                 // An expr fragment can preserve the name even on the callee.
@@ -147,12 +201,13 @@ pub(crate) fn template(
     tcx: TyCtxt<'_>,
     id: HirId,
     mut span: Span,
-    is_macro: bool,
+    original: Span,
+    kind: &str,
     sites: &mut Expansions,
     paths: &mut WorkspacePaths,
 ) -> Identity {
     let template_span = span;
-    let output = if is_macro {
+    let output = if kind == "macro" {
         call_chain(tcx.hir_span_with_body(id))
             .find(|s| s.from_expansion() && s.ctxt().outer_expn_data().call_site == span)
             .map(|s| s.ctxt().outer_expn())
@@ -161,12 +216,20 @@ pub(crate) fn template(
     };
     let mut hash = DefaultHasher::new();
     let map = tcx.sess.source_map();
-    while !span.ctxt().is_root() {
-        if !span.is_dummy() {
-            let loc = map.lookup_byte_offset(span.lo());
-            hash_file(tcx, paths, span, &loc.sf, &mut hash);
-            (loc.pos, span.hi() - span.lo()).hash(&mut hash);
+    // Direct references inside a function pointer retain their own
+    // parameter sites. The public signature still counts the outer slot.
+    if type_reference(tcx, id, kind) {
+        sites.type_positions(tcx, id, |span| hash_site(tcx, paths, span, &mut hash));
+        // Different type macros can feed the same public parameter.
+        // A direct reference retains the producer as well as the slot.
+        if original != span {
+            for from in call_chain(original).take_while(|s| s.from_expansion()) {
+                hash_site(tcx, paths, from, &mut hash);
+            }
         }
+    }
+    while !span.ctxt().is_root() {
+        hash_site(tcx, paths, span, &mut hash);
         span = span.ctxt().outer_expn_data().call_site;
     }
     let mut optional = None;
@@ -234,6 +297,14 @@ pub(crate) fn template(
         direct,
         forwarded,
         conditional,
+    }
+}
+
+fn hash_site(tcx: TyCtxt<'_>, paths: &mut WorkspacePaths, span: Span, hash: &mut DefaultHasher) {
+    if !span.is_dummy() {
+        let loc = tcx.sess.source_map().lookup_byte_offset(span.lo());
+        hash_file(tcx, paths, span, &loc.sf, hash);
+        (loc.pos, span.hi() - span.lo()).hash(hash);
     }
 }
 

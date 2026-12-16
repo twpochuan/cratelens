@@ -1,20 +1,21 @@
+use super::conditions;
 use rustc_ast::ast::{self, MacroDef};
 use rustc_ast::token::{Delimiter, TokenKind};
-use rustc_ast::tokenstream::{
-    AttrTokenStream, AttrTokenTree, LazyAttrTokenStream, TokenStream, TokenTree,
-};
+use rustc_ast::tokenstream::{AttrTokenStream, AttrTokenTree, LazyAttrTokenStream, TokenTree};
 use rustc_ast::visit;
 use rustc_hir::{self as hir, def::DefKind, def_id::DefId};
 use rustc_metadata::creader::{CStore, LoadedMacro};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::hygiene::{ExpnKind, MacroKind};
-use rustc_span::{BytePos, Span, sym};
+use rustc_span::{BytePos, Span};
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 #[derive(Default)]
 pub(super) struct Templates {
     definitions: HashMap<DefId, Template>,
+    pub(super) parameters: Vec<(ast::NodeId, Vec<Parameter<ast::NodeId>>)>,
+    pub(super) pointers: HashMap<Span, Vec<(Span, Span)>>,
     pub(super) groups: HashMap<Span, Groups>,
     pub(super) annotated: HashMap<BytePos, Span>,
 }
@@ -126,9 +127,9 @@ impl Template {
             if previous == Some(TokenKind::Pound)
                 && let TokenTree::Delimited(_, _, Delimiter::Bracket, inner) = token
             {
-                let variable = has_input(inner);
+                let variable = conditions::has_input(inner);
                 shared |= !repeated && variable;
-                if gates(inner) {
+                if conditions::gates(inner) {
                     *guard.get_or_insert(false) |= variable;
                 }
                 previous = None;
@@ -193,48 +194,6 @@ impl Template {
     }
 }
 
-fn has_input(tokens: &TokenStream) -> bool {
-    tokens.iter().any(|tree| match tree {
-        TokenTree::Token(t, _) => t.kind == TokenKind::Dollar,
-        TokenTree::Delimited(_, _, _, inner) => has_input(inner),
-    })
-}
-
-// A lint selected by cfg_attr has no effect on whether a call exists.
-fn gates(tokens: &TokenStream) -> bool {
-    let mut items = tokens.iter();
-    match (items.next(), items.next()) {
-        // An attribute supplied by the caller may itself be a cfg.
-        (Some(TokenTree::Token(name, _)), _) if name.kind == TokenKind::Dollar => true,
-        (Some(TokenTree::Token(name, _)), Some(TokenTree::Delimited(_, _, _, args))) => {
-            name.is_ident_named(sym::cfg) || name.is_ident_named(sym::cfg_attr) && has_cfg(args)
-        }
-        _ => false,
-    }
-}
-
-fn has_cfg(args: &TokenStream) -> bool {
-    // Each attribute follows a top-level comma. A predicate (even a
-    // metavariable called `$cfg`) cannot by itself remove the site.
-    let mut items = args.iter();
-    while let Some(token) = items.next() {
-        if matches!(token, TokenTree::Token(t, _) if t.kind == TokenKind::Comma)
-            && let Some(TokenTree::Token(name, _)) = items.next()
-        {
-            if name.kind == TokenKind::Dollar {
-                return true;
-            }
-            if (name.is_ident_named(sym::cfg) || name.is_ident_named(sym::cfg_attr))
-                && let Some(TokenTree::Delimited(_, _, _, inner)) = items.next()
-                && (name.is_ident_named(sym::cfg) || has_cfg(inner))
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 #[derive(Default)]
 pub(super) struct Groups {
     pub(super) inputs: Vec<BTreeSet<BytePos>>,
@@ -276,9 +235,100 @@ pub(super) fn fingerprint(inputs: &BTreeSet<BytePos>) -> u64 {
     hash.finish()
 }
 
+// Read bindings before async lowering moves a destructured pattern
+// into the body. A required trait method has no body to inspect.
+pub(super) struct Parameter<Id> {
+    pub site: Span,
+    pub bindings: Vec<Span>,
+    pub impl_traits: Vec<Id>,
+}
+
+fn parameter(p: &ast::Param) -> Parameter<ast::NodeId> {
+    use visit::Visitor;
+    let mut input = Parameter {
+        site: p.span,
+        bindings: Vec::new(),
+        impl_traits: Vec::new(),
+    };
+    conditions::parameter_sources(&p.attrs, &mut input.bindings);
+    input.visit_pat(&p.pat);
+    input.visit_ty(&p.ty);
+    input
+}
+
+impl<'a> visit::Visitor<'a> for Parameter<ast::NodeId> {
+    // A nested function pointer or const expression owns its own bindings.
+    fn visit_param(&mut self, _: &'a ast::Param) {}
+    fn visit_expr(&mut self, _: &'a ast::Expr) {}
+
+    fn visit_pat(&mut self, pat: &'a ast::Pat) {
+        self.bindings.push(match &pat.kind {
+            ast::PatKind::Ident(_, name, _) => name.span,
+            _ => pat.span,
+        });
+        visit::walk_pat(self, pat);
+    }
+
+    fn visit_pat_field(&mut self, field: &'a ast::PatField) {
+        // A selected field can disappear while the parameter remains.
+        if !conditions::conditional(&field.attrs) {
+            self.bindings.push(field.ident.span);
+            visit::walk_pat_field(self, field);
+        }
+    }
+
+    fn visit_ty(&mut self, ty: &'a ast::Ty) {
+        if let ast::TyKind::ImplTrait(id, _) = ty.kind {
+            self.impl_traits.push(id);
+        }
+        visit::walk_ty(self, ty);
+    }
+}
+
+// HIR represents the trailing C variadic marker as a flag.
+fn fixed_inputs(decl: &ast::FnDecl) -> &[ast::Param] {
+    &decl.inputs[..decl.inputs.len() - usize::from(decl.c_variadic())]
+}
+
 // An attributed expression can keep both inputs of pick!($a, $b) even
 // when lowering retains just one. Record positions, never token values.
 impl<'a> visit::Visitor<'a> for Templates {
+    fn visit_fn(&mut self, fk: visit::FnKind<'a>, _: &ast::AttrVec, _: Span, id: ast::NodeId) {
+        if let visit::FnKind::Fn(_, _, func) = &fk {
+            let inputs = fixed_inputs(&func.sig.decl);
+            if inputs
+                .iter()
+                .any(|p| p.span.from_expansion() || p.ty.span.from_expansion())
+            {
+                self.parameters
+                    .push((id, inputs.iter().map(parameter).collect()));
+            }
+        }
+        visit::walk_fn(self, fk);
+    }
+
+    fn visit_ty(&mut self, ty: &'a ast::Ty) {
+        if let ast::TyKind::FnPtr(ptr) = &ty.kind
+            && ty.span.from_expansion()
+        {
+            // Keep the expansion context. Conflicting copies at the same
+            // site cannot establish a unique input template.
+            let spans: Vec<_> = fixed_inputs(&ptr.decl)
+                .iter()
+                .map(|p| (p.ty.span.with_parent(None), p.span))
+                .collect();
+            self.pointers
+                .entry(ty.span.with_parent(None))
+                .and_modify(|saved| {
+                    if saved != &spans {
+                        saved.clear();
+                    }
+                })
+                .or_insert(spans);
+        }
+        visit::walk_ty(self, ty);
+    }
+
     fn visit_local(&mut self, local: &'a ast::Local) {
         if !local.attrs.is_empty() {
             self.remember(local.span, local.tokens.as_ref());

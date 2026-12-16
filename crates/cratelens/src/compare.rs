@@ -138,21 +138,27 @@ fn witness(i: &Input, id: &Identity) -> Option<Value> {
             return None;
         }
         let matches = |e: &Value| e["source"] == key.source && e["target"] == key.target;
-        let Some(edges) = f["edges"].as_array() else {
+        if key.kind != "cycle" {
             return matches(f).then(|| f.clone());
-        };
+        }
+        let edges = f["edges"].as_array()?;
         // Repeating the full component or even its path once per key
         // makes a ring quadratic. Point back to the original finding.
         let edge = edges.iter().find(|e| matches(e))?;
         let mut example: Value = f
             .as_object()?
             .iter()
-            .filter(|(k, _)| !matches!(k.as_str(), "edges" | "hops" | "source" | "target"))
+            .filter(|(k, _)| {
+                !matches!(k.as_str(), "edges" | "hops" | "source" | "target" | "paths")
+            })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         example["finding_index"] = json!(index);
         example["hops"] = json!([]);
         example["hop_count"] = json!(f["hops"].as_array().map_or(0, Vec::len));
+        if let Some(paths) = edge.get("paths") {
+            example["paths"] = paths.clone();
+        }
         example["source"] = edge["source"].clone();
         example["target"] = edge["target"].clone();
         example["edges"] = json!([edge]);
@@ -185,18 +191,33 @@ pub(crate) fn changes(
     rule_changes
         .retain(|r| r["change"] != "modified" || a.snapshot.is_some() && b.snapshot.is_some());
     let has_snapshots = a.snapshot.is_some() && b.snapshot.is_some();
+    let generations_differ = a.rust_evidence != b.rust_evidence;
     for id in changed(&a.counts, &b.counts) {
         let (rule, scenario, key) = &id;
         let (old, before_allowed_known) = count(&a, &id);
         let (new, after_allowed_known) = count(&b, &id);
-        let before_complete = complete(&a, &id);
-        let after_complete = complete(&b, &id);
+        // A declaration can survive an upgrade. A missing observation on
+        // the other side cannot prove this owner vanished or was added.
+        let identity_changed = (generations_differ && crate::report::rust_evidence(&key.kind)
+            || crate::report::unproven(&key.kind, &key.source, &key.target))
+            && a.rules
+                .get(rule)
+                .zip(b.rules.get(rule))
+                // A historical rule ID may have no rule kind. It cannot
+                // prove that a missing Rust key represents a new finding.
+                .is_some_and(|(old, new)| {
+                    old.is_null() || new.is_null() || old["kind"] == new["kind"]
+                });
+        let before_complete = complete(&a, &id) && (!identity_changed || old.0 > 0);
+        let after_complete = complete(&b, &id) && (!identity_changed || new.0 > 0);
         let class = if !known {
             "policy_unknown"
         } else if !a.rules.contains_key(rule) && b.rules.contains_key(rule) {
             "rule_added"
         } else if !b.rules.contains_key(rule) && a.rules.contains_key(rule) {
             "rule_removed"
+        } else if identity_changed {
+            "identity_changed"
         } else if has_snapshots
             && a.rules.contains_key(rule)
             && b.rules.contains_key(rule)
@@ -268,6 +289,7 @@ pub(crate) fn changes(
     Ok(
         json!({"base_sha":a.sha,"head_sha":b.sha,"base_verdict":a.verdict,"verdict":b.verdict,
         "base_analyzer_version":a.version,"analyzer_version":b.version,
+        "base_rust_evidence_version":a.rust_evidence,"rust_evidence_version":b.rust_evidence,
         "initial_adoption":has_snapshots && a.rules.is_empty() && a.declared_waivers.is_empty()
             && a.verdict == "OBSERVED" && !a.gating && b.gating && matches!(b.verdict.as_str(),"PASS"|"VIOLATION"),"policy_history_complete":has_snapshots,
         "rules":rule_changes,"waivers":if a.waivers_known && b.waivers_known { maps(&a.declared_waivers,&b.declared_waivers) } else { vec![] },

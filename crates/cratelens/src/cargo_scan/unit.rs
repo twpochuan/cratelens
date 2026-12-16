@@ -23,6 +23,7 @@ pub(super) struct Unit {
     inactive_items: Vec<(String, usize, usize, String)>,
     pub(super) unmatched_macro: Option<(String, usize, usize)>,
     pub(super) refs: Vec<Reference>,
+    pub(super) dependencies: BTreeMap<String, Vec<PathBuf>>,
 }
 
 impl Unit {
@@ -200,6 +201,7 @@ mod tests {
             unattributed_references: 0,
             inactive_items: Vec::new(),
             unmatched_macro: None,
+            dependencies: BTreeMap::new(),
             refs: vec![],
         };
         assert!(trusted_inputs(&unit, &root, &build).is_err());

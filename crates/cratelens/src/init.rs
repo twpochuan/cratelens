@@ -102,7 +102,12 @@ pub(crate) fn draft(
         .unwrap_or_default();
     let mut text = draft_toml(&table)?;
     let mut suggestions = BTreeMap::new();
+    let mut skipped = false;
     for w in &new_waivers {
+        if crate::report::unproven(&w.key.kind, &w.key.source, &w.key.target) {
+            skipped = true;
+            continue;
+        }
         // A concrete allowance can be shared by several scenario names.
         suggestions
             .entry((&w.rule, &w.scenario, &w.key))
@@ -112,6 +117,11 @@ pub(crate) fn draft(
                 }
             })
             .or_insert(w);
+    }
+    if skipped {
+        eprintln!(
+            "No waivers proposed for unverified Rust declarations. Run 'cratelens check' to locate and fix those findings."
+        );
     }
     let mut increases = 0;
     for w in &current {

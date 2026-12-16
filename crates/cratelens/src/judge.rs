@@ -1,15 +1,27 @@
-use crate::report::{Finding, Location, Severity};
+use crate::report::{Finding, Location, Paths};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+// Ordered Cargo identities distinguish receiver arguments within a scan.
+// A package ID can contain an absolute path. Never put one into a report.
+pub(crate) type ScanName = (String, Vec<Rc<str>>);
 
 #[derive(Clone, Default, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Declaration {
+    #[serde(skip)]
+    pub receiver: Option<Box<ScanName>>,
     pub candidate: bool,
-    pub derived_in: Option<String>,
-    pub exposed_by: Option<String>,
-    pub owner_type: Option<(String, String)>,
+    pub derived_in: Option<u32>,
+    pub written_in: Option<(u32, String)>,
+    #[serde(default)]
+    pub written_macro: bool,
+    #[serde(default)]
+    pub generated_by: Vec<(String, u32)>,
+    pub exposed_by: Option<u32>,
+    pub owner_type: Option<(String, u32)>,
     pub roots: Vec<String>,
-    pub trait_member: Option<(String, String)>,
+    pub trait_member: Option<(String, u32)>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
@@ -20,10 +32,88 @@ pub(crate) struct Export {
 }
 
 #[derive(Clone, Default, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Identity {
+    #[default]
+    Plain,
+    Named(String),
+    Linked(Box<(String, Vec<String>)>),
+    Shadowed(String),
+    Unproven,
+}
+
+impl Identity {
+    // Resolve each nested type in order. The in-memory declaration key
+    // uses exact packages. Portable grants use only verified target names.
+    pub(crate) fn resolve(&self, owners: &BTreeMap<String, Rc<str>>) -> Option<ScanName> {
+        let Self::Linked(link) = self else {
+            return None;
+        };
+        if link.1.is_empty() || link.0.matches('@').count() != link.1.len() {
+            return None;
+        }
+        let slots = link
+            .1
+            .iter()
+            .map(|id| owners.get(id).cloned())
+            .collect::<Option<_>>()?;
+        Some((link.0.clone(), slots))
+    }
+
+    pub(crate) fn qualify(&mut self, owners: &BTreeMap<String, Rc<str>>) {
+        if matches!(self, Self::Linked(_)) {
+            let Some((mut name, slots)) = self.resolve(owners) else {
+                *self = Self::Unproven;
+                return;
+            };
+            for scope in slots {
+                if name.len() + scope.len() + 3 > 4096 {
+                    *self = Self::Unproven;
+                    return;
+                }
+                name.push_str(&format!("@[{scope}]"));
+            }
+            *self = Self::Named(name);
+        }
+    }
+
+    pub(crate) fn unproven(&self) -> bool {
+        matches!(self, Self::Unproven | Self::Shadowed(_))
+    }
+
+    pub(crate) fn name<'a>(&'a self, raw: &'a str) -> &'a str {
+        if let Self::Named(path) | Self::Shadowed(path) = self {
+            path
+        } else {
+            raw
+        }
+    }
+}
+
+#[derive(Clone, Default, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Reference {
+    #[serde(skip)]
+    pub owner: Option<Rc<str>>,
+    #[serde(skip)]
+    pub target_owner: Option<Rc<str>>,
+    #[serde(skip)]
+    pub origin_owner: Option<Rc<str>>,
+    pub origin_unit: Option<String>,
+    #[serde(default)]
+    pub source_key: Identity,
+    #[serde(default)]
+    pub target_key: Identity,
+    #[serde(default)]
+    pub origin_key: Identity,
     #[serde(default)]
     pub usage: Option<Declaration>,
-    pub api_owner: Option<String>,
+    #[serde(default)]
+    pub restricted_trait: bool,
+    #[serde(default)]
+    pub uncertain_parameter: bool,
+    pub categories: (String, String),
+    pub source_index: u32,
+    pub target_index: u32,
+    pub module_index: u32,
     #[serde(skip)]
     pub publishable_api: bool,
     #[serde(skip)]
@@ -55,12 +145,145 @@ pub(crate) struct Reference {
     #[serde(default)]
     pub import_leaf: Option<String>,
     #[serde(default)]
+    pub route: Vec<u32>,
+    #[serde(default)]
+    pub possible_route: Vec<u32>,
+    #[serde(default)]
     pub upstream: Vec<(String, String)>,
     #[serde(default)]
     pub exports: Vec<Export>,
 }
 
+fn qualified(owner: Option<&str>, name: &str) -> String {
+    match owner {
+        Some(scope) => format!("rust1[{scope}]::{name}"),
+        None => name.into(),
+    }
+}
+
 impl Reference {
+    pub(crate) fn owner_path(&self, name: &str) -> String {
+        qualified(self.owner.as_deref(), name)
+    }
+
+    pub(crate) fn destination(&self, name: &str) -> String {
+        qualified(self.target_owner.as_deref(), name)
+    }
+
+    pub(crate) fn written_macro(&self) -> bool {
+        self.categories.1 == "macro"
+            && matches!(self.target_key, Identity::Plain | Identity::Shadowed(_))
+            && self.origin_unit.is_none()
+            && self
+                .usage
+                .as_ref()
+                .is_some_and(|d| d.written_in.is_none() && d.written_macro)
+    }
+
+    pub(crate) fn scan_name(&self) -> ScanName {
+        if self.written_macro() {
+            // A namesake in just one scenario can change the suffix and
+            // make the portable key unproven in that build alone.
+            (
+                self.owner_path(self.target_key.name(&self.target)),
+                Vec::new(),
+            )
+        } else if let Some(link) = self.usage.as_ref().and_then(|d| d.receiver.as_deref()) {
+            (self.owner_path(&link.0), link.1.clone())
+        } else {
+            (self.declaration(), Vec::new())
+        }
+    }
+
+    pub(crate) fn needs_anchor(&self) -> bool {
+        self.written_macro()
+            || (self.target_key.unproven()
+                && self.usage.as_ref().is_none_or(|d| d.receiver.is_none()))
+    }
+
+    pub(crate) fn declaration(&self) -> String {
+        let symbol = self.target_key.name(&self.target);
+        let Some(scope) = &self.owner else {
+            return symbol.into();
+        };
+        let prefix = if self.target_key.unproven() {
+            "unproven:"
+        } else {
+            ""
+        };
+        format!("{prefix}rust1[{scope}:{}]::{symbol}", self.categories.1)
+    }
+
+    // The compiler can append an ordinal to a shadowed macro.
+    // Its shared path selects occurrences but cannot identify a grant.
+    pub(crate) fn selected_by(&self, pattern: &str) -> bool {
+        matches(pattern, &self.target)
+            || self.via.iter().any(|name| matches(pattern, name))
+            || matches!(&self.target_key, Identity::Shadowed(name) if matches(pattern, name))
+    }
+
+    // The same reviewed identity drives reporting, comparison and waiver counts.
+    pub(crate) fn hit(&self, rule: &str, reason: &str) -> Finding {
+        let path = self.source_key.name(&self.source);
+        let name = self.target_key.name(&self.target);
+        // Keep a member's actual definition path available to OS exclusions.
+        // Bind its parent category to the source side of the same key.
+        let ancestry = name
+            .strip_suffix(&self.target)
+            .filter(|s| s.starts_with('{'))
+            .unwrap_or("");
+        let mut source = match &self.owner {
+            Some(scope) => format!(
+                "rust1[{scope}:{}:{}{ancestry}]::{path}",
+                self.categories.0, self.categories.1
+            ),
+            None => path.into(),
+        };
+        let target = qualified(
+            self.target_owner
+                .as_deref()
+                .filter(|_| self.target_owner != self.owner),
+            if ancestry.is_empty() {
+                name
+            } else {
+                &self.target
+            },
+        );
+        let origin = qualified(
+            self.origin_owner
+                .as_deref()
+                .filter(|_| self.origin_owner != self.owner),
+            self.origin_key.name(&self.origin),
+        );
+        if [&self.source_key, &self.target_key, &self.origin_key]
+            .into_iter()
+            .any(Identity::unproven)
+        {
+            source.insert_str(0, "unproven:");
+        }
+        Finding {
+            rule: rule.into(),
+            kind: self.kind.clone(),
+            source,
+            target,
+            origin: if origin.is_empty() {
+                "source".into()
+            } else {
+                origin
+            },
+            paths: Some(Paths {
+                source: self.source.clone(),
+                target: self.target.clone(),
+                origin: self.origin.clone(),
+            }),
+            reason: reason.into(),
+            via: self.via.clone(),
+            location: Some(self.location()),
+            occurrence: self.occurrence,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn location(&self) -> Location {
         Location {
             file: self.file.clone(),
@@ -73,13 +296,14 @@ impl Reference {
         !matches!(
             self.kind.as_str(),
             "construct"
-                | "usage_export"
                 | "module"
                 | "definition"
                 | "api"
                 | "api_hidden"
                 | "unsafe"
                 | "ffi"
+                | "usage_export"
+                | "usage_signature"
         )
     }
 }
@@ -118,14 +342,20 @@ pub(crate) fn matches(pattern: &str, path: &str) -> bool {
 // same target through different paths. Keep just the matching paths as
 // evidence, without spending another allowance for each route.
 pub(crate) fn distinct(findings: Vec<Finding>) -> Vec<Finding> {
-    let mut sites = BTreeMap::<Finding, BTreeSet<String>>::new();
+    let mut sites = BTreeMap::<Finding, (BTreeSet<String>, Option<Paths>)>::new();
     for mut hit in findings {
         let via = std::mem::take(&mut hit.via);
-        sites.entry(hit).or_default().extend(via);
+        let paths = hit.paths.take();
+        let (routes, display) = sites.entry(hit).or_default();
+        routes.extend(via);
+        if display.is_none() || paths < *display {
+            *display = paths;
+        }
     }
     sites
         .into_iter()
-        .map(|(mut hit, via)| {
+        .map(|(mut hit, (via, paths))| {
+            hit.paths = paths;
             hit.via = via.into_iter().collect();
             hit
         })
@@ -135,43 +365,11 @@ pub(crate) fn distinct(findings: Vec<Finding>) -> Vec<Finding> {
 pub(crate) fn direct(rules: &[Rule], refs: &[Reference]) -> Vec<Finding> {
     let mut findings = Vec::new();
     for rule in rules {
-        for r in refs {
-            if matches!(
-                r.kind.as_str(),
-                "usage_export"
-                    | "definition"
-                    | "module"
-                    | "api"
-                    | "api_hidden"
-                    | "construct"
-                    | "unsafe"
-                    | "ffi"
-            ) {
-                continue;
-            }
+        for r in refs.iter().filter(|r| r.is_dependency()) {
             if (matches(&rule.from, &r.source_module) || matches(&rule.from, &r.source))
-                && rule
-                    .to
-                    .iter()
-                    .any(|t| matches(t, &r.target) || r.via.iter().any(|v| matches(t, v)))
+                && rule.to.iter().any(|t| r.selected_by(t))
             {
-                findings.push(Finding {
-                    rule: rule.id.clone(),
-                    source: r.source.clone(),
-                    target: r.target.clone(),
-                    kind: r.kind.clone(),
-                    origin: if r.origin.is_empty() {
-                        "source".into()
-                    } else {
-                        r.origin.clone()
-                    },
-                    reason: rule.reason.clone(),
-                    via: r.via.clone(),
-                    severity: Severity::Error,
-                    location: Some(r.location()),
-                    occurrence: r.occurrence,
-                    ..Default::default()
-                });
+                findings.push(r.hit(&rule.id, &rule.reason));
             }
         }
     }

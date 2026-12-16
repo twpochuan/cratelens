@@ -16,31 +16,16 @@ use std::collections::BTreeSet;
 pub(crate) struct BoundaryResult {
     pub findings: Vec<Finding>,
     pub gaps: Vec<String>,
+    pub position_gaps: BTreeSet<String>,
 }
 
-fn hit(id: &str, reason: &str, r: &Reference) -> Finding {
-    Finding {
-        rule: id.into(),
-        source: r.source.clone(),
-        target: r.target.clone(),
-        kind: r.kind.clone(),
-        via: r.via.clone(),
-        origin: r.origin.clone(),
-        reason: reason.into(),
-        location: Some(r.location()),
-        occurrence: r.occurrence,
-        ..Finding::default()
-    }
-}
 fn allowed(patterns: &[String], r: &Reference) -> bool {
     patterns
         .iter()
         .any(|p| path_matches(p, &r.source_module) || path_matches(p, &r.source))
 }
 fn target(patterns: &[String], r: &Reference) -> bool {
-    patterns
-        .iter()
-        .any(|p| path_matches(p, &r.target) || r.via.iter().any(|v| path_matches(p, v)))
+    patterns.iter().any(|p| r.selected_by(p))
 }
 
 impl BoundaryPolicy {
@@ -54,7 +39,7 @@ impl BoundaryPolicy {
         let has_owner_rule = self.layers.iter().any(|r| r.scope == Scope::Owner)
             || self.acyclic.iter().any(|r| r.scope == Scope::Owner);
         for r in refs {
-            if matches!(r.kind.as_str(), "definition" | "usage_export") {
+            if r.kind == "definition" {
                 continue;
             }
             if r.kind == "module" {
@@ -74,7 +59,13 @@ impl BoundaryPolicy {
                         && (r.kind == "api" || rule.include_doc_hidden)
                         && target(&rule.forbid_types, r)
                     {
-                        result.findings.push(hit(&rule.id, &rule.reason, r));
+                        if r.uncertain_parameter {
+                            result.position_gaps.insert(format!(
+                                "driver_io_error: {}: cannot match expanded parameters at {}:{}:{} to the public signature. Spell out the parameters and recheck",
+                                rule.id, r.file, r.line, r.column
+                            ));
+                        }
+                        result.findings.push(r.hit(&rule.id, &rule.reason));
                     }
                 }
                 continue;
@@ -88,7 +79,7 @@ impl BoundaryPolicy {
                                 .zip(rule.allowed_traits.as_ref())
                                 .is_some_and(|(t, list)| !list.iter().any(|a| path_matches(a, t))))
                     {
-                        let mut finding = hit(&rule.id, &rule.reason, r);
+                        let mut finding = r.hit(&rule.id, &rule.reason);
                         finding.allowed_from = rule.only_from.clone();
                         if let Some(trait_path) = &r.impl_trait {
                             finding.via.push(trait_path.clone());
@@ -100,7 +91,7 @@ impl BoundaryPolicy {
             }
             for rule in &self.gateway {
                 if target(&rule.targets, r) && !allowed(&rule.only_from, r) {
-                    let mut finding = hit(&rule.id, &rule.reason, r);
+                    let mut finding = r.hit(&rule.id, &rule.reason);
                     finding.allowed_from = rule.only_from.clone();
                     result.findings.push(finding);
                 }
@@ -121,7 +112,7 @@ impl BoundaryPolicy {
                     if let (Some(a), Some(b)) = (tier(&source), tier(&dest))
                         && a < b
                     {
-                        result.findings.push(hit(&rule.id, &rule.reason, r));
+                        result.findings.push(r.hit(&rule.id, &rule.reason));
                     }
                 }
             }
@@ -166,10 +157,9 @@ impl BoundaryPolicy {
             true
         };
         if !permitted {
-            out.push(hit(
+            out.push(r.hit(
                 &format!("modules.{krate}"),
                 "The destination owner lies outside the allowed dependency direction.",
-                r,
             ));
         }
     }

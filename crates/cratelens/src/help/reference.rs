@@ -17,7 +17,7 @@ Add this to a version = 1 policy for a crate named app. Use one source
 module or item and one or more destinations. Use ::** to include children.
 Imports, aliases, type uses and function values can count even without a
 call. Calling a helper outside domain that reads the file is indirect.
-To cover all routes to a definition, include its resolved target. An
+To cover all routes to a definition, use paths.target. An
 alias behind a dependency outside the workspace can be missing from via
 when compiler metadata omits the upstream binding.
 
@@ -62,15 +62,28 @@ include_doc_hidden = true
 
 Use the Rust crate name and one or more type selectors. Publicly reachable
 signatures such as Result<(), std::io::Error>, public fields, variants,
-aliases, re-exports and associated types can expose a type. A private
-helper may use it internally. Map it to an application error before return.
+aliases, re-exports, item bounds and associated types can expose a type.
+Count a forbidden type once per public position. For example,
+a parameter of type &dyn Pair<Input, Input> exposes Input once,
+just like &dyn Pair<Input> when the second argument defaults to
+the first. A callback inside that parameter still shares the same
+position. A second parameter or a result exposing Input adds one.
+A different forbidden type has its own count.
+
+A written trait bound, generic default or where-clause subject is
+a separate position. The bounds of impl Trait belong to the parameter
+or result. Async and opaque results expose the caller-visible types.
+For example, impl Rows exposes Row if Rows requires Iterator<Item = Row>.
+Private storage, function bodies and bounds written only on an
+enclosing impl are outside this rule. If a generated parameter
+cannot be located, spell out the parameters and recheck.
 Set the required include_doc_hidden flag to false to skip #[doc(hidden)]
 public items.
 
 To narrow this example to one type, expose it in a disposable copy. Start
 with a broad selector and run
   cratelens check --config cratelens.toml --format json
-Read target on the matching finding. The compiler can resolve the public spelling
+Read paths.target on the finding. The compiler can resolve the spelling
 std::io::Error to std::io::error::Error or core::io::error::Error. If both
 module selectors miss the type, try ["**"] on a tiny example. Use the
 reported definition path and repeat the failing test.
@@ -186,6 +199,14 @@ A call from another unreachable item does not make a function reachable.
 Roots include entry points, exports, tests when enabled and the public API
 of publishable crates. With publish = false, unused pub items can surface.
 Add genuine external entry points via roots = ["app::domain::callback"].
+If macros share a name, an exact root needs a build that identifies the
+same declaration unambiguously. A root and an unused macro may share
+a displayed name across builds. Check their locations or rename one.
+Use app::emit::** as a root only to select all macros named app::emit.
+A forbid or gateway target of app::emit checks every such macro.
+An exported macro can also match its crate-root path in via. For a
+macro inside a closure or async body use the enclosing function with
+a recursive wildcard such as app::run::** to cover anonymous scopes.
 Before deleting candidates inspect execution.usage_roots or, for named
 builds, scenarios.NAME.execution.usage_roots.
 
@@ -311,7 +332,7 @@ direct read in app::domain::load under dev.
 rule = "domain-files"
 scenario = "dev"
 count = 1
-key = { source = "app::domain::load", target = "std::fs::read", kind = "call", origin = "source" }
+key = { source = "rust1[app/lib/app:fn:fn]::app::domain::load", target = "std::fs::read", kind = "call", origin = "source" }
 ```
 
 Without named scenarios copy the entire configuration signature. The rule,
@@ -324,9 +345,14 @@ each reported cycle group. The waiver count includes each distinct site
 on that edge once across all cyclic groups in the scenario. The primary
 location points to an open edge, which can be outside the shortest cycle.
 
-Recheck keys containing compiler-generated names such as {impl#0} or
-{use#1} after reordering declarations or changing conditional builds.
-A number can move to a different definition.
+Rust evidence keys include a rust1[ prefix with the Cargo package and
+target. Use paths and via for selectors. A changed impl number alone
+does not change a verified key. A key with an unproven:rust1[ endpoint
+cannot be waived. The policy notice counts affected findings. The init
+command explains skipped proposals on stderr. Fix the violation or
+give the declaration a stable name and recheck.
+After upgrading, compare old grants with the new waiver_counts.
+Review each replacement. An identity_changed row cannot prove a fix.
 
 Run 'cratelens check --config cratelens.toml --strict-waivers'.
 With complete applicable evidence, unused_allow now fails. After a fix reduce count or delete the entry at
@@ -369,7 +395,8 @@ Prefer cratelens.json for automation. Check schema_version before parsing.
   execution.inactive_items  Sampled locations and broad cfg conditions
   execution.inactive_items_truncated  More than twelve samples available
   scenarios.NAME          Named build verdict, execution and coverage
-  findings                Rule, source, target, kind, severity and location
+  findings                Rule, kind, severity, location and evidence key
+  findings[].paths        Rust source, target and origin paths for display
                           when available. Inspect via, origin and reason.
   waiver_counts           Observed, allowed and open counts by evidence key
   policy_snapshot         Policy recorded for comparison

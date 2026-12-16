@@ -226,6 +226,151 @@ pub(crate) fn path_root(
     Some(module.to_def_id())
 }
 
+// A textual macro_rules definition precedes a same-name import.
+pub(crate) fn textual_macro(tcx: TyCtxt<'_>, id: HirId, name: Symbol, target: DefId) -> bool {
+    if !target.is_local() || tcx.opt_item_name(target) != Some(name) {
+        return false;
+    }
+    let mut anchor = target;
+    while let Some(parent) = tcx.opt_parent(anchor) {
+        let mut child = id.owner.to_def_id();
+        while let Some(scope) = tcx.opt_parent(child) {
+            if scope == parent {
+                // Siblings from the same expansion can share a call site.
+                // HIR keeps their expanded order, including forwarded items.
+                if tcx.def_kind(parent) == DefKind::Mod
+                    && [anchor, child]
+                        .iter()
+                        .any(|&d| tcx.expn_that_defined(d) != rustc_span::ExpnId::root())
+                {
+                    let module = tcx.parent_module_from_def_id(anchor.expect_local());
+                    let items = tcx.hir_get_module(module).0.item_ids;
+                    let index = |id| items.iter().position(|i| i.owner_id.to_def_id() == id);
+                    if let (Some(a), Some(b)) = (index(anchor), index(child)) {
+                        return a < b;
+                    }
+                }
+                return tcx.def_span(anchor).source_callsite().lo()
+                    < tcx.def_span(child).source_callsite().lo();
+            }
+            child = scope;
+        }
+        // Only #[macro_use] extends textual scope past a module.
+        if tcx.def_kind(parent) != DefKind::Mod
+            || !rustc_hir::find_attr!(tcx, parent, MacroUse { .. })
+        {
+            break;
+        }
+        anchor = parent;
+    }
+    false
+}
+
+// Block items take precedence over the enclosing module. Macro paths
+// have no HIR segments, so their first component can name a local module.
+pub(crate) fn block_bindings<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    scope: HirId,
+    name: Symbol,
+    target: Option<DefId>,
+    index: &mut HashMap<HirId, Vec<Import<'tcx>>>,
+) -> Vec<(LocalDefId, DefId)> {
+    let module = tcx.parent_module(scope).to_local_def_id();
+    let selected = |d| target.map_or_else(|| tcx.def_kind(d) == DefKind::Mod, |t| t == d);
+    for (_, node) in tcx.hir_parent_iter(scope) {
+        if matches!(node, hir::Node::Item(item) if matches!(item.kind, ItemKind::Mod(..))) {
+            break;
+        }
+        let hir::Node::Block(block) = node else {
+            continue;
+        };
+        let items = || {
+            block.stmts.iter().filter_map(|stmt| match stmt.kind {
+                hir::StmtKind::Item(id) => Some(tcx.hir_item(id)),
+                _ => None,
+            })
+        };
+        if target.is_none()
+            && let Some(item) =
+                items().find(|i| matches!(i.kind, ItemKind::Mod(m, _) if m.name == name))
+        {
+            return vec![(item.owner_id.def_id, item.owner_id.to_def_id())];
+        }
+        let imports = index
+            .entry(block.hir_id)
+            .or_insert_with(|| items().flat_map(imports).collect());
+        let mut globs = Vec::new();
+        for &Import {
+            path, def, alias, ..
+        } in imports.iter()
+        {
+            if let Some(alias) = alias {
+                if alias.name == name
+                    && let Some(d) = path
+                        .res
+                        .present_items()
+                        .filter_map(|r| r.opt_def_id())
+                        .find(|d| selected(*d))
+                {
+                    return vec![(def, d)];
+                }
+            } else if let Some(origin) = path.res.present_items().find_map(|r| r.opt_def_id())
+                && let Some(child) = children(tcx, origin).iter().find(|c| {
+                    c.ident.name == name
+                        && c.res.opt_def_id().is_some_and(selected)
+                        && c.vis.is_accessible_from(module, tcx)
+                })
+            {
+                globs.push((def, child.res.opt_def_id().unwrap()));
+            }
+        }
+        if !globs.is_empty() {
+            return globs;
+        }
+    }
+    Vec::new()
+}
+
+// Macro invocations do not leave a HIR path. On a qualified local
+// path require a module at each prefix and the exact resolved leaf.
+pub(crate) fn macro_bindings<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    mut module: LocalDefId,
+    path: &str,
+    target: DefId,
+    call: rustc_span::Span,
+) -> Option<Vec<&'tcx ModChild>> {
+    let mut links = Vec::new();
+    let mut parts = path.split("::").peekable();
+    while let Some(name) = parts.next() {
+        match name {
+            // A wrapper in an upstream crate names its own root.
+            "$crate" if !call.ctxt().outer_expn_data().macro_def_id?.is_local() => return None,
+            "crate" | "$crate" => module = hir::def_id::CRATE_DEF_ID,
+            "self" => (),
+            "super" => module = tcx.parent_module_from_def_id(module).to_local_def_id(),
+            _ => {
+                let leaf = parts.peek().is_none();
+                let child = tcx.module_children_local(module).iter().find(|c| {
+                    c.ident.name.as_str() == name
+                        && c.res.opt_def_id().is_some_and(|d| {
+                            if leaf {
+                                d == target
+                            } else {
+                                tcx.def_kind(d) == DefKind::Mod
+                            }
+                        })
+                })?;
+                links.push(child);
+                if !leaf {
+                    module = child.res.opt_def_id()?.as_local()?;
+                }
+            }
+        }
+    }
+    Some(links)
+}
+
 // A rename only describes the first hop. Each producer supplies the
 // spelling for the next one, including on rustc versions that retain
 // multiple links in downstream metadata.

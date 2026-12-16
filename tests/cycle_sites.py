@@ -59,7 +59,7 @@ allow_internal={""=[],a=["b"],b=[]}
         counts = [c for c in report["waiver_counts"] if c["key"]["kind"] == "cycle"]
         assert len(counts) == 4 and {c["rule"] for c in counts} == {"owners", "modules"}, counts
         for c in counts:
-            expected = total if c["key"]["source"] == "loops::a" else 1
+            expected = total if c["key"]["source"] == "rust1[loops/lib/loops]::loops::a" else 1
             assert (c["observed"], c["allowed"], c["open"]) == (expected, 1, expected - 1), c
         assert {f["rule"] for f in report["findings"]} == {"owners", "modules"}, report
         for field in ["edges", "hops"]:
@@ -67,7 +67,7 @@ allow_internal={""=[],a=["b"],b=[]}
             for finding in report["findings"]:
                 rows = finding[field]
                 assert all("sites" not in row and "last_rank" not in row for row in rows)
-                observed = {row["source"]: row["count"] for row in rows}
+                observed = {row["paths"]["source"]: row["count"] for row in rows}
                 assert observed["loops::b"] == 1
                 local.append(observed["loops::a"])
             assert max(local) == (2 if "any()" in arguments else 1)
@@ -170,11 +170,40 @@ pub mod c { pub fn forward() { crate::a::back(); } }
     header, *entries = draft().split("[[waivers]]")
     assert len(entries) == 8
     policy.write_text(header + "".join("[[waivers]]" + e for e in entries
-                                     if 'source = "loops::a"' not in e or 'scenario = "release"' in e))
+                                     if 'source = "rust1[loops/lib/loops]::loops::a"' not in e or 'scenario = "release"' in e))
     report = check_sites(1)
     open_site, = [c for c in report["waiver_counts"] if c["open"]]
     assert open_site["scenario"] == "dev" and open_site["observed"] == open_site["open"] == 1
     assert sorted((f["scenario"], len(f["hops"])) for f in report["findings"]) == [("dev", 2), ("dev", 3)]
+
+    # Substituting the same type at different parameter sites also adds
+    # direct references. A shared parameter can move past a conditional one.
+    params = """pub mod b { pub struct Row; pub fn back() { crate::a::check(); } }
+pub mod a {
+    pub fn check() {}
+    use crate::b::Row;
+    macro_rules! m { ($t:ty) => { pub fn run(_: $t) {} } }
+    macro_rules! outer { () => { m!(Row); } }
+    outer!();
+}
+"""
+    source.write_text(params)
+    policy.write_text('version=1\n[[rules.acyclic]]\nid="cycle"\nscope="module"\n'
+                      '[[rules.forbid]]\nid="direct"\nfrom="loops::a::run"\nto=["loops::b::Row"]\n'
+                      '[[rules.gateway]]\nid="gate"\ntargets=["loops::b::Row"]\nonly_from=[]\n')
+    policy.write_text(draft())
+    assert not check_sites(0, "--report-dir", base)["findings"]
+    source.write_text(params.replace("_: $t", "#[cfg(test)] _: u8, _: $t"))
+    assert not check_sites(0)["findings"]
+    for args in ["#[cfg(test)] _: $t, #[cfg(not(test))] _: $t", "_: $t, _: $t"]:
+        source.write_text(params.replace("_: $t", args))
+        report = check_sites(1, "--base", base / "cratelens.json", "--report-dir", head)
+        changed = sorted((r["rule"], r["observed"], r["allowed"], r["open"])
+                         for r in report["waiver_counts"] if r["open"])
+        assert changed == [("cycle", 3, 2, 1), ("direct", 2, 1, 1), ("gate", 2, 1, 1)], changed
+        offline = subprocess.check_output([cli, "diff", base / "cratelens.json", head / "cratelens.json",
+                                           "--format", "json"], cwd=ws)
+        assert json.loads(offline) == report["comparison"] and len(report["comparison"]["counts"]) == 3
 
     # An exported macro is non-local in its consumer, even inside one workspace.
     (ws / "producer/src").mkdir(parents=True)

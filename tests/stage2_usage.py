@@ -7,6 +7,12 @@ import shutil
 import subprocess
 import tempfile
 
+import public_callbacks
+import public_positions
+import public_routes
+import usage_owners
+from review_waivers import reviewed
+
 ROOT = Path(__file__).resolve().parents[1]
 CLI = (ROOT / Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug" /
        ("cratelens.exe" if os.name == "nt" else "cratelens")).resolve()
@@ -27,7 +33,11 @@ def check(ws, expected, *args):
 
 
 def usage_findings(report):
-    return {f["source"]: f for f in report["findings"] if f["kind"] == "unreferenced"}
+    # These fixtures have one declaration per path per scenario. Never let a
+    # dictionary silently discard multiple observations from the same build.
+    rows = [f for f in report["findings"] if f["kind"] == "unreferenced"]
+    assert len({(f.get("scenario"), f["paths"]["source"]) for f in rows}) == len(rows), rows
+    return {f["paths"]["source"]: f for f in rows}
 
 
 def assert_roots(execution):
@@ -135,6 +145,7 @@ to = ["internal::cross_crate"]
             del run["coverage"]["usage_only_gap"]
         elif mutation == "legacy":
             copy_of_run["schema_version"] = 1
+            del copy_of_run["rust_evidence_version"]
         elif mutation == "absent":
             copy_of_run["policy_snapshot"]["rules"]["usage"]["kind"] = "forbid"
         elif mutation == "other":
@@ -153,7 +164,8 @@ to = ["internal::cross_crate"]
             key = "commit" if mutation == "compiler" else "profile"
             run["execution"][mutation][key] = " "
         item = direct(aggregate, copy_of_run)
-        assert not item["after_complete"] and item["change"] == "coverage_changed", (mutation, item)
+        expected = "identity_changed" if mutation == "legacy" else "coverage_changed"
+        assert not item["after_complete"] and item["change"] == expected, (mutation, item)
 
 
 def derive_and_test_usage(ws):
@@ -193,6 +205,176 @@ def derive_and_test_usage(ws):
     assert all(f["severity"] == "error" for f in dead.values())
 
 
+def shadowed_macros(ws):
+    code, policy = usage_owners.library(ws)
+    policy.write_text(usage_owners.GATE)
+    normal = "macro_rules! emit {()=>{2}}\n#[test] fn live(){assert_eq!(emit!(),2);}\n"
+    extra = "#[cfg(test)] macro_rules! emit {()=>{1}}\n#[test] fn other(){assert_eq!(emit!(),1);}\n"
+    for pair in [normal + extra, extra + normal]:
+        code.write_text(pair)
+        assert not check(ws, 0)["findings"]
+        assert subprocess.check_output([CLI, "init"], cwd=ws)
+    policy.write_text(usage_owners.GATE + "include_tests=false\n")
+    dead, = check(ws, 1)["findings"]
+    assert dead["location"]["line"] == 3, dead
+    policy.write_text(usage_owners.GATE)
+    code.write_text(extra.splitlines()[0] + "\n" + normal)
+    dead, = check(ws, 1)["findings"]
+    assert dead["location"]["line"] == 1 and dead["source"].startswith("unproven:"), dead
+
+    policy.write_text(usage_owners.GATE + 'from="example::emit"\nroots=["example::emit"]\n')
+    code.write_text(normal + extra.splitlines()[0])
+    dead, = check(ws, 1)["findings"]
+    assert dead["location"]["line"] == 3 and dead["paths"]["source"] == "example::emit#1", dead
+
+    other = extra.splitlines()[0]
+    regular = normal.splitlines()[0]
+    for exported in ["", "#[macro_export] "]:
+        for pair, line in [(other + "\n" + exported + regular, 1),
+                           (exported + regular + "\n" + other, 2)]:
+            code.write_text(pair)
+            dead, = check(ws, 1)["findings"]
+            assert dead["location"]["line"] == line, dead
+
+    # A written macro forwarded into a private module retains its
+    # location. Only selecting that macro reaches the outer producer.
+    code.write_text("""macro_rules! make { ($m:item) => { mod inside {
+    $m
+    #[cfg(test)] macro_rules! emit {()=>{1}}
+} } }
+make!(macro_rules! emit {()=>{2}});
+""")
+    policy.write_text(usage_owners.GATE + 'roots=["example::inside::emit"]\n')
+    dead, = check(ws, 1)["findings"]
+    assert dead["paths"]["source"] == "example::inside::emit#1", dead
+    policy.write_text(usage_owners.GATE + 'from="example::make"\n')
+    dead, = check(ws, 1)["findings"]
+    assert dead["paths"]["source"] == "example::make", dead
+    policy.write_text(usage_owners.GATE + 'from="example::emit"\nroots=["example::emit"]\n')
+    # A unique test-only name is usable. A bare name cannot select
+    # between two declarations that always shadow each other.
+    code.write_text(other)
+    assert not check(ws, 0)["findings"]
+    code.write_text(regular + "\n" + regular)
+    unresolved = check(ws, 2)
+    assert "shadow" in str(unresolved["coverage"]["gaps"]) and not unresolved["findings"], unresolved
+    assert subprocess.run([CLI, "init"], cwd=ws, capture_output=True).returncode == 2
+    # Both macros have independent callers. The ambiguous extra
+    # root does not affect any absence claim.
+    code.write_text(normal + extra.replace("#[cfg(test)] ", ""))
+    assert not check(ws, 0)["findings"]
+    code.write_text(regular + "\n" + regular)
+    policy.write_text(usage_owners.GATE + 'roots=["example::**"]\n')
+    assert not check(ws, 0)["findings"]
+
+    for pair in [other + "\n" + regular, regular + "\n" + other]:
+        policy.write_text(usage_owners.GATE + 'from="example::emit"\nroots=["example::emit::**"]\n')
+        code.write_text(pair)
+        assert not check(ws, 0)["findings"]
+
+    # Deny targets select every namesake. Neither declaration can
+    # borrow the other's identity to receive a portable allowance.
+    policy.write_text("""version=1
+[[rules.forbid]]
+id="deny"
+from="example::go"
+to=["example::emit"]
+[[rules.gateway]]
+id="gate"
+targets=["example::emit"]
+only_from=[]
+""")
+    code.write_text(regular + "\n" + regular + "\npub fn go(){ let _ = emit!(); }")
+    hits = check(ws, 1)["findings"]
+    assert sorted(f["rule"] for f in hits) == ["deny", "gate"], hits
+    assert all(f["paths"]["target"] == "example::emit#1" and f["target"] == "example::emit" for f in hits)
+    assert b"[[waivers]]" not in subprocess.check_output([CLI, "init"], cwd=ws)
+    code.write_text(regular + "\nmacro_rules! other {()=>{1}} pub fn go(){ let _ = other!(); }")
+    assert not check(ws, 0)["findings"]
+
+    # A local macro can also receive a suffix within a named function.
+    code.write_text("pub fn go(){ " + regular + "\n" + regular + "\nlet _ = emit!(); }")
+    policy.write_text(policy.read_text().replace("example::emit", "example::go::emit"))
+    hits = check(ws, 1)["findings"]
+    assert sorted((f["rule"], f["paths"]["target"]) for f in hits) == [
+        ("deny", "example::go::emit#1"), ("gate", "example::go::emit#1")]
+    assert b"[[waivers]]" not in subprocess.check_output([CLI, "init"], cwd=ws)
+
+    # The extra definition appears in one scenario only. The same
+    # invocation in the default build keeps just the original alive.
+    manifest = ws / "Cargo.toml"
+    manifest.write_text(manifest.read_text() + "[features]\nextra=[]\n")
+    policy.write_text(usage_owners.GATE + 'from="example::emit"\n[scenarios.plain]\n[scenarios.other]\nfeatures=["extra"]\n')
+    code.write_text(normal.replace("#[test]", '#[cfg(not(feature="extra"))] #[test]')
+                    + extra.replace("cfg(test)", 'cfg(feature="extra")'))
+    assert not check(ws, 0)["findings"]
+    code.write_text(code.read_text().split("#[test] fn other")[0])
+    dead, = check(ws, 1)["findings"]
+    assert (dead["scenario"], dead["location"]["line"]) == ("other", 3), dead
+    for selected, collision in [("plain", "other"), ("last", "first")]:
+        policy.write_text(usage_owners.GATE + 'from="example::emit"\nroots=["example::emit"]\n'
+                          + f'[scenarios.{selected}]\n[scenarios.{collision}]\nfeatures=["extra"]\n')
+        feature = other.replace("cfg(test)", 'cfg(feature="extra")')
+        for pair, line in [(feature + "\n" + regular, 1), (regular + "\n" + feature, 2)]:
+            code.write_text(pair)
+            dead, = check(ws, 1)["findings"]
+            assert (dead["scenario"], dead["location"]["line"]) == (collision, line), dead
+        # Mutually exclusive definitions are unambiguous within each build.
+        code.write_text(feature + '\n#[cfg(not(feature="extra"))] ' + regular)
+        assert not check(ws, 0)["findings"]
+
+
+def imported_macros(ws):
+    dep = public_routes.library(ws, "dep")
+    caller = public_routes.library(ws, "app", '[dependencies]\ndep={path="../dep"}\n')
+    caller.write_text("pub fn use_it() { let _ = dep::emit!(); }")
+    exported = "#[macro_export] macro_rules! emit {()=>{1}}\n"
+    local = "macro_rules! emit {()=>{2}}\n"
+    for member in [False, True]:
+        root = ws if member else ws / "app"
+        if member:
+            for manifest in ws.glob("*/Cargo.toml"):
+                manifest.write_text(manifest.read_text().replace("[workspace]\n", ""))
+            (ws / "Cargo.toml").write_text('[workspace]\nmembers=["dep","app"]\nresolver="2"\n')
+        (root / "cratelens.toml").write_text("""version=1
+[[rules.forbid]]
+id="deny"
+from="app::use_it"
+to=["dep::emit"]
+[[rules.gateway]]
+id="gate"
+targets=["dep::emit"]
+only_from=[]
+""")
+        for source, path in [(local + exported, "dep::emit#1"), (exported + local, "dep::emit"),
+                             ("mod private { " + exported + "}", "dep::private::emit")]:
+            dep.write_text(source)
+            findings = check(root, 1)["findings"]
+            assert sorted((f["rule"], f["kind"], f["paths"]["target"]) for f in findings) == [
+                ("deny", "macro", path), ("gate", "macro", path)], findings
+            if "#" in path:
+                assert all(f["source"].startswith("unproven:") and f["target"].endswith("::dep::emit")
+                           for f in findings)
+                assert b"[[waivers]]" not in subprocess.check_output([CLI, "init"], cwd=root)
+            if "private" in path:
+                assert all("dep::emit" in f["via"] for f in findings)
+
+    # A binary and its library share a crate name but not a Cargo
+    # target. An external identity cannot keep the old grant alive.
+    caller.write_text("")
+    dep.with_name("main.rs").write_text("fn main(){ let _ = dep::emit!(); }")
+    policy = ws / "cratelens.toml"
+    policy.write_text(policy.read_text().replace("app::use_it", "dep::main"))
+    dep.write_text(exported)
+    policy.write_text(reviewed(subprocess.check_output([CLI, "init"], cwd=ws).decode()))
+    assert not check(ws, 0, "--strict-waivers")["findings"]
+    for source in [exported + local, local + exported]:
+        dep.write_text(source)
+        hits = check(ws, 1, "--strict-waivers")["waiver_counts"]
+        assert sorted((r["rule"], r["open"], r["key"]["source"].startswith("unproven:"))
+                      for r in hits if r["observed"]) == [("deny", 1, True), ("gate", 1, True)]
+
+
 def forwarded_glob(ws):
     (ws / "Cargo.toml").write_text('[workspace]\nmembers=["api","gate"]\nresolver="3"\n')
     for name, extra in [("api", "publish=false"), ("gate", '[dependencies]\napi={path="../api"}')]:
@@ -218,6 +400,16 @@ def forwarded_glob(ws):
 def main():
     os.environ.setdefault("RUSTUP_TOOLCHAIN", subprocess.check_output(
         ["rustup", "show", "active-toolchain"], cwd=ROOT, encoding="utf-8").split()[0])
+    usage_owners.verify(CLI, check)
+    with tempfile.TemporaryDirectory(prefix="cratelens public bounds ") as tmp:
+        public_routes.subjects(Path(tmp), CLI, check)
+        public_routes.repeated(Path(tmp) / "macro", CLI, check)
+        public_callbacks.verify(Path(tmp) / "callbacks", CLI, check)
+        public_positions.verify(Path(tmp) / "positions", CLI, check)
+    public_routes.verify(check)
+    with tempfile.TemporaryDirectory(prefix="cratelens shadowed macros ") as tmp:
+        shadowed_macros(Path(tmp))
+        imported_macros(Path(tmp) / "imports")
     with tempfile.TemporaryDirectory(prefix="cratelens reexports ") as tmp:
         forwarded_glob(Path(tmp))
     with tempfile.TemporaryDirectory(prefix="cratelens usage ") as tmp:
@@ -232,6 +424,7 @@ def main():
         subprocess.run(["cargo", "metadata", "--offline", "--format-version=1"], cwd=ws,
                        stdout=subprocess.DEVNULL, check=True)
         derive_and_test_usage(ws)
+        usage_owners.derive(ws, check)
     with tempfile.TemporaryDirectory(prefix="cratelens const body ") as tmp:
         ws = Path(tmp)
         (ws / "src").mkdir()

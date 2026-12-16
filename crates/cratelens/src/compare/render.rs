@@ -74,6 +74,7 @@ fn increased(row: &Value) -> bool {
     row["before_complete"] == true
         && row["after_unavailable"].is_null()
         && row["change"] != "policy_unknown"
+        && row["change"] != "identity_changed"
         && row["after"]["open"].as_u64() > row["before"]["open"].as_u64()
 }
 
@@ -258,6 +259,9 @@ pub(crate) fn summary(v: &Value, markdown: bool, notice: Option<&str>) -> String
             field(v, "analyzer_version")
         )
         .unwrap();
+    }
+    if v["base_rust_evidence_version"] != v["rust_evidence_version"] {
+        out.push_str("Rust evidence keys changed. Review both reports and recheck previous waivers. An unmatched key cannot show that a reference appeared or disappeared.\n\n");
     }
     let changes = |k: &str| v[k].as_array().map_or(0, Vec::len);
     for (kind, label) in [

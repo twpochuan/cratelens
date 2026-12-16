@@ -20,6 +20,7 @@ pub(super) fn diagnose(report: &mut Report, error: cargo_scan::Error) {
 #[derive(Default)]
 pub(super) struct Analysis {
     pub usage: BTreeMap<String, unreferenced::Observation>,
+    pub usage_ready: bool,
     raw: Vec<Finding>,
     inactive: waivers::ExcludedTargets,
     pub report: Report,
@@ -156,12 +157,6 @@ pub(super) fn analyze(
                     }
                 }
                 crate::boundaries::link_bindings(&mut scan.refs);
-                raw.extend(judge::direct(&p.forbid, &scan.refs));
-                let findings = p.boundaries.evaluate(&scan.refs);
-                raw.extend(findings.findings);
-                r.coverage
-                    .gaps
-                    .extend(findings.gaps.iter().map(|g| Diagnostic::parse(g)));
                 for rule in &p.unreferenced {
                     let observation = unreferenced::observe(rule, &scan.refs);
                     r.execution
@@ -169,9 +164,24 @@ pub(super) fn analyze(
                         .insert(rule.id.clone(), observation.roots.clone());
                     state.usage.insert(rule.id.clone(), observation);
                 }
-                if r.coverage.gaps.is_empty() {
+                // Auxiliary visibility edges are not direct references or rule targets.
+                scan.refs
+                    .retain(|r| !matches!(r.kind.as_str(), "usage_export" | "usage_signature"));
+                raw.extend(judge::direct(&p.forbid, &scan.refs));
+                let findings = p.boundaries.evaluate(&scan.refs);
+                raw.extend(findings.findings);
+                r.coverage
+                    .gaps
+                    .extend(findings.gaps.iter().map(|g| Diagnostic::parse(g)));
+                // Missing position evidence changes an API count. The
+                // complete type set still establishes usage and rule health.
+                state.usage_ready = r.coverage.gaps.is_empty() && r.configuration_errors.is_empty();
+                if state.usage_ready {
                     raw.extend(p.health(&scan.refs));
                 }
+                r.coverage
+                    .gaps
+                    .extend(findings.position_gaps.iter().map(|g| Diagnostic::parse(g)));
             }
             if observe_modules {
                 state.observed_refs = scan.refs;
@@ -224,7 +234,11 @@ impl Analysis {
             }
         }
         let retirement_known = |id: &str| {
-            complete && (reached.contains_key(id) || !p.unreferenced.iter().any(|r| r.id == id))
+            complete
+                && self
+                    .usage
+                    .get(id)
+                    .is_none_or(|o| reached.contains_key(id) && !o.uncertain)
         };
         let w = waivers::apply(
             &effective,

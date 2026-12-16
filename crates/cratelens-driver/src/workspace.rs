@@ -26,6 +26,7 @@ struct Unit {
     compiler_id: &'static str,
     host: &'static str,
     refs: Vec<Reference>,
+    dependencies: BTreeMap<String, Vec<PathBuf>>,
     ambiguous_templates: BTreeSet<u64>,
     unattributed_references: usize,
     inactive_items: BTreeSet<(String, usize, usize, &'static str)>,
@@ -64,9 +65,27 @@ impl Callbacks for Capture {
     }
     fn after_expansion<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
         #[cfg(not(rustc_100))]
-        self.sites.expanded(&tcx.resolver_for_lowering().borrow().1);
+        {
+            let resolved = tcx.resolver_for_lowering().borrow();
+            self.sites.expanded(&resolved.1, |id| {
+                resolved
+                    .0
+                    .owners
+                    .get(&id)
+                    .map(|o| (o.def_id, &o.node_id_to_def_id))
+            });
+        }
         #[cfg(rustc_100)]
-        self.sites.expanded(&tcx.resolver_for_lowering().1.borrow());
+        {
+            let (resolver, krate) = tcx.resolver_for_lowering();
+            let resolved = resolver.borrow();
+            self.sites.expanded(&krate.borrow(), |id| {
+                resolved
+                    .owners
+                    .get(&id)
+                    .map(|o| (o.def_id, &o.node_id_to_def_id))
+            });
+        }
         Compilation::Continue
     }
     fn after_analysis<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
@@ -101,6 +120,7 @@ impl Callbacks for Capture {
             })
             .collect();
         let mut collector = Collector::new(tcx, &mut self.paths);
+        collector.parameters = self.sites.parameters(tcx);
         collector.root_module();
         tcx.hir_walk_toplevel_module(&mut collector);
         let missing_macros = collector.finish(&mut self.sites, |def| {
@@ -141,6 +161,25 @@ impl Callbacks for Capture {
             compiler_id: env!("CRATELENS_RUSTC_COMMIT"),
             host: env!("CRATELENS_RUSTC_HOST"),
             refs: collector.references,
+            // Only the CLI can map these compiler-local identities to
+            // Cargo packages. Keep artifact paths inside the private run.
+            dependencies: tcx
+                .crates(())
+                .iter()
+                .filter_map(|&krate| {
+                    let paths = tcx.used_crate_source(krate);
+                    if paths
+                        .paths()
+                        .any(|path| path.starts_with(tcx.sess.opts.sysroot.path()))
+                    {
+                        return None;
+                    }
+                    Some((
+                        format!("{:?}", tcx.stable_crate_id(krate)),
+                        paths.paths().cloned().collect(),
+                    ))
+                })
+                .collect(),
             ambiguous_templates: std::mem::take(&mut self.sites.ambiguous),
             unattributed_references: collector.unattributed + missing_macros.len(),
             unmatched_macro: missing_macros

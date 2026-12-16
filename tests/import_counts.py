@@ -40,7 +40,7 @@ to=["std::mem::drop"]
     (ws / "cratelens.toml").write_text("version = 1\n" + policy)
     result = json.loads(run([cli, "check", "--format", "json"], ws, 1))
     for rule in ("direct", "gate", "std"):
-        counts = {w["key"]["source"].split("::")[-1]: w["observed"]
+        counts = {w["key"]["source"].split("::{use ")[0].split("::")[-1]: w["observed"]
                   for w in result["waiver_counts"] if w["rule"] == rule}
         assert counts == {"go": 1, "binding": 2, "separate": 1 if rule == "std" else 2}, result
         row, = [hit for hit in result["findings"] if hit["rule"] == rule and hit["source"].endswith("::go")]
@@ -98,6 +98,7 @@ allow_internal={""=[],api=[],facade=["api"]}
     policy.write_text(reviewed(run([cli, "init"], ws)))
     baseline, current = ws / "base.json", ws / "current.json"
     command = [cli, "check", "--strict-waivers", "--format", "json"]
+    owner = "rust1[macro-waiver/lib/macro_waiver]::macro_waiver::"
     for n in (1, 2, 3, 1):
         names = ", ".join("$t as " + name for name in ["$a", "$b", "Third"][:n])
         code.write_text(source.replace("$t as $a", names).replace("$t as _", ", ".join(["$t as _"] * n)))
@@ -113,9 +114,9 @@ allow_internal={""=[],api=[],facade=["api"]}
                 ], rows
         for rule in ("modules", "owners"):
             rows = {row["key"]["source"]: row for row in result["waiver_counts"] if row["rule"] == rule}
-            edge = rows["macro_waiver::facade"]
+            edge = rows[owner + "facade"]
             assert (edge["observed"], edge["allowed"], edge["open"]) == (2 * n, 2, 2 * n - 2), edge
-            assert rows["macro_waiver::api"]["observed"] == 1, rows
+            assert rows[owner + "api"]["observed"] == 1, rows
     # Both cfg arms spell the same anonymous import at one call. Counting
     # only the maximum imports in a compilation would miss the second arm.
     code.write_text(source.replace("use crate::api::{$t as _};", """
@@ -141,10 +142,10 @@ allow_internal={""=[],api=[],facade=["api"]}
     assert not result["coverage"]["gaps"], result
     for rule in ("modules", "owners"):
         change, = [c for c in delta["counts"] if c["rule"] == rule]
-        assert change["key"]["source"] == "macro_waiver::facade", change
-        assert change["key"]["target"] == "macro_waiver::api", change
+        assert change["key"]["source"] == owner + "facade", change
+        assert change["key"]["target"] == owner + "api", change
         reverse, = [w for w in result["waiver_counts"]
-                    if w["rule"] == rule and w["key"]["source"] == "macro_waiver::api"]
+                    if w["rule"] == rule and w["key"]["source"] == owner + "api"]
         assert (reverse["observed"], reverse["allowed"], reverse["open"]) == (1, 1, 0), reverse
         assert change["before"] == {"observed": 2, "allowed": 2, "open": 0}, change
         assert change["after"] == {"observed": 3, "allowed": 2, "open": 1}, change
@@ -165,8 +166,8 @@ macro_rules! local { ($($skip:meta => $p:ident),+) => {
         assert not result["coverage"]["gaps"], result
         for rule in ("export", "gate", "modules", "owners"):
             row, = [w for w in result["waiver_counts"] if w["rule"] == rule and (
-                w["key"]["kind"] == "import" and w["key"]["source"].endswith("::body")
-                or w["key"]["source"] == "macro_waiver::facade" and w["key"]["target"] == "macro_waiver::api"
+                w["key"]["kind"] == "import" and w["key"]["source"].endswith("::body::{use type _}")
+                or w["key"]["source"] == owner + "facade" and w["key"]["target"] == owner + "api"
             )]
             n = 3 if rule in ("modules", "owners") else 2
             assert (row["observed"], row["allowed"], row["open"]) == (n, n - 1, 1), row

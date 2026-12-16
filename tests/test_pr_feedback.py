@@ -184,6 +184,31 @@ class Feedback(unittest.TestCase):
             self.publish(provider, "success")
         self.assertFalse(writes)
 
+    def test_versioned_rust_evidence_requires_both_reports_and_digests(self):
+        title = delivery.bundle("PASS", self.head, self.base)[1]
+        digest = hashlib.sha256(title.encode()).hexdigest()
+        for doc_version, sarif_version, stamp, valid in (
+            (1, 1, True, True), (None, 1, True, False), (1, None, True, False), (1, 1, False, False),
+            (True, 1, True, False), (1, True, True, False), (1, 2, True, False), (2, 2, True, False),
+        ):
+            def change(doc, run):
+                if doc_version is not None:
+                    doc["rust_evidence_version"] = doc_version
+                if sarif_version is not None:
+                    run["properties"]["rustEvidenceVersion"] = sarif_version
+                if stamp:
+                    run["properties"].update(markdownSha256=digest,
+                                             jsonSha256=hashlib.sha256(json.dumps(doc).encode()).hexdigest())
+
+            provider, writes = self.responses(verdict="PASS", markdown="", change=change)
+            if valid:
+                self.publish(provider, "success")
+                self.assertEqual(writes[-1][1]["conclusion"], "success")
+            else:
+                with self.assertRaises(ValueError):
+                    self.publish(provider, "success")
+                self.assertFalse(writes)
+
     def test_bad_annotations_cannot_leave_a_partial_check(self):
         for verdict, change in (
             ("INCOMPLETE", lambda doc, run: run["invocations"][0].pop("toolExecutionNotifications")),

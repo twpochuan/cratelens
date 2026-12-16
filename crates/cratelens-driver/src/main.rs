@@ -9,10 +9,12 @@ extern crate rustc_hir_analysis;
 extern crate rustc_interface;
 extern crate rustc_metadata;
 extern crate rustc_middle;
+extern crate rustc_privacy;
 extern crate rustc_span;
 
 mod compiler;
 mod facts;
+mod identity;
 mod inputs;
 mod macro_sites;
 mod symbols;
@@ -160,10 +162,11 @@ fn main() -> ExitCode {
         }
         [flag] if flag == "--identity" => {
             println!(
-                "{} {} {} facts-v6",
+                "{} {} {} {}",
                 env!("CRATELENS_RUSTC_COMMIT"),
                 env!("CRATELENS_RUSTC_HOST"),
-                env!("CARGO_PKG_VERSION")
+                env!("CARGO_PKG_VERSION"),
+                include_str!("../../facts-version.txt").trim()
             );
             ExitCode::SUCCESS
         }

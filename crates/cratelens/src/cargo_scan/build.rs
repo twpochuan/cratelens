@@ -67,6 +67,7 @@ pub(super) fn packages(root: &Path) -> Result<BTreeMap<String, Package>, Error> 
 #[derive(Deserialize)]
 pub(super) struct Artifact {
     pub(super) package_id: String,
+    pub(super) manifest_path: PathBuf,
     pub(super) target: Target,
     pub(super) profile: Profile,
     pub(super) features: Vec<String>,

@@ -54,10 +54,10 @@ pub fn derive_clone(_: TokenStream) -> TokenStream {
         report = check(cli, ws, 1)
         assert report["verdict"] == "VIOLATION", report
         findings = report["findings"]
-        assert all(f["kind"] == "unsafe" and f["target"] == "@unsafe" and
+        assert all(f["kind"] == "unsafe" and f["paths"]["target"] == "@unsafe" and
                    f["location"]["file"] == "src/lib.rs" for f in findings), findings
         lines = mixed.splitlines()
-        observed = {(lines[f["location"]["line"] - 1].strip(), f["origin"]) for f in findings}
+        observed = {(lines[f["location"]["line"] - 1].strip(), f["paths"]["origin"]) for f in findings}
         assert observed == {
             ("unsafe impl Send for Both {}", "source"),
             ("pub unsafe fn load(ptr: *const u8) -> u8 {", "source"),
@@ -94,7 +94,12 @@ pub fn version(_: TokenStream) -> TokenStream {
         if expected == "consumer":
             direct = check(cli, ws, 1)
             assert {f["rule"] for f in direct["findings"]} == {"direct", "gate"}, direct
-            expected_findings = direct["findings"]
+            expected_findings = []
+            for finding in direct["findings"]:
+                assert finding["origin"] == "rust1[custom-derive/proc-macro/custom_derive]::custom_derive::Version"
+                assert finding["paths"]["origin"] == "custom_derive::Version"
+                expected_findings.append(dict(finding, origin=finding["origin"].replace(
+                    "rust1[", "rust1[external/")))
         else:
             # The derive rebuilds tokens with equal spans. No reliable inner owner survives.
             nested = json.loads(run_command([cli, "check", "--format", "json"], ws, 2))

@@ -1,6 +1,6 @@
 use super::substitutions::{self, Substitutions, call_chain, input_node};
-use super::templates::{Templates, fingerprint};
-use rustc_hir::{self as hir, HirId};
+use super::templates::{Parameter, Templates, fingerprint};
+use rustc_hir::{self as hir, HirId, def_id::LocalDefId};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::{BytePos, ExpnId, Span, SyntaxContext};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -16,11 +16,104 @@ pub(crate) struct Expansions {
     nested: HashMap<SyntaxContext, Vec<Span>>,
     matched: HashMap<HirId, Option<u64>>,
     templates: Templates,
+    parameters: HashMap<LocalDefId, Vec<Parameter<LocalDefId>>>,
 }
 
 impl Expansions {
-    pub(crate) fn expanded(&mut self, krate: &rustc_ast::ast::Crate) {
+    pub(crate) fn expanded<'a>(
+        &mut self,
+        krate: &rustc_ast::ast::Crate,
+        owner: impl Fn(
+            rustc_ast::ast::NodeId,
+        ) -> Option<(LocalDefId, &'a rustc_ast::node_id::NodeMap<LocalDefId>)>,
+    ) {
         rustc_ast::visit::Visitor::visit_crate(&mut self.templates, krate);
+        for (node, params) in self.templates.parameters.drain(..) {
+            if let Some((id, definitions)) = owner(node) {
+                // Lowering reuses each impl Trait node's definition for its
+                // synthetic parameter, including associated constraints.
+                self.parameters.insert(
+                    id,
+                    params
+                        .into_iter()
+                        .map(|p| Parameter {
+                            site: p.site,
+                            bindings: p.bindings,
+                            impl_traits: p
+                                .impl_traits
+                                .into_iter()
+                                .filter_map(|n| definitions.get(&n).copied())
+                                .collect(),
+                        })
+                        .collect(),
+                );
+            }
+        }
+    }
+
+    // Both the name and type may be interpolated. Only the expanded
+    // parameter itself reliably identifies the original template.
+    // Pair the surviving inputs within this owner and compilation.
+    pub(crate) fn parameters(&mut self, tcx: TyCtxt<'_>) -> HashMap<HirId, Option<Span>> {
+        let mut result = HashMap::new();
+        for (&def, params) in &mut self.parameters {
+            if let Some(decl) = tcx.hir_node_by_def_id(def).fn_decl() {
+                if decl.inputs.len() != params.len() {
+                    params.clear();
+                }
+                for (index, ty) in decl.inputs.iter().enumerate() {
+                    result.insert(ty.hir_id, params.get(index).map(|p| p.site));
+                }
+            }
+        }
+        result
+    }
+
+    // A default type or bare function parameter can share its entire
+    // spelling with another position. Keep each receiving site on the path.
+    pub(super) fn type_positions(
+        &self,
+        tcx: TyCtxt<'_>,
+        mut id: HirId,
+        mut record: impl FnMut(Span),
+    ) {
+        let owner = id.owner;
+        let generics = tcx.hir_get_generics(owner.def_id);
+        if self.templates.pointers.is_empty() && generics.is_none_or(|g| g.params.is_empty()) {
+            return;
+        }
+        for (parent, node) in tcx
+            .hir_parent_iter(id)
+            .take_while(|(p, _)| p.owner == owner)
+        {
+            if let hir::Node::Ty(ty) = node
+                && let hir::TyKind::FnPtr(ptr) = ty.kind
+                && let Some(spans) = self.templates.pointers.get(&ty.span.with_parent(None))
+                && spans.len() == ptr.decl.inputs.len()
+                && let Some(i) = ptr.decl.inputs.iter().position(|input| input.hir_id == id)
+                && ptr.decl.inputs[i].span.with_parent(None) == spans[i].0
+            {
+                record(spans[i].1);
+                if let Some(Some(name)) = ptr.param_idents.get(i) {
+                    record(name.span.source_callsite());
+                }
+            }
+            // A generic default is parented directly by the item in HIR.
+            if parent == owner.into()
+                && let Some(generics) = generics
+            {
+                for param in generics.params {
+                    if let hir::GenericParamKind::Type {
+                        default: Some(ty), ..
+                    } = param.kind
+                        && ty.hir_id == id
+                    {
+                        record(param.name.ident().span.source_callsite());
+                    }
+                }
+            }
+            id = parent;
+        }
     }
 
     pub(crate) fn guards(&mut self, spans: HashMap<BytePos, Span>) {
@@ -76,6 +169,9 @@ impl Expansions {
             tcx,
             invocation,
             call,
+            self.parameters
+                .get(&call.owner.def_id)
+                .map_or(&[], Vec::as_slice),
             &self.roots,
             &self.nested,
             &mut self.templates,
@@ -262,6 +358,8 @@ impl Expansions {
             enclosing = Some(expn);
         }
         let mut inputs = self.substitutions(tcx, invocation, call?);
+        inputs.repeated_subject();
+        inputs.uncertain.retain(|p| !inputs.direct.contains(p));
         fingerprint(&inputs.direct).hash(hash);
         // An optional argument can only distinguish separate repetitions
         // when some enclosing expansion can select different copies.

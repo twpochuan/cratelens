@@ -1,6 +1,53 @@
-use crate::judge::Reference;
+use crate::judge::{Identity, Reference};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+
+// A test harness can add a namesake before or after a shared producer.
+// Reconcile only compiler-identified macros in the same Cargo target.
+// Source and template locations still separate the actual declarations.
+fn shadows(references: &mut [Reference]) {
+    let mut conflicts = BTreeMap::<_, BTreeSet<_>>::new();
+    for r in references.iter() {
+        if let (Some(owner), Identity::Shadowed(name)) = (&r.target_owner, &r.target_key) {
+            conflicts
+                .entry(owner.clone())
+                .or_default()
+                .insert(name.clone());
+        }
+    }
+    if conflicts.is_empty() {
+        return;
+    }
+    for r in references {
+        for (owner, key, raw, is_macro) in [
+            (
+                &r.owner,
+                &mut r.source_key,
+                &r.source,
+                r.categories.0 == "macro",
+            ),
+            (
+                &r.target_owner,
+                &mut r.target_key,
+                &r.target,
+                r.categories.1 == "macro",
+            ),
+            (&r.origin_owner, &mut r.origin_key, &r.origin, true),
+        ] {
+            // A binary can import its same-named library. Its external
+            // spelling still refers to this owner's shadowed macro.
+            if is_macro
+                && matches!(key, Identity::Plain | Identity::Named(_))
+                && let Some(scope) = owner
+                && conflicts
+                    .get(scope)
+                    .is_some_and(|names| names.contains(raw))
+            {
+                *key = Identity::Shadowed(raw.clone());
+            }
+        }
+    }
+}
 
 // Intersect paths only within an already matched direct identity. An
 // observation with no forwarded inputs must also participate.
@@ -10,6 +57,7 @@ pub(super) fn reconcile(
     observations: Vec<(std::ops::Range<usize>, String)>,
     ambiguous: BTreeMap<u64, String>,
 ) {
+    shadows(references);
     let mut routes = BTreeMap::<u64, BTreeSet<u64>>::new();
     for r in references.iter() {
         if let Some(instance) = r.substitution {
@@ -87,7 +135,9 @@ pub(super) fn reconcile(
         }
         // Two references in one unit can have the same displayed location
         // and different routes. Preserve both before combining units.
-        refs.sort_unstable_by(|a, b| site(a).cmp(&site(b)).then_with(|| a.cmp(b)));
+        // Rank by the paths available to selectors. A private compiler
+        // index can change between a normal build and its test harness.
+        refs.sort_unstable_by(|a, b| site(a).cmp(&site(b)).then_with(|| a.via.cmp(&b.via)));
         for group in refs.chunk_by_mut(|a, b| site(a) == site(b)) {
             for (rank, r) in group.iter_mut().enumerate() {
                 r.occurrence.1 = rank;
@@ -103,15 +153,15 @@ pub(super) fn reconcile(
     }
 }
 
-fn site(r: &Reference) -> (&str, usize, usize, &str, &str, &str, &str, u64) {
+fn site(r: &Reference) -> impl Ord + '_ {
     (
-        &r.file,
-        r.line,
-        r.column,
-        &r.source,
-        &r.target,
+        (&r.file, r.line, r.column),
+        (&r.owner, &r.target_owner, &r.origin_owner),
+        &r.categories,
+        r.source_key.name(&r.source),
+        r.target_key.name(&r.target),
         &r.kind,
-        &r.origin,
+        r.origin_key.name(&r.origin),
         r.occurrence.0,
     )
 }

@@ -271,7 +271,8 @@ def local_macro_waiver(top):
             assert not report["coverage"]["gaps"], report
             count, = report["waiver_counts"]
             assert (count["observed"], count["allowed"], count["open"]) == counts, report
-            assert count["key"] == {"source": "macro_waiver::check", "target": target,
+            assert count["key"] == {"source": "rust1[macro-waiver/lib/macro_waiver:fn:fn]::macro_waiver::check",
+                                    "target": target,
                                     "kind": "call", "origin": expected_origin}, count
             sites = [(f["location"], f["origin"], f["target"]) for f in report["findings"]]
             assert sites == [({"file": "src/lib.rs", "line": line, "column": column}, expected_origin, target)

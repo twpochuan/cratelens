@@ -104,10 +104,11 @@ pub(super) fn text(r: &Report, mut out: impl Write) -> io::Result<()> {
         if let Some(l) = &f.location {
             write!(out, "{}:{}:{} ", l.file, l.line, l.column)?;
         }
+        let (from, to) = f.display();
         writeln!(
             out,
             "[{}] {} -> {} ({}) {}",
-            f.rule, f.source, f.target, f.kind, f.reason
+            f.rule, from, to, f.kind, f.reason
         )?;
         if !f.allowed_from.is_empty() {
             writeln!(out, "  allowed from: {}", f.allowed_from.join(", "))?;
@@ -125,8 +126,8 @@ pub(super) fn text(r: &Report, mut out: impl Write) -> io::Result<()> {
             writeln!(
                 out,
                 "  {} -> {} ({} references at {}:{}:{})",
-                hop.source,
-                hop.target,
+                hop.paths.source,
+                hop.paths.target,
                 hop.count,
                 hop.location.file,
                 hop.location.line,
@@ -275,12 +276,13 @@ pub(super) fn markdown(r: &Report, mut out: impl Write) -> io::Result<()> {
                     l.message, l.file, l.line, l.column
                 ));
             }
+            let (from, to) = f.display();
             writeln!(
                 out,
                 "| {} | {} | {} | {} | {} |",
                 escape(&f.rule),
-                escape(&f.source),
-                escape(&f.target),
+                escape(from),
+                escape(to),
                 escape(&place),
                 details
                     .iter()
@@ -292,8 +294,8 @@ pub(super) fn markdown(r: &Report, mut out: impl Write) -> io::Result<()> {
                 writeln!(
                     out,
                     "| | {} | {} | {}:{}:{} | {} references |",
-                    escape(&hop.source),
-                    escape(&hop.target),
+                    escape(&hop.paths.source),
+                    escape(&hop.paths.target),
                     escape(&hop.location.file),
                     hop.location.line,
                     hop.location.column,

@@ -72,6 +72,11 @@ fn declarations(input: &mut Input) -> Result<(), String> {
         let scenario = w["scenario"].as_str().ok_or("missing waiver scenario")?;
         let key: Key =
             serde_json::from_value(w["key"].clone()).map_err(|_| "invalid waiver key")?;
+        if input.rust_evidence.is_some()
+            && crate::report::unproven(&key.kind, &key.source, &key.target)
+        {
+            return Err("unverified Rust identity cannot carry a waiver".into());
+        }
         let count = w["count"]
             .as_u64()
             .filter(|n| *n > 0)

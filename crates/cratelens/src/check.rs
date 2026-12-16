@@ -125,9 +125,10 @@ fn analyze_selected(
                 }
             }
         }
-        let complete = missing_usage.is_empty() && runs.iter().all(|run| run.analysis.complete());
+        let usage_ready =
+            missing_usage.is_empty() && runs.iter().all(|run| run.analysis.usage_ready);
         let mut reached = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
-        if complete {
+        if usage_ready {
             for run in &runs {
                 for (id, observation) in &run.analysis.usage {
                     reached
@@ -137,17 +138,17 @@ fn analyze_selected(
                 }
             }
             for rule in &p.unreferenced {
+                missing_usage.extend(crate::unreferenced::Observation::reconcile(
+                    runs.iter_mut()
+                        .filter_map(|run| run.analysis.usage.get_mut(&rule.id)),
+                    &rule.id,
+                    &reached[&rule.id],
+                ));
                 for selector in &rule.roots {
-                    let reason = format!("explicit: {selector}");
                     if !runs
                         .iter()
                         .filter_map(|run| run.analysis.usage.get(&rule.id))
-                        .any(|observation| {
-                            observation
-                                .roots
-                                .values()
-                                .any(|reasons| reasons.contains(&reason))
-                        })
+                        .any(|observation| observation.contains_root(selector))
                     {
                         reached.remove(&rule.id);
                         missing_usage.push(format!(

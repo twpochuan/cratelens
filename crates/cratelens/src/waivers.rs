@@ -19,6 +19,12 @@ pub(crate) struct WaiverResult {
 pub(crate) fn validate(waivers: &[Waiver]) -> Result<(), String> {
     let mut keys = BTreeSet::new();
     for w in waivers {
+        if crate::report::unproven(&w.key.kind, &w.key.source, &w.key.target) {
+            return Err(format!(
+                "{}: this Rust owner cannot be verified or waived",
+                w.rule
+            ));
+        }
         if w.count == 0
             || [
                 &w.rule,
@@ -242,7 +248,10 @@ pub(crate) fn apply(
             .any(|h| h.source == edge.source && h.target == edge.target)
         {
             let mut location = edge.location.clone();
-            location.message = format!("Unwaived edge {} -> {}", edge.source, edge.target);
+            location.message = format!(
+                "Unwaived edge {} -> {}",
+                edge.paths.source, edge.paths.target
+            );
             f.related.push(location);
         }
         true
@@ -335,8 +344,13 @@ mod tests {
     #[test]
     fn cycle_waivers_follow_edges_and_multiplicity_independently_of_witness() {
         let edge = |s: &str, t: &str, n: usize| Hop {
-            source: s.into(),
-            target: t.into(),
+            paths: crate::report::Paths {
+                source: s.into(),
+                target: t.into(),
+                origin: "source".into(),
+            },
+            source: format!("owner::{s}"),
+            target: format!("owner::{t}"),
             location: line(2),
             count: n,
             sites: vec![(n, line(2))],
@@ -379,6 +393,7 @@ mod tests {
         let witness = |n| Finding {
             kind: "cycle".into(),
             edges: vec![Hop {
+                paths: Default::default(),
                 source: "a".into(),
                 target: "b".into(),
                 location: line(n - 1),
