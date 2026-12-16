@@ -109,7 +109,7 @@ pub(crate) struct Collector<'a, 'tcx> {
     macros_seen: HashMap<ExpnId, (Vec<u32>, Vec<u32>)>,
     declarations: Vec<(usize, DefId)>,
     guarded: HashMap<BytePos, Span>,
-    templates: Vec<(usize, HirId, Span)>,
+    templates: Vec<(usize, HirId, Span, Span)>,
     indexed_modules: HashSet<LocalDefId>,
     prelude_bindings: HashMap<(Symbol, DefId), String>,
     import_leaves: HashMap<LocalDefId, crate::compiler::Import<'tcx>>,
@@ -265,11 +265,13 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         let ids = self
             .templates
             .iter()
-            .filter_map(|&(index, id, _)| (self.references[index].kind != "macro").then_some(id));
+            .filter_map(|&(index, id, ..)| (self.references[index].kind != "macro").then_some(id));
         sites.outputs(self.tcx, ids);
-        for (index, id, site) in self.templates.drain(..) {
+        for (index, id, site, original) in self.templates.drain(..) {
             let r = &mut self.references[index];
-            let key = crate::macro_sites::template(self.tcx, id, site, r.kind, sites, self.paths);
+            let key = crate::macro_sites::template(
+                self.tcx, id, site, original, r.kind, sites, self.paths,
+            );
             r.occurrence.0 = key.template;
             r.substitution = key.direct;
             r.forwarded = key.forwarded;
@@ -291,10 +293,10 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             expansion.map_or_else(|| "source".to_owned(), |def| definition_path(self.tcx, def));
         let origin_key = expansion.map_or(Identity::Plain, |def| self.names.evidence(def, &origin));
         let site = crate::macro_sites::occurrence_site(self.tcx, id, kind, span, &self.parameters);
-        let Some(span) = source_site(span) else {
+        let Some(location) = source_site(span) else {
             return;
         };
-        let Some((file, line, column)) = self.paths.location(self.tcx.sess.source_map(), span)
+        let Some((file, line, column)) = self.paths.location(self.tcx.sess.source_map(), location)
         else {
             self.unattributed += 1;
             return;
@@ -346,8 +348,9 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
         via.sort();
         via.dedup();
         if !site.ctxt().is_root() {
-            self.templates.push((self.references.len(), id, site));
+            self.templates.push((self.references.len(), id, site, span));
         }
+        let unit = self.tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE);
         self.references.push(Reference {
             occurrence: (0, 0),
             substitution: None,
@@ -362,10 +365,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             target,
             target_module,
             target_unit,
-            unit: format!(
-                "{:?}",
-                self.tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE)
-            ),
+            unit: format!("{unit:?}"),
             impl_trait: if kind == "construct" {
                 self.construct_trait(id)
             } else {

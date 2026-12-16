@@ -183,7 +183,8 @@ pub mod a {
     pub fn check() {}
     use crate::b::Row;
     macro_rules! m { ($t:ty) => { pub fn run(_: $t) {} } }
-    m!(Row);
+    macro_rules! outer { () => { m!(Row); } }
+    outer!();
 }
 """
     source.write_text(params)

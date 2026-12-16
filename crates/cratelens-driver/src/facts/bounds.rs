@@ -3,8 +3,10 @@
 use rustc_hir as hir;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::ty::{self, Ty, TyCtxt, Upcast};
+use rustc_privacy::DefIdVisitor;
 use rustc_span::Span;
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 
 fn trait_target(tcx: TyCtxt<'_>, id: DefId) -> Option<DefId> {
     let lang = tcx.lang_items();
@@ -70,12 +72,7 @@ fn clauses<'tcx>(
 // shared subtrees. Opaque results expose bounds, never their concrete
 // implementations or all the generics they happen to capture.
 pub(super) fn signature_types<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> HashSet<DefId> {
-    result_types(tcx, ty).0
-}
-
-pub(super) fn result_types<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> (HashSet<DefId>, bool) {
     let mut symbols = HashSet::new();
-    let mut restricted = false;
     let mut pending = vec![ty];
     let mut expanded = HashSet::new();
     while let Some(current) = pending.pop() {
@@ -91,7 +88,6 @@ pub(super) fn result_types<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> (HashSet<De
                         continue;
                     };
                     let principal = reference.def_id();
-                    restricted |= !tcx.visibility(principal).is_public();
                     if expanded.insert(principal) {
                         let root = reference.with_self_ty(tcx, part).upcast(tcx);
                         clauses(tcx, [root], &mut symbols, &mut pending);
@@ -115,13 +111,6 @@ pub(super) fn result_types<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> (HashSet<De
                         continue;
                     }
                     let bounds = tcx.explicit_item_bounds(definition).skip_binder();
-                    // A private trait on the opaque result itself prevents
-                    // downstream use, even alongside another public bound.
-                    // Inherited private bounds do not have this effect.
-                    restricted |= bounds.iter().any(|(c, _)| {
-                        c.as_trait_clause()
-                            .is_some_and(|t| !tcx.visibility(t.def_id()).is_public())
-                    });
                     clauses(tcx, bounds.iter().map(|b| b.0), &mut symbols, &mut pending);
                     continue;
                 }
@@ -130,6 +119,33 @@ pub(super) fn result_types<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> (HashSet<De
             symbols.insert(target);
         }
     }
+    symbols
+}
+
+// Privacy depends on the result seen by rustc, not on every type a
+// caller can learn from the supertraits of its public bounds.
+struct Privacy<'tcx>(TyCtxt<'tcx>);
+
+impl<'tcx> DefIdVisitor<'tcx> for Privacy<'tcx> {
+    type Result = ControlFlow<()>;
+
+    fn tcx(&self) -> TyCtxt<'tcx> {
+        self.0
+    }
+
+    fn visit_def_id(&mut self, id: DefId, _: &str, _: &dyn std::fmt::Display) -> Self::Result {
+        if self.0.visibility(id).is_public() {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    }
+}
+
+pub(super) fn result_types<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> (HashSet<DefId>, bool) {
+    let symbols = signature_types(tcx, ty);
+    let restricted = symbols.iter().any(|&id| !tcx.visibility(id).is_public())
+        && Privacy(tcx).visit(ty).is_break();
     (symbols, restricted)
 }
 
@@ -216,11 +232,13 @@ pub(super) fn input_types<'tcx>(
     }
     let mut symbols = HashSet::new();
     let mut pending = vec![input];
+    // Associated bounds can introduce their own generic parameters with
+    // the same index. Match the full synthetic parameter from this function.
     let mut remaining: HashSet<_> = generics
         .own_params
         .iter()
         .filter(|p| p.kind.is_synthetic())
-        .map(|p| p.index)
+        .map(ty::ParamTy::for_def)
         .collect();
     #[cfg(not(rustc_100))]
     let predicates = tcx.explicit_predicates_of(def).predicates;
@@ -234,7 +252,7 @@ pub(super) fn input_types<'tcx>(
             let ty::Param(param) = arg.kind() else {
                 continue;
             };
-            if !remaining.remove(&param.index) {
+            if !remaining.remove(param) {
                 continue;
             }
             let own = predicates.iter().filter_map(|&(clause, _)| {

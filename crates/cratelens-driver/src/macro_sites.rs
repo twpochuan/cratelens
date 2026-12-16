@@ -116,7 +116,10 @@ pub(crate) fn occurrence_site(
     parameters: &HashMap<HirId, Option<Span>>,
 ) -> Span {
     let exposure = matches!(kind, "api" | "api_hidden" | "usage_signature");
-    if exposure || (matches!(kind, "type" | "trait") && !span.from_expansion()) {
+    if exposure && let Some(Some(input)) = parameters.get(&id) {
+        return *input;
+    }
+    if exposure || matches!(kind, "type" | "trait") {
         // An interpolated type can retain the caller's hygiene. Find
         // the nearest parameter, bound or item that supplied the type.
         for node in std::iter::once(id)
@@ -128,10 +131,13 @@ pub(crate) fn occurrence_site(
                 .copied()
                 .flatten()
                 .unwrap_or_else(|| tcx.hir_span_with_body(node));
-            if call_chain(site)
-                .skip(1)
-                .any(|s| s.ctxt() == span.ctxt() && s.contains(span))
-            {
+            // Type macros can provide the argument through another call.
+            // A shared caller alone does not identify the receiving slot.
+            if call_chain(site).skip(1).any(|call| {
+                call_chain(span).any(|arg| {
+                    call.ctxt() == arg.ctxt() && call.contains(arg) && !call.source_equal(arg)
+                })
+            }) {
                 return site;
             }
         }
@@ -178,6 +184,7 @@ pub(crate) fn template(
     tcx: TyCtxt<'_>,
     id: HirId,
     mut span: Span,
+    original: Span,
     kind: &str,
     sites: &mut Expansions,
     paths: &mut WorkspacePaths,
@@ -194,10 +201,17 @@ pub(crate) fn template(
     let map = tcx.sess.source_map();
     // Direct references inside a function pointer retain their own
     // parameter sites. The public signature still counts the outer slot.
-    if matches!(kind, "type" | "trait")
-        && let Some(input) = sites.pointer_input(tcx, id)
-    {
-        hash_site(tcx, paths, input, &mut hash);
+    if matches!(kind, "type" | "trait") {
+        if let Some(input) = sites.pointer_input(tcx, id) {
+            hash_site(tcx, paths, input, &mut hash);
+        }
+        // Different type macros can feed the same public parameter.
+        // A direct reference retains the producer as well as the slot.
+        if original != span {
+            for from in call_chain(original).take_while(|s| s.from_expansion()) {
+                hash_site(tcx, paths, from, &mut hash);
+            }
+        }
     }
     while !span.ctxt().is_root() {
         hash_site(tcx, paths, span, &mut hash);

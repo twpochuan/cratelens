@@ -231,6 +231,12 @@ pub trait Child: Parent {}
 impl Child for () {}
 pub trait Holder { type Value: Parent; fn get(&self) -> Self::Value; }
 impl Holder for () { type Value = (); fn get(&self) {} }
+pub trait Tag<T> {}
+impl Tag<Blocked> for () {}
+pub trait Foo<S: ?Sized, A, B> {}
+impl<S: ?Sized, A, B> Foo<S, A, B> for () {}
+pub trait Carrier<A, B> { type Extra: Foo<Self, A, B>; }
+impl Carrier<u8, u8> for () { type Extra = (); }
 """)
     dep = '[dependencies]\npeer={path="../peer"}\n'
     source = library(ws, "demo", dep)
@@ -253,6 +259,8 @@ pub fn mixed() -> (&'static dyn peer::Child, impl peer::Child) { (erased(), ()) 
 pub fn reversed() -> (impl peer::Child, &'static dyn peer::Child) { ((), erased()) }
 pub fn holder() -> &'static dyn peer::Holder<Value=()> { &() }
 pub fn take(_: impl peer::Values) {}
+pub fn first(_: (impl Iterator<Item=impl peer::Tag<peer::Blocked>>, impl peer::Carrier<u8,u8>)) {}
+pub fn second(_: (impl peer::Carrier<u8,u8>, impl Iterator<Item=impl peer::Tag<peer::Blocked>>)) {}
 pub fn nested() -> impl Iterator<Item=impl peer::Rows> { [rows()].into_iter() }
 pub fn object(_: &mut dyn peer::Rows) {}
 pub fn generic<T: peer::Rows>(_: T) {}
@@ -268,6 +276,7 @@ pub async fn use_rows() {
     let _: peer::Blocked = peer::Parent::take(mixed().1).into();
     let _: peer::Blocked = peer::Parent::take(reversed().0).into();
     let _: peer::Blocked = peer::Parent::take(holder().get()).into();
+    first(([()].into_iter(), ())); second(((), [()].into_iter()));
     take(rows());
     let _: peer::Blocked = later().await.next().unwrap();
     let _: peer::Blocked = nested().next().unwrap().next().unwrap();
@@ -279,7 +288,8 @@ pub async fn use_rows() {
     report = check(root, 1)
     assert not report["coverage"]["gaps"]
     hits = [r["paths"]["source"].split("::")[-1] for r in report["findings"]]
-    assert sorted(hits) == "argument generic get get holder later mixed nested object parent reversed rows take values".split(), hits
+    assert sorted(hits) == ("argument first generic get get holder later mixed nested object parent "
+                            "reversed rows second take values").split(), hits
 
 
 def direct_inputs(ws, cli, check):
@@ -293,30 +303,44 @@ def direct_inputs(ws, cli, check):
     initial = """pub struct Input;
 pub trait Tag<T> {}
 macro_rules! declare { ($t:ty) => {
+    pub fn send(_: $t) {}
     pub fn read(_: fn($t)) {}
     pub type Callback = unsafe extern "C" fn($t, ...);
     pub fn same(_: fn($t)) {}
     pub struct Wrapper<T=$t>(T);
     pub fn bounded<T:Tag<$t>>() {}
 }}
-declare!(Input);
+macro_rules! row { () => {Input} }
+declare!(row!());
+macro_rules! single { ($t:ty) => { pub fn shared(_: $t) {} } }
+macro_rules! choice { () => {Input} }
+single!(choice!());
+pub fn direct(_: choice!()) {}
 """
     source.write_text(initial)
     policy.write_text(reviewed(subprocess.check_output([cli, "init"], cwd=root).decode()))
     before = check(root, 0, "--strict-waivers")
-    assert len(before["waiver_counts"]) == 10
+    assert len(before["waiver_counts"]) == 16
     baseline = root / "baseline.json"
     baseline.write_text(json.dumps(before))
+    # Two producers still create two direct references, even though the
+    # surrounding public parameter is shared by both compilation units.
+    choice = "macro_rules! choice { () => {Input} }"
+    split = f"#[cfg(test)] {choice}\n#[cfg(not(test))] {choice}"
     for inputs in ["$t, $t", "#[cfg(test)] $t, #[cfg(not(test))] $t"]:
-        source.write_text(initial.replace("fn($t", f"fn({inputs}", 2)
+        params = inputs.replace("$t", "_: $t")
+        source.write_text(initial.replace(choice, split)
+                          .replace("send(_: $t)", f"send({params})")
+                          .replace("fn($t", f"fn({inputs}", 2)
                           .replace("same(_: fn($t)", "same(_: fn(#[cfg(test)] u8, $t)")
                           .replace("T=$t", "#[cfg(test)] T=$t, #[cfg(not(test))] T=$t")
                           .replace("T:Tag<$t>", "#[cfg(test)] T:Tag<$t>, #[cfg(not(test))] T:Tag<$t>"))
         after = check(root, 1, "--strict-waivers", "--base", baseline)
         counts = {(r["rule"], r["key"]["source"].split("::")[-1]):
                   (r["observed"], r["allowed"], r["open"]) for r in after["waiver_counts"]}
-        expected = {(rule, name): (2, 1, 1) if name in ("bounded", "Wrapper") or
+        expected = {(rule, name): (2, 1, 1) if name in ("bounded", "Wrapper", "send") or
                     (rule == "direct" and name != "same") else (1, 1, 0)
-                    for rule in ["api", "direct"] for name in ["Callback", "read", "same", "Wrapper", "bounded"]}
+                    for rule in ["api", "direct"]
+                    for name in ["Callback", "read", "same", "Wrapper", "bounded", "send", "shared", "direct"]}
         assert len(after["waiver_counts"]) == len(counts) and counts == expected, counts
-        assert len(after["comparison"]["counts"]) == 6
+        assert len(after["comparison"]["counts"]) == 10

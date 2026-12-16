@@ -293,6 +293,32 @@ pub fn call() {
         client.write_text("pub fn read(){demo::valid().inspect();}")
         subprocess.run(cargo, cwd=top / "client", check=True)
         assert not check(libroot, 0)["findings"]
+        # A private argument inherited through a public supertrait does
+        # not necessarily restrict the return type seen by the client.
+        inherited = hidden + """
+        pub(crate) trait Hidden {}
+        pub trait Parent<T> {}
+        pub trait Child: Parent<Box<dyn Hidden>> {}
+        pub trait Iter: Child + Iterator {}
+        impl<T> Parent<Box<dyn Hidden>> for T {}
+        impl<T> Child for T {}
+        impl<T:Iterator> Iter for T {}
+        """
+        client.write_text(read)
+        for bound in ["impl Child + Iterator<Item=private::Value>", "Box<dyn Iter<Item=private::Value>>",
+                      "impl Parent<Box<dyn Hidden>> + Iterator<Item=private::Value>"]:
+            body = "vec![private::Value].into_iter()"
+            if bound.startswith("Box"):
+                body = f"Box::new({body})"
+            lib.write_text(inherited + f"pub fn make() -> {bound} {{ {body} }}")
+            consumer = subprocess.run(cargo, cwd=top / "client", capture_output=True)
+            if bound.startswith("impl Parent"):
+                assert consumer.returncode and b"private" in consumer.stderr, consumer.stderr
+                dead, = check(libroot, 1)["findings"]
+                assert dead["paths"]["source"].endswith("::inspect"), dead
+            else:
+                assert not consumer.returncode, consumer.stderr
+                assert not check(libroot, 0)["findings"]
         client.write_text("pub fn read(mut x:impl demo::Public){x.next().unwrap().inspect();}")
         for definition in [hidden, hidden.replace("pub trait", "pub(crate) trait")]:
             lib.write_text(definition + "pub trait Public:private::Values {}")

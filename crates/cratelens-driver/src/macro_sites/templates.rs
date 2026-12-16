@@ -289,7 +289,10 @@ impl<'a> visit::Visitor<'a> for Templates {
     fn visit_fn(&mut self, fk: visit::FnKind<'a>, _: &ast::AttrVec, _: Span, id: ast::NodeId) {
         if let visit::FnKind::Fn(_, _, func) = &fk {
             let inputs = fixed_inputs(&func.sig.decl);
-            if inputs.iter().any(|p| p.span.from_expansion()) {
+            if inputs
+                .iter()
+                .any(|p| p.span.from_expansion() || p.ty.span.from_expansion())
+            {
                 self.parameters
                     .push((id, inputs.iter().map(|p| p.span).collect()));
             }
