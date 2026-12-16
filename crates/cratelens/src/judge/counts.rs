@@ -125,22 +125,28 @@ fn sparse_conflict(
     let scalar = |kind| matches!(kind, 0..=2 | 4..=8 | 10);
     let mut present = BTreeMap::new();
     let mut pair_paths = true;
-    for (i, copy) in units.values().flatten().enumerate() {
-        let (mut branches, mut paths) = (0, 0);
-        for &(key, _) in &copy.inputs {
-            if !common.contains(&key) {
-                present.entry(key).or_insert_with(Vec::new).push(i);
-                branches += usize::from(key.0 == 9);
-                paths += usize::from(key.0 == 3);
+    for (unit, copies) in units {
+        for (i, copy) in copies.iter().enumerate() {
+            let (mut branches, mut paths) = (0, 0);
+            for &(key, _) in &copy.inputs {
+                if !common.contains(&key) {
+                    present.entry(key).or_insert_with(Vec::new).push((*unit, i));
+                    branches += usize::from(key.0 == 9);
+                    paths += usize::from(key.0 == 3);
+                }
             }
+            pair_paths &= branches <= 1 || paths <= 1;
         }
-        pair_paths &= branches <= 1 || paths <= 1;
     }
     // Compare columns observed on exactly the same copies together.
     // The indices identify shared observations, never a match across units.
     let mut groups = BTreeMap::new();
     let mut columns = BTreeMap::new();
+    let mut comparable = BTreeSet::new();
     for (key, seen) in present {
+        if key.0 == 9 && seen.windows(2).any(|w| w[0].0 != w[1].0) {
+            comparable.insert(key);
+        }
         let id = groups.len();
         columns.insert(key, *groups.entry(seen).or_insert(id));
     }
@@ -154,7 +160,7 @@ fn sparse_conflict(
             // A branch can identify a forwarded input. The reverse
             // can mistake a missing input for a change of position.
             // Avoid a product of two variable-length lists.
-            let (branches, anchors): (Vec<_>, Vec<_>) = copy
+            let (mut branches, anchors): (Vec<_>, Vec<_>) = copy
                 .inputs
                 .iter()
                 .filter(|(key, _)| (scalar(key.0) || key.0 == 9) && columns.contains_key(key))
@@ -178,6 +184,14 @@ fn sparse_conflict(
                             .entry(value)
                             .or_default() += 1;
                     }
+                }
+            }
+            // Different wrappers can mask a shared outer path. Compare
+            // complete observations of the branches visible across units.
+            if comparable.len() > 1 {
+                branches.retain(|(key, _)| comparable.contains(key));
+                if branches.len() == comparable.len() {
+                    row.insert(groups.len(), branches);
                 }
             }
             for (group, mut values) in row {
@@ -354,11 +368,12 @@ fn compare_surviving_guards_within_shared_positions() {
 
 #[test]
 fn sparse_inputs_keep_pairs_but_do_not_impute_missing_values() {
-    for (position, guard) in [(7, 4), (8, 4), (5, 0), (9, 4), (9, 3)] {
+    for (position, guard) in [(7, 4), (8, 4), (5, 0), (9, 4), (9, 3), (9, 9)] {
         let a = ((position, 0), 1);
         let b = ((position, 0), 2);
-        let x = ((guard, 0), 3);
-        let y = ((guard, 0), 4);
+        let path = u64::from(guard == 9);
+        let x = ((guard, path), 3);
+        let y = ((guard, path), 4);
         let u = ((3, 1), 5);
         for (next, conflict) in [
             ([vec![u, x, a], vec![b, y]], false),
@@ -370,7 +385,9 @@ fn sparse_inputs_keep_pairs_but_do_not_impute_missing_values() {
                     .into_iter()
                     .enumerate()
                 {
-                    for mut inputs in pair.into_iter().chain([vec![u], vec![x]]) {
+                    // Each branch can be missing independently.
+                    let extra = if guard == 9 { vec![a, u] } else { vec![u] };
+                    for mut inputs in pair.into_iter().chain([extra, vec![x]]) {
                         if shared {
                             inputs.push(((1, 0), 6));
                         }

@@ -202,6 +202,7 @@ def direct_lists(accept, verify):
     verify(baseline.replace("ROWS", both), 1, {"call": (2, 1, 1)})
     for form in [
         "$(if $v BODY)+", "$(if true BODY)+", "$(let _=BODY;)+",
+        "$(for _ in 0..1 BODY;)+",
         "let _=[$(BODY),+];", "let _=($(BODY),+);", "pair($(BODY),+);",
         "struct Row { a:(), b:() } let _=Row { $($v:BODY),+ };",
         "match () { $(_ if $v => BODY,)+ _=>{} }",
@@ -210,12 +211,18 @@ def direct_lists(accept, verify):
         verify(code.replace("ROWS", fixed), 0, one)
         verify(code.replace("ROWS", swap), 2, one)
 
+    # The last loop can be the block's tail expression.
+    loops = program.replace("LIST", "$(for _ in 0..1 BODY)+").replace("BODY", body)
+    verify(loops.replace("ROWS", swap), 2, one)
+    verify(loops.replace("ROWS", both), 1, {"call": (2, 1, 1)})
+
     # A gate belongs to the let statement, not its initializer.
     mixed = program.replace("$v:ident", "$g:meta").replace("LIST", "$(#[$g] let _=BODY;)+")
     mixed = mixed.replace("BODY", body)
     middle = ";cfg(test)=>Other,Other;"
-    verify(mixed.replace("ROWS", "allow(unused)=>First,Other" + middle + "allow(unused)=>Other,First"), 2, one)
-    verify(mixed.replace("ROWS", "allow(unused)=>Other,Other" + middle + "allow(unused)=>First,First"), 0, one)
+    for code in (mixed, mixed.replace("let _=", "for _ in 0..1 ")):
+        verify(code.replace("ROWS", "allow(unused)=>First,Other" + middle + "allow(unused)=>Other,First"), 2, one)
+        verify(code.replace("ROWS", "allow(unused)=>Other,Other" + middle + "allow(unused)=>First,First"), 0, one)
 
     # Switching wrappers must not introduce a second argument.
     wrapper = """#[cfg(test)] macro_rules! wrap { ($e:expr) => { [$e] } }

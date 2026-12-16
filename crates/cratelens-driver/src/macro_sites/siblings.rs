@@ -4,7 +4,7 @@ use super::substitutions::receives;
 use super::templates::Templates;
 use rustc_hir::{self as hir, HirId};
 use rustc_middle::ty::TyCtxt;
-use rustc_span::{Span, SyntaxContext};
+use rustc_span::{DesugaringKind, Span, SyntaxContext};
 use std::collections::HashMap;
 
 fn candidate(node: hir::Node<'_>) -> Option<(Span, bool)> {
@@ -14,6 +14,13 @@ fn candidate(node: hir::Node<'_>) -> Option<(Span, bool)> {
         hir::Node::ExprField(f) => (f.span, false),
         hir::Node::Arm(a) => (a.span, false),
         _ => return None,
+    };
+    // Each lowered for loop has its own context. Compare the written
+    // loop templates while keeping the original HIR nodes for guards.
+    let span = if span.is_desugaring(DesugaringKind::ForLoop) {
+        span.ctxt().outer_expn_data().call_site
+    } else {
+        span
     };
     span.from_expansion()
         .then_some((span.with_parent(None), block))
