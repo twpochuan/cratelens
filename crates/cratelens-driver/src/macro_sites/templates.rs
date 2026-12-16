@@ -15,7 +15,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 #[derive(Default)]
 pub(super) struct Templates {
     definitions: HashMap<DefId, Template>,
-    pub(super) parameters: Vec<(ast::NodeId, Vec<Span>)>,
+    pub(super) parameters: Vec<(ast::NodeId, Vec<Parameter>)>,
     pub(super) pointers: HashMap<Span, Vec<(Span, Span)>>,
     pub(super) groups: HashMap<Span, Groups>,
     pub(super) annotated: HashMap<BytePos, Span>,
@@ -278,6 +278,28 @@ pub(super) fn fingerprint(inputs: &BTreeSet<BytePos>) -> u64 {
     hash.finish()
 }
 
+// Read bindings before async lowering moves a destructured pattern
+// into the body. A required trait method has no body to inspect.
+pub(super) struct Parameter {
+    pub site: Span,
+    pub bindings: Vec<Span>,
+}
+
+fn parameter(p: &ast::Param) -> Parameter {
+    let mut bindings = Vec::new();
+    p.pat.walk(&mut |pat| {
+        bindings.push(match &pat.kind {
+            ast::PatKind::Ident(_, name, _) => name.span,
+            _ => pat.span,
+        });
+        true
+    });
+    Parameter {
+        site: p.span,
+        bindings,
+    }
+}
+
 // HIR represents the trailing C variadic marker as a flag.
 fn fixed_inputs(decl: &ast::FnDecl) -> &[ast::Param] {
     &decl.inputs[..decl.inputs.len() - usize::from(decl.c_variadic())]
@@ -294,7 +316,7 @@ impl<'a> visit::Visitor<'a> for Templates {
                 .any(|p| p.span.from_expansion() || p.ty.span.from_expansion())
             {
                 self.parameters
-                    .push((id, inputs.iter().map(|p| p.span).collect()));
+                    .push((id, inputs.iter().map(parameter).collect()));
             }
         }
         visit::walk_fn(self, fk);

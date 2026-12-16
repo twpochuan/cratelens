@@ -218,9 +218,7 @@ pub(crate) fn template(
     // Direct references inside a function pointer retain their own
     // parameter sites. The public signature still counts the outer slot.
     if type_reference(tcx, id, kind) {
-        if let Some(input) = sites.pointer_input(tcx, id) {
-            hash_site(tcx, paths, input, &mut hash);
-        }
+        sites.type_positions(tcx, id, |span| hash_site(tcx, paths, span, &mut hash));
         // Different type macros can feed the same public parameter.
         // A direct reference retains the producer as well as the slot.
         if original != span {

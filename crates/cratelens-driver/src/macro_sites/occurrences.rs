@@ -1,5 +1,5 @@
 use super::substitutions::{self, Substitutions, call_chain, input_node};
-use super::templates::{Templates, fingerprint};
+use super::templates::{Parameter, Templates, fingerprint};
 use rustc_hir::{self as hir, HirId, def_id::LocalDefId};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::{BytePos, ExpnId, Span, SyntaxContext};
@@ -16,7 +16,7 @@ pub(crate) struct Expansions {
     nested: HashMap<SyntaxContext, Vec<Span>>,
     matched: HashMap<HirId, Option<u64>>,
     templates: Templates,
-    parameters: HashMap<LocalDefId, Vec<Span>>,
+    parameters: HashMap<LocalDefId, Vec<Parameter>>,
 }
 
 impl Expansions {
@@ -38,22 +38,32 @@ impl Expansions {
     // Pair the surviving inputs within this owner and compilation.
     pub(crate) fn parameters(&mut self, tcx: TyCtxt<'_>) -> HashMap<HirId, Option<Span>> {
         let mut result = HashMap::new();
-        for (def, spans) in self.parameters.drain() {
+        for (&def, params) in &mut self.parameters {
             if let Some(decl) = tcx.hir_node_by_def_id(def).fn_decl() {
-                let matched = decl.inputs.len() == spans.len();
+                if decl.inputs.len() != params.len() {
+                    params.clear();
+                }
                 for (index, ty) in decl.inputs.iter().enumerate() {
-                    result.insert(ty.hir_id, matched.then(|| spans[index]));
+                    result.insert(ty.hir_id, params.get(index).map(|p| p.site));
                 }
             }
         }
         result
     }
 
-    pub(super) fn pointer_input(&self, tcx: TyCtxt<'_>, mut id: HirId) -> Option<Span> {
-        if self.templates.pointers.is_empty() {
-            return None;
-        }
+    // A default type or bare function parameter can share its entire
+    // spelling with another position. Keep each receiving site on the path.
+    pub(super) fn type_positions(
+        &self,
+        tcx: TyCtxt<'_>,
+        mut id: HirId,
+        mut record: impl FnMut(Span),
+    ) {
         let owner = id.owner;
+        let generics = tcx.hir_get_generics(owner.def_id);
+        if self.templates.pointers.is_empty() && generics.is_none_or(|g| g.params.is_empty()) {
+            return;
+        }
         for (parent, node) in tcx
             .hir_parent_iter(id)
             .take_while(|(p, _)| p.owner == owner)
@@ -65,11 +75,27 @@ impl Expansions {
                 && let Some(i) = ptr.decl.inputs.iter().position(|input| input.hir_id == id)
                 && ptr.decl.inputs[i].span.with_parent(None) == spans[i].0
             {
-                return Some(spans[i].1);
+                record(spans[i].1);
+                if let Some(Some(name)) = ptr.param_idents.get(i) {
+                    record(name.span.source_callsite());
+                }
+            }
+            // A generic default is parented directly by the item in HIR.
+            if parent == owner.into()
+                && let Some(generics) = generics
+            {
+                for param in generics.params {
+                    if let hir::GenericParamKind::Type {
+                        default: Some(ty), ..
+                    } = param.kind
+                        && ty.hir_id == id
+                    {
+                        record(param.name.ident().span.source_callsite());
+                    }
+                }
             }
             id = parent;
         }
-        None
     }
 
     pub(crate) fn guards(&mut self, spans: HashMap<BytePos, Span>) {
@@ -125,6 +151,9 @@ impl Expansions {
             tcx,
             invocation,
             call,
+            self.parameters
+                .get(&call.owner.def_id)
+                .map_or(&[], Vec::as_slice),
             &self.roots,
             &self.nested,
             &mut self.templates,

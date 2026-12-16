@@ -20,13 +20,29 @@ fn trait_target(tcx: TyCtxt<'_>, id: DefId) -> Option<DefId> {
 
 // The lowered predicates include implicit sizing traits. Keep a
 // positive written bound such as Send + Sized, but never infer one.
-fn positive(bound: &hir::GenericBound<'_>) -> Option<DefId> {
+fn positive<'tcx>(
+    bound: &'tcx hir::GenericBound<'tcx>,
+) -> Option<(DefId, &'tcx hir::GenericArgs<'tcx>)> {
     if let hir::GenericBound::Trait(poly) = bound
         && poly.modifiers.polarity == hir::BoundPolarity::Positive
     {
-        return poly.trait_ref.trait_def_id();
+        let tr = &poly.trait_ref;
+        return Some((tr.trait_def_id()?, tr.path.segments.last()?.args()));
     }
     None
+}
+
+// impl Trait retains the written constraints even when the compiler
+// adds identical predicates to other positions.
+fn declared(bounds: hir::GenericBounds<'_>, symbols: &mut HashSet<DefId>) {
+    for (id, args) in bounds.iter().filter_map(positive) {
+        symbols.insert(id);
+        for c in args.constraints {
+            if let hir::AssocItemConstraintKind::Bound { bounds } = c.kind {
+                declared(bounds, symbols);
+            }
+        }
+    }
 }
 
 // rustc supplies the predicates on Self and its associated types.
@@ -124,7 +140,7 @@ pub(super) fn signature_types<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> HashSet<
                     if let Some(local) = definition.as_local()
                         && let hir::Node::OpaqueTy(opaque) = tcx.hir_node_by_def_id(local)
                     {
-                        symbols.extend(opaque.bounds.iter().filter_map(positive));
+                        declared(opaque.bounds, &mut symbols);
                     }
                     let bounds = tcx.explicit_item_bounds(definition).skip_binder();
                     clauses(tcx, bounds.iter().map(|b| b.0), &mut symbols, &mut pending);
@@ -191,10 +207,10 @@ fn collect<'tcx>(
     bound: &'tcx hir::GenericBound<'tcx>,
     symbols: &mut HashSet<DefId>,
 ) {
-    let Some(tr) = bound.trait_ref() else { return };
-    let Some(id) = positive(bound) else { return };
+    let Some((id, args)) = positive(bound) else {
+        return;
+    };
     symbols.insert(id);
-    let args = tr.path.segments.last().unwrap().args();
     let supplied = arguments(tcx, args, symbols);
     // The supplied types already contribute their symbols. An omitted
     // default can contribute new ones, for example Wrapper in Wrapper<T>.
@@ -274,7 +290,7 @@ pub(super) fn input_types<'tcx>(
             };
             if let Some(generics) = tcx.hir_get_generics(def) {
                 for bound in generics.bounds_for_param(local) {
-                    symbols.extend(bound.bounds.iter().filter_map(positive));
+                    declared(bound.bounds, &mut symbols);
                 }
             }
             let own = predicates.iter().filter_map(|&(clause, _)| {

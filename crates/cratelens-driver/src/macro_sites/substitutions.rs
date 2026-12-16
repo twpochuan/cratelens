@@ -1,4 +1,4 @@
-use super::templates::Templates;
+use super::templates::{Parameter, Templates};
 use rustc_hir::intravisit::{self, Visitor};
 use rustc_hir::{self as hir, HirId};
 use rustc_middle::ty::TyCtxt;
@@ -75,6 +75,7 @@ pub(super) struct Substitutions<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     invocation: Span,
     call: HirId,
+    params: &'a [Parameter],
     roots: &'a BTreeMap<BytePos, Span>,
     projects: bool,
     guarded: Vec<Span>,
@@ -177,6 +178,14 @@ impl<'tcx> Substitutions<'_, 'tcx> {
         true
     }
 
+    fn parameter(&mut self, index: usize) {
+        if let Some(param) = self.params.get(index) {
+            for &span in &param.bindings {
+                self.input(self.call, span);
+            }
+        }
+    }
+
     // Repeated parameters and bounds can share the entire type. Only
     // inspect the receiving parameter or the subject of this predicate.
     pub(super) fn repeated_subject(&mut self) {
@@ -193,18 +202,35 @@ impl<'tcx> Substitutions<'_, 'tcx> {
             if let hir::Node::WherePredicate(p) = node
                 && let hir::WherePredicateKind::BoundPredicate(bound) = p.kind
             {
-                let ty = bound.bounded_ty;
-                if !self.input(self.call, ty.span) {
-                    intravisit::walk_unambig_ty(self, ty);
+                let subject = bound.bounded_ty;
+                // An impl Trait bound has moved out of the input into
+                // a predicate. Follow the compiler's synthetic parameter.
+                if bound.origin == hir::PredicateOrigin::ImplTrait
+                    && tcx.hir_node_by_def_id(owner.def_id).fn_decl().is_some()
+                {
+                    let parameter = rustc_hir_analysis::lower_ty(tcx, subject);
+                    let sig = tcx
+                        .fn_sig(owner)
+                        .instantiate_identity()
+                        .skip_norm_wip()
+                        .skip_binder();
+                    if let Some(i) = sig
+                        .inputs()
+                        .iter()
+                        .position(|t| t.walk().any(|a| a.as_type() == Some(parameter)))
+                    {
+                        self.parameter(i);
+                    }
+                } else if !self.input(self.call, subject.span) {
+                    intravisit::walk_unambig_ty(self, subject);
                 }
                 return;
             }
             if parent == owner.into()
                 && let Some(decl) = node.fn_decl()
                 && let Some(index) = decl.inputs.iter().position(|p| p.hir_id == id)
-                && let Some(Some(name)) = tcx.fn_arg_idents(owner.def_id).get(index)
             {
-                self.input(self.call, name.span);
+                self.parameter(index);
             }
             id = parent;
         }
@@ -215,6 +241,7 @@ pub(super) fn collect<'a, 'tcx>(
     tcx: TyCtxt<'tcx>,
     invocation: Span,
     call: HirId,
+    params: &'a [Parameter],
     roots: &'a BTreeMap<BytePos, Span>,
     nested: &HashMap<SyntaxContext, Vec<Span>>,
     templates: &mut Templates,
@@ -223,6 +250,7 @@ pub(super) fn collect<'a, 'tcx>(
         tcx,
         invocation,
         call,
+        params,
         roots,
         projects: false,
         guarded: Vec::new(),
