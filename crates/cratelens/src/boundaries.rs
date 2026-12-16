@@ -24,9 +24,6 @@ fn allowed(patterns: &[String], r: &Reference) -> bool {
         .iter()
         .any(|p| path_matches(p, &r.source_module) || path_matches(p, &r.source))
 }
-fn target(patterns: &[String], r: &Reference) -> bool {
-    patterns.iter().any(|p| r.selected_by(p))
-}
 
 impl BoundaryPolicy {
     pub(crate) fn evaluate(&self, refs: &[Reference]) -> BoundaryResult {
@@ -57,7 +54,7 @@ impl BoundaryPolicy {
                 for rule in &self.public_api_forbid {
                     if crate_name(&r.source_module) == rule.krate
                         && (r.kind == "api" || rule.include_doc_hidden)
-                        && target(&rule.forbid_types, r)
+                        && let Some(hit) = r.denied(&rule.forbid_types, &rule.id, &rule.reason)
                     {
                         if r.uncertain_parameter {
                             result.position_gaps.insert(format!(
@@ -65,7 +62,7 @@ impl BoundaryPolicy {
                                 rule.id, r.file, r.line, r.column
                             ));
                         }
-                        result.findings.push(r.hit(&rule.id, &rule.reason));
+                        result.findings.push(hit);
                     }
                 }
                 continue;
@@ -90,8 +87,9 @@ impl BoundaryPolicy {
                 continue;
             }
             for rule in &self.gateway {
-                if target(&rule.targets, r) && !allowed(&rule.only_from, r) {
-                    let mut finding = r.hit(&rule.id, &rule.reason);
+                if !allowed(&rule.only_from, r)
+                    && let Some(mut finding) = r.denied(&rule.targets, &rule.id, &rule.reason)
+                {
                     finding.allowed_from = rule.only_from.clone();
                     result.findings.push(finding);
                 }

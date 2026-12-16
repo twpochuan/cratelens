@@ -1,11 +1,10 @@
+mod identity;
+
 use crate::report::{Finding, Location, Paths};
+pub(crate) use identity::{Identity, ScanName};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-
-// Ordered Cargo identities distinguish receiver arguments within a scan.
-// A package ID can contain an absolute path. Never put one into a report.
-pub(crate) type ScanName = (String, Vec<Rc<str>>);
 
 #[derive(Clone, Default, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Declaration {
@@ -29,64 +28,6 @@ pub(crate) struct Export {
     pub key: String,
     pub paths: Vec<String>,
     pub upstream: Vec<(String, String)>,
-}
-
-#[derive(Clone, Default, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum Identity {
-    #[default]
-    Plain,
-    Named(String),
-    Linked(Box<(String, Vec<String>)>),
-    Shadowed(String),
-    Unproven,
-}
-
-impl Identity {
-    // Resolve each nested type in order. The in-memory declaration key
-    // uses exact packages. Portable grants use only verified target names.
-    pub(crate) fn resolve(&self, owners: &BTreeMap<String, Rc<str>>) -> Option<ScanName> {
-        let Self::Linked(link) = self else {
-            return None;
-        };
-        if link.1.is_empty() || link.0.matches('@').count() != link.1.len() {
-            return None;
-        }
-        let slots = link
-            .1
-            .iter()
-            .map(|id| owners.get(id).cloned())
-            .collect::<Option<_>>()?;
-        Some((link.0.clone(), slots))
-    }
-
-    pub(crate) fn qualify(&mut self, owners: &BTreeMap<String, Rc<str>>) {
-        if matches!(self, Self::Linked(_)) {
-            let Some((mut name, slots)) = self.resolve(owners) else {
-                *self = Self::Unproven;
-                return;
-            };
-            for scope in slots {
-                if name.len() + scope.len() + 3 > 4096 {
-                    *self = Self::Unproven;
-                    return;
-                }
-                name.push_str(&format!("@[{scope}]"));
-            }
-            *self = Self::Named(name);
-        }
-    }
-
-    pub(crate) fn unproven(&self) -> bool {
-        matches!(self, Self::Unproven | Self::Shadowed(_))
-    }
-
-    pub(crate) fn name<'a>(&'a self, raw: &'a str) -> &'a str {
-        if let Self::Named(path) | Self::Shadowed(path) = self {
-            path
-        } else {
-            raw
-        }
-    }
 }
 
 #[derive(Clone, Default, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
@@ -122,6 +63,8 @@ pub(crate) struct Reference {
     pub source_module: String,
     pub target: String,
     pub via: Vec<String>,
+    pub former_target: Option<String>,
+    pub os_export: Option<String>,
     pub kind: String,
     pub file: String,
     pub line: usize,
@@ -284,6 +227,31 @@ impl Reference {
         }
     }
 
+    // Additional paths only expand denials. They must never authorize
+    // a caller, add a reachability root or change an evidence key.
+    pub(crate) fn denied(&self, patterns: &[String], id: &str, reason: &str) -> Option<Finding> {
+        if patterns.iter().any(|p| self.selected_by(p)) {
+            return Some(self.hit(id, reason));
+        }
+        let (label, path) = [
+            ("previous compiler path", &self.former_target),
+            ("public trait path", &self.os_export),
+        ]
+        .into_iter()
+        .find_map(|(label, path)| {
+            let path = path.as_ref()?;
+            patterns
+                .iter()
+                .any(|p| matches(p, path))
+                .then_some((label, path))
+        })?;
+        let mut hit = self.hit(id, reason);
+        let mut site = self.location();
+        site.message = format!("Matched {label} {path}");
+        hit.related.push(site);
+        Some(hit)
+    }
+
     pub(crate) fn location(&self) -> Location {
         Location {
             file: self.file.clone(),
@@ -325,6 +293,12 @@ pub(crate) fn target_family(pattern: &str) -> Option<&str> {
         .filter(|p| matches!(*p, "windows" | "unix"))
 }
 
+// An unavailable OS selector can name a public trait while a grant names
+// its private definition or impl. Only the OS namespace survives in both.
+pub(crate) fn same_os_family(pattern: &str, target: &str) -> bool {
+    target_family(pattern).is_some_and(|family| target_family(target) == Some(family))
+}
+
 // A terminal recursive wildcard covers the named module itself and its descendants.
 pub(crate) fn matches(pattern: &str, path: &str) -> bool {
     match pattern.strip_suffix("::**") {
@@ -342,11 +316,14 @@ pub(crate) fn matches(pattern: &str, path: &str) -> bool {
 // same target through different paths. Keep just the matching paths as
 // evidence, without spending another allowance for each route.
 pub(crate) fn distinct(findings: Vec<Finding>) -> Vec<Finding> {
-    let mut sites = BTreeMap::<Finding, (BTreeSet<String>, Option<Paths>)>::new();
+    let mut sites =
+        BTreeMap::<Finding, (BTreeSet<String>, Option<Paths>, BTreeSet<Location>)>::new();
     for mut hit in findings {
         let via = std::mem::take(&mut hit.via);
         let paths = hit.paths.take();
-        let (routes, display) = sites.entry(hit).or_default();
+        let related = std::mem::take(&mut hit.related);
+        let (routes, display, witnesses) = sites.entry(hit).or_default();
+        witnesses.extend(related);
         routes.extend(via);
         if display.is_none() || paths < *display {
             *display = paths;
@@ -354,7 +331,8 @@ pub(crate) fn distinct(findings: Vec<Finding>) -> Vec<Finding> {
     }
     sites
         .into_iter()
-        .map(|(mut hit, (via, paths))| {
+        .map(|(mut hit, (via, paths, witnesses))| {
+            hit.related = witnesses.into_iter().collect();
             hit.paths = paths;
             hit.via = via.into_iter().collect();
             hit
@@ -367,9 +345,9 @@ pub(crate) fn direct(rules: &[Rule], refs: &[Reference]) -> Vec<Finding> {
     for rule in rules {
         for r in refs.iter().filter(|r| r.is_dependency()) {
             if (matches(&rule.from, &r.source_module) || matches(&rule.from, &r.source))
-                && rule.to.iter().any(|t| r.selected_by(t))
+                && let Some(hit) = r.denied(&rule.to, &rule.id, &rule.reason)
             {
-                findings.push(r.hit(&rule.id, &rule.reason));
+                findings.push(hit);
             }
         }
     }
@@ -379,6 +357,26 @@ pub(crate) fn direct(rules: &[Rule], refs: &[Reference]) -> Vec<Finding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn related_locations_do_not_spend_another_allowance() {
+        let reference = Reference {
+            target: "core::io::error::Error".into(),
+            former_target: Some("std::io::error::Error".into()),
+            occurrence: (42, 0),
+            ..Reference::default()
+        };
+        let prior = reference
+            .denied(&["std::io::**".into()], "api", "")
+            .unwrap();
+        let current = reference.hit("api", "");
+        let mut another = current.clone();
+        another.occurrence.1 += 1;
+        let hits = distinct(vec![prior.clone(), current, prior, another]);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].related.len(), 1);
+        assert!(hits[1].related.is_empty());
+    }
 
     #[test]
     fn incomplete_retains_attributed_hits_and_prefixes_respect_module_boundaries() {

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 // The report records an exclusion code without the selected target cfg.
 // Reject impossible exclusions without trying to reconstruct that cfg.
 fn can_exclude(rule: &Value, target: &str) -> bool {
-    use crate::judge::{matches, target_family};
+    use crate::judge::{same_os_family, target_family};
     let settings = &rule["settings"];
     let field = match rule["kind"].as_str() {
         Some("forbid") => "to",
@@ -25,7 +25,7 @@ fn can_exclude(rule: &Value, target: &str) -> bool {
         };
         if target_family(p).is_none() {
             all = false;
-        } else if matches(p, target) {
+        } else if same_os_family(p, target) {
             return true;
         }
     }

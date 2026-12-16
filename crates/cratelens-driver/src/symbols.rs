@@ -83,3 +83,105 @@ pub(crate) fn api_kind(tcx: TyCtxt<'_>, definition: LocalDefId) -> Option<&'stat
             });
     Some(if hidden { "api_hidden" } else { "api" })
 }
+
+// Add the actual paths used by selectors. Keep a historical deny path
+// separate so it cannot become a binding or a new permission.
+pub(crate) fn add_type_paths(
+    tcx: TyCtxt<'_>,
+    target: DefId,
+    path: &str,
+    via: &mut Vec<String>,
+) -> Option<String> {
+    let kind = tcx.def_kind(target);
+    let is_core = |def: DefId| {
+        tcx.lang_items()
+            .sized_trait()
+            .is_some_and(|id| id.krate == def.krate)
+    };
+    // Rust moved std::io::Error and the std::io::Result alias into core.
+    // A local crate named core is not proof of the standard definition.
+    let previous = match (kind, path) {
+        (DefKind::Struct, "core::io::error::Error")
+        | (DefKind::TyAlias, "core::io::error::Result")
+            if is_core(target) =>
+        {
+            Some(path.replacen("core::", "std::", 1))
+        }
+        _ => None,
+    };
+    let owner = if kind == DefKind::TyAlias {
+        target
+    } else {
+        let Some(implementation) = tcx.impl_of_assoc(target) else {
+            return previous;
+        };
+        implementation
+    };
+    let ty = tcx.type_of(owner).instantiate_identity().skip_norm_wip();
+    let Some(adt) = ty.ty_adt_def() else {
+        return previous;
+    };
+    let mut name = definition_path(tcx, adt.did());
+    let moved = name == "core::io::error::Error" && is_core(adt.did());
+    if owner != target {
+        name.push_str("::");
+        name.push_str(tcx.item_name(target).as_str());
+    }
+    let previous = if moved {
+        Some(name.replacen("core::", "std::", 1))
+    } else {
+        previous
+    };
+    via.push(name);
+    previous
+}
+
+// Method syntax and generic dispatch can omit the trait's public spelling.
+// Only a public export of that very trait in a public ancestor is evidence.
+pub(crate) fn os_export(tcx: TyCtxt<'_>, target: DefId) -> Option<String> {
+    let id = match tcx.def_kind(target) {
+        DefKind::Trait => target,
+        DefKind::AssocFn => {
+            let item = tcx
+                .opt_associated_item(target)?
+                .trait_item_def_id()
+                .unwrap_or(target);
+            tcx.trait_of_assoc(item)?
+        }
+        _ => return None,
+    };
+    if id.is_local() || tcx.crate_name(id.krate) != rustc_span::sym::std {
+        return None;
+    }
+    let path = definition_path(tcx, id);
+    if !(path.starts_with("std::os::unix::") || path.starts_with("std::os::windows::"))
+        || !tcx
+            .used_crate_source(id.krate)
+            .paths()
+            .any(|p| p.starts_with(tcx.sess.opts.sysroot.path()))
+    {
+        return None;
+    }
+    let name = tcx.item_name(id);
+    let mut module = tcx.parent(id);
+    while !module.is_crate_root() {
+        if tcx.visibility(module).is_public()
+            && tcx.module_children(module).iter().any(|child| {
+                child.ident.name == name
+                    && child.vis.is_public()
+                    && child.res.opt_def_id() == Some(id)
+            })
+            && std::iter::successors(tcx.opt_parent(module), |p| tcx.opt_parent(*p))
+                .all(|p| p.is_crate_root() || tcx.visibility(p).is_public())
+        {
+            let mut public = format!("{}::{name}", definition_path(tcx, module));
+            if id != target {
+                public.push_str("::");
+                public.push_str(tcx.item_name(target).as_str());
+            }
+            return Some(public);
+        }
+        module = tcx.parent(module);
+    }
+    None
+}

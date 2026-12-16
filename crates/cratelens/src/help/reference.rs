@@ -20,6 +20,7 @@ call. Calling a helper outside domain that reads the file is indirect.
 To cover all routes to a definition, use paths.target. An
 alias behind a dependency outside the workspace can be missing from via
 when compiler metadata omits the upstream binding.
+See 'cratelens help public_api_forbid' for moved I/O paths and OS traits.
 
 In a disposable copy, call std::fs::read("input") from app::domain::load.
 Run 'cratelens check --config cratelens.toml'. Expect domain-files at the
@@ -42,6 +43,7 @@ in infra and excludes submodules. This checks direct references including
 imports, types and function values, even in test code.
 Provide at least one target. List permitted source modules or items.
 Use only_from = [] to deny every source.
+See 'cratelens help public_api_forbid' for moved I/O paths and OS traits.
 
 Special targets for gateway only
   @unsafe    Unsafe declarations and blocks, including macro output.
@@ -87,7 +89,14 @@ Read paths.target on the finding. The compiler can resolve the spelling
 std::io::Error to std::io::error::Error or core::io::error::Error. If both
 module selectors miss the type, try ["**"] on a tiny example. Use the
 reported definition path and repeat the failing test.
-Recheck exact paths after compiler upgrades."#,
+Forbid, gateway and public_api_forbid also recognize the former
+std::io::error paths for the moved Error, its members and the Result
+alias when present. Check related locations for a previous compiler path.
+OS trait methods can also match the trait's public re-export in a
+parent module, even with method syntax or a generic bound. For example,
+std::os::unix::ffi::OsStrExt::as_bytes can match value.as_bytes().
+These additional paths cannot grant permissions. Recheck selectors
+and waivers after compiler upgrades."#,
     ),
     (
         "construct",
