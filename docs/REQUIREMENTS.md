@@ -194,6 +194,8 @@ The manifest policy accepts the following settings.
 
 `[limits]` is disabled by default. Select tracked files by repository-relative patterns. `warn_file_lines` gives a general warning threshold. A matching `[[limits.files]]` supplies `path`, `max_lines` and `severity = "warn" | "error"` in place of that threshold.
 
+During normal rule health checks, warn with `rule_target_absent` for each distinct active limit pattern that matches no tracked file. An include pattern is active only with a general threshold. Overrides match independently of the include list. The last matching override sets the threshold, even when earlier patterns also match. A missing literal override is a coverage gap. A policy warning cannot consume a waiver or become an error under `--strict-waivers`.
+
 Count physical lines, including blank lines. LF and CRLF each terminate one line. Count a nonempty final unterminated line. A file exactly at the threshold passes. Identify a missing or unreadable explicitly required file.
 
 ### Example policy

@@ -4,6 +4,7 @@ use crate::report::{Finding, Location, Severity};
 pub(crate) struct Observations {
     pub findings: Vec<Finding>,
     pub gaps: Vec<String>,
+    pub unmatched_limits: Vec<String>,
 }
 
 impl Observations {
