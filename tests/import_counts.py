@@ -137,10 +137,15 @@ pub mod nested {
     policy.write_text(MATCH_Z)
     source.write_text(code.replace("ROWS", "z=>z"))
     policy.write_text(reviewed(run([cli, "init"], ws)))
+    # The direct parent can be the handwritten body or a generated block.
+    statements = code.replace("=> {{", "=> {").replace("    }} }", "    } }")
     # An earlier block can disappear without moving the selected site.
     removable = code.replace("$l:ident", "$g:meta, $l:ident").replace("$({", "$(#[cfg($g)] {")
     for variant, rows, status in [
         (code, "z=>z,a=>other", 0),
+        (statements, "z=>z,a=>other", 0),
+        (statements, "z=>other,a=>z", 2),
+        (statements.replace("})+", "};)+"), "a=>z,z=>other", 2),
         (removable, "test,a=>a,all(),z=>z,all(),a=>a", 0),
         (code, "z=>other,a=>z", 2),
         (code.replace("})+", "};)+"), "a=>z,z=>other", 2),

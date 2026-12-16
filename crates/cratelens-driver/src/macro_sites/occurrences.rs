@@ -329,8 +329,9 @@ impl Expansions {
         let call = input_node(tcx, id);
         let mut anchor = None;
         let mut unmatched = false;
-        // Use only a uniquely matched set of inputs. One span can describe
-        // several active copies. AST and HIR order need not correspond.
+        // Match attributed tokens only where different copies can survive.
+        // An optional sibling in a fixed block could otherwise identify a
+        // group in one build alone and double the proposed allowance.
         for node in std::iter::once(id).chain(tcx.hir_parent_id_iter(id)) {
             let (span, expr) = match tcx.hir_node(node) {
                 hir::Node::Expr(expr) => (expr.span, expr),
@@ -341,6 +342,7 @@ impl Expansions {
                 || !span.source_callsite().source_equal(invocation)
                 || output.is_some_and(|expn| emitted_by(span, expn))
                 || !repetition.contains(span)
+                || !self.selected(tcx, span)
             {
                 continue;
             }
@@ -381,24 +383,20 @@ impl Expansions {
             }
             return None;
         }
-        // A lint can retain attributed tokens without governing whether
-        // the call exists. A missing match alone does not imply ambiguity.
-        let selected = call_chain(site)
-            .take_while(|s| s.from_expansion())
-            .any(|s| self.selected(tcx, s));
-        if unmatched && selected {
+        if unmatched {
             self.ambiguous.insert(hash.finish());
             return None;
         }
+        let selected = call_chain(site)
+            .take_while(|s| s.from_expansion())
+            .any(|s| self.selected(tcx, s));
         if let Some(expn) = output {
             self.outputs.get(&expn).hash(hash);
             if selected {
-                return self
-                    .markers
-                    .get(&expn)
-                    .copied()
-                    .flatten()
-                    .map(|w| (w, output));
+                let inner = self.markers.get(&expn).copied().flatten();
+                let outer = self.branch_input(tcx, id, site.ctxt().outer_expn());
+                return (inner.is_some() || outer.is_some())
+                    .then(|| (fingerprint(&(inner, outer)), output));
             }
             return None;
         }

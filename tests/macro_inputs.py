@@ -286,6 +286,15 @@ pub mod calls {
         verify(variant.replace("ROWS", "test=>a,not(test)=>b"), 2, dict.fromkeys(("call", "macro"), (1, 1, 0)))
     verify(shared.replace("ROWS", "any()=>a,any()=>b"), 1, dict.fromkeys(("call", "macro"), (2, 1, 1)))
 
+    # A marker also has a branch outside the expansion it identifies.
+    inner = branch.replace("    macro_rules! send", """    macro_rules! inner { ($v:expr) => { crate::infra::write($v) } }
+    macro_rules! send""").replace("BODY", "inner!($v);")
+    one = inner.replace("ROWS", "any()=>a")
+    accept(one, ["calls::inner"])
+    verify(inner.replace("ROWS", "test=>a,not(test)=>b"), 2, {"macro": (1, 1, 0)})
+    sibling = one.replace("if !$flag { inner!($v); }", "#[cfg(test)] if !$flag {} inner!($v);")
+    verify(sibling, 0, {"macro": (1, 1, 0)})
+
     # Neither sibling alone describes the shared invocation.
     siblings = """pub mod calls {
     fn mark() {}
@@ -303,6 +312,11 @@ pub mod calls {
     accept(siblings, ["calls::send"])
     verify(siblings, 0, {"macro": (1, 1, 0)})
 
+    repeated_blocks(accept, verify)
+    guarded_owners(accept, verify)
+
+
+def repeated_blocks(accept, verify):
     # Both the inner and outer positions separately look like {0, 1}
     # in each unit. The selected pairs change across the diagonal.
     blocks = """pub mod infra { pub fn send() {} pub use send as a; pub use send as z; }
@@ -323,3 +337,110 @@ pub mod calls {
     expected = {"call": (2, 2, 0), "import": (4, 4, 0)}
     verify(steady, 0, expected)
     verify(blocks.replace("ROWS", "1:z=>a,a=>z;2:a=>z,z=>a"), 2, expected)
+
+    # A removable block around the caller input can leave multiple
+    # sets of attributed tokens. A fixed guard keeps position evidence.
+    selected = """pub mod infra { pub fn send() {} pub fn other() {} pub use send as a; pub use send as z; }
+pub mod calls {
+    macro_rules! batch { ($skip:meta; $t:expr; $($l:ident=>$r:ident),+) => {{
+        $(#[cfg_attr($skip,cfg(any()))] {
+            #[cfg(test)] use crate::infra::$l as dispatch;
+            #[cfg(not(test))] use crate::infra::$r as dispatch;
+            $t;
+        })+
+    }} }
+    pub fn run() { batch!(any(); dispatch(); ROWS); }
+}
+"""
+    accept(selected.replace("ROWS", "z=>z"), ["infra::z"])
+    first = {"call": (1, 1, 0), "import": (2, 2, 0)}
+    switch = selected.replace("ROWS", "z=>other,a=>z")
+    verify(switch, 2, first)
+    verify(selected.replace("ROWS", "z=>z,a=>other"), 2, first)
+    fixed = selected.replace("cfg_attr($skip", "cfg_attr(any()")
+    verify(fixed.replace("ROWS", "z=>z,a=>other"), 0, first)
+    # Only the ordinary unit hits other. No cross-unit decision is needed.
+    accept(switch, ["infra::other"])
+
+    # A test-only input can match a token group in just one build.
+    # It cannot double the draft for calls in an unconditional block.
+    optional = """#![allow(unused)]
+pub mod infra { pub fn write() {} pub fn a() {} pub fn b() {} }
+pub mod calls {
+    macro_rules! batch { ($t:expr; $($x:ident),+) => {{ $(
+        #[cfg_attr(any(), cfg(any()))] {
+            #[cfg(test)] let _ = crate::infra::$x;
+            $t;
+        }
+    )+ }} }
+    pub fn run() { batch!(crate::infra::write(); a,b); }
+}
+"""
+    accept(optional, ["infra::write"])
+    verify(optional, 0, {"call": (2, 2, 0)})
+    spare = optional.replace("let _ = crate::infra::$x", "use crate::infra::$x as spare")
+    verify(spare, 0, {"call": (2, 2, 0)})
+    verify(optional.replace("a,b);", "a,b,a);"), 1, {"call": (3, 2, 1)})
+    four = optional.replace("#[cfg(test)] ", "").replace("a,b);", "a,b,a,b);")
+    verify(four, 1, {"call": (4, 2, 2)})
+
+    # Both builds have the same individual block positions and guards.
+    # The matching pairs can still be disjoint.
+    pairs = """pub mod calls {
+    #[derive(Default)] pub struct First;
+    #[derive(Default)] pub struct Other;
+    impl First { pub fn write(&self) {} }
+    impl Other { pub fn write(&self) {} }
+    macro_rules! cols { ($($g:meta => $t:ty),+) => {{ $(
+        let v = <$t>::default();
+        #[cfg_attr($g,cfg(any()))] v.write();
+    )+ }} }
+    macro_rules! batch { ($e:expr; $($l:ty => $r:ty),+) => {{ $({
+        #[cfg(test)] type X = $l;
+        #[cfg(not(test))] type X = $r;
+        #[cfg(test)] type Y = $r;
+        #[cfg(not(test))] type Y = $l;
+        $e;
+    })+ }} }
+    pub fn run() { batch!(cols!(any()=>X,any()=>Y); ROWS); }
+}
+"""
+    accept(pairs.replace("ROWS", "First=>First,Other=>Other"), ["calls::First::write"])
+    verify(pairs.replace("ROWS", "First=>Other,Other=>First"), 2, {"method": (2, 2, 0)})
+    verify(pairs.replace("ROWS", "First=>First,First=>First"), 1, {"method": (4, 2, 2)})
+
+
+def guarded_owners(accept, verify):
+    # Two different modules can receive an expression. Forwarding
+    # one complete function through those modules preserves its body.
+    make = """pub mod infra { pub fn write() {} }
+macro_rules! send { () => { crate::infra::write() } }
+macro_rules! make { ($t:item) => {
+    #[cfg(test)] pub mod calls { $t }
+    #[cfg(not(test))] pub mod calls { $t }
+} }
+make!(pub fn run() { send!(); });
+"""
+    accept(make, ["infra::write"])
+    verify(make, 0, {"call": (1, 1, 0)})
+    verify(make.replace("send!();", "send!(); send!();"), 1, {"call": (2, 1, 1)})
+    expr = make.replace("$t:item", "$t:expr").replace("{ $t }", "{ pub fn run() { $t; } }")
+    expr = expr.replace("pub fn run() { send!(); }", "crate::infra::write()")
+    accept("pub mod infra { pub fn write() {} } pub mod calls { pub fn run() { crate::infra::write(); } }",
+           ["infra::write"])
+    verify(expr, 1, {"call": (2, 1, 1)})
+
+    # The inner guard is common. Its two receiving invocations differ.
+    relay = """pub mod infra { pub fn write() {} }
+pub mod calls {
+    macro_rules! send { () => { crate::infra::write() } }
+    macro_rules! relay { ($e:expr) => {{ #[cfg(all())] { $e; } }} }
+    macro_rules! route { ($e:expr) => {{
+        #[cfg_attr(test,cfg(any()))] { relay!($e); }
+        #[cfg_attr(not(test),cfg(any()))] { relay!($e); }
+    }} }
+    pub fn run() { route!(send!()); }
+}
+"""
+    accept(relay.replace("route!(send!())", "relay!(send!())"), ["infra::write"])
+    verify(relay, 1, {"call": (2, 1, 1)})

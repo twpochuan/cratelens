@@ -32,9 +32,11 @@ impl Copies {
         if self.units.len() < 2 {
             return None;
         }
-        let mut guards = BTreeMap::<_, Counts>::new();
+        let mut guards = BTreeMap::<_, Counts<u64>>::new();
+        let mut total = 0;
         for copies in self.units.values() {
             let mut local = BTreeMap::<_, BTreeMap<_, usize>>::new();
+            total += copies.len();
             for copy in copies {
                 if copy.unresolved {
                     return Some("ambiguous conditional macro substitutions");
@@ -47,10 +49,35 @@ impl Copies {
                 guards.entry(kind).or_default().observe(values);
             }
         }
-        guards
-            .values()
-            .any(Counts::conflict)
-            .then_some("incompatible conditional macro evidence")
+        const CONFLICT: &str = "incompatible conditional macro evidence";
+        if guards.values().any(Counts::conflict) {
+            return Some(CONFLICT);
+        }
+        // Each copy emits at most one value per (kind, path).
+        // Equal column counts can hide a swap from (A,X), (B,Y) to
+        // (A,Y), (B,X). Compare together only inputs present on every copy.
+        let common = guards
+            .iter()
+            .filter_map(|(k, c)| (c.total == total).then_some(*k))
+            .collect::<BTreeSet<_>>();
+        let mut rows = Counts::default();
+        if common.len() >= 2 {
+            for copies in self.units.values() {
+                let mut local = BTreeMap::new();
+                for copy in copies {
+                    let mut row = copy
+                        .inputs
+                        .iter()
+                        .filter(|(k, _)| common.contains(k))
+                        .copied()
+                        .collect::<Vec<_>>();
+                    row.sort_unstable();
+                    *local.entry(row).or_default() += 1;
+                }
+                rows.observe(local);
+            }
+        }
+        rows.conflict().then_some(CONFLICT)
     }
 
     pub(crate) fn gap(&self, at: &Location) -> Option<String> {
@@ -111,14 +138,17 @@ impl CountChecks {
 }
 
 #[derive(Default)]
-struct Counts {
-    maxima: BTreeMap<u64, usize>,
+struct Counts<T> {
+    maxima: BTreeMap<T, usize>,
     largest: usize,
+    total: usize,
 }
 
-impl Counts {
-    fn observe(&mut self, values: BTreeMap<u64, usize>) {
-        self.largest = self.largest.max(values.values().sum());
+impl<T: Ord> Counts<T> {
+    fn observe(&mut self, values: BTreeMap<T, usize>) {
+        let n = values.values().sum();
+        self.total += n;
+        self.largest = self.largest.max(n);
         for (value, count) in values {
             let seen = self.maxima.entry(value).or_default();
             *seen = (*seen).max(count);
@@ -151,5 +181,37 @@ fn reconcile_repeated_witnesses_in_either_unit_order() {
             }
             assert_eq!(counts.conflict(), conflict, "{units:?}");
         }
+    }
+}
+
+#[test]
+fn compare_pairs_independently_of_input_order_and_optional_columns() {
+    let first = [(0, 0), (1, 1), (0, 0)];
+    for (next, conflict) in [
+        ([(1, 1), (0, 0), (0, 0)], false),
+        ([(0, 1), (0, 0), (1, 0)], true),
+    ] {
+        let mut copies = Copies::default();
+        for (unit, pairs) in [first, next].into_iter().enumerate() {
+            for (index, (block, guard)) in pairs.into_iter().enumerate() {
+                let mut inputs = vec![((7, 0), block), ((4, 0), guard)];
+                if unit == 0 {
+                    inputs.reverse();
+                    if index == 0 {
+                        inputs.push(((3, 1), 42));
+                    }
+                }
+                copies.observe(
+                    0,
+                    &Rc::new(Conditional {
+                        unit,
+                        inputs,
+                        unresolved: false,
+                        label: "build".into(),
+                    }),
+                );
+            }
+        }
+        assert_eq!(copies.conflict().is_some(), conflict);
     }
 }

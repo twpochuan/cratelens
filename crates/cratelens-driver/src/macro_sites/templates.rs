@@ -68,7 +68,7 @@ impl Templates {
         let hir::Node::Block(block) = parent else {
             return None;
         };
-        if block.span.ctxt() != expr.span.ctxt() || block.stmts.is_empty() {
+        if block.stmts.is_empty() {
             return None;
         }
         let template = self.at(tcx, expr.span)?;

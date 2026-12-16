@@ -234,14 +234,21 @@ pub(crate) fn template(
     // new template. Stable block positions can only disprove a match.
     let mut template = site.from_expansion().then_some(site);
     let mut blocks = Vec::new();
-    for node in std::iter::once(id)
-        .chain(tcx.hir_parent_id_iter(id))
-        .take_while(|p| p.owner == id.owner)
-    {
-        blocks.extend(sites.templates.block_position(tcx, node));
-        if template.is_none() && (!node.is_owner() || tcx.hir_span_with_body(node).from_expansion())
-        {
-            template = receiver(tcx, sites, tcx.hir_attrs(node), site);
+    // A guard on a generated module or impl can also receive a call.
+    // A caller-supplied owner keeps its own body through all such guards.
+    let owner = tcx.hir_span_with_body(id.owner.into());
+    let forwarded =
+        |node: HirId, attr| (node.is_owner() || node.owner != id.owner) && receives(attr, owner);
+    for node in std::iter::once(id).chain(tcx.hir_parent_id_iter(id)) {
+        if node.owner == id.owner {
+            blocks.extend(sites.templates.block_position(tcx, node));
+        }
+        if node.is_owner() && (template.is_some() || !owner.from_expansion()) {
+            break;
+        }
+        if template.is_none() {
+            template = receiver(tcx, sites, tcx.hir_attrs(node), site)
+                .filter(|&guard| !forwarded(node, guard));
         }
     }
     let mut conditional = Vec::new();
@@ -304,17 +311,18 @@ pub(crate) fn template(
         if attrs.is_empty() {
             continue;
         }
-        let skip = |attr: Span| {
-            output.is_some_and(|expn| emitted_by(attr, expn))
-                || (node.is_owner() && receives(attr, tcx.hir_span_with_body(node)))
-        };
+        let skip =
+            |attr: Span| output.is_some_and(|expn| emitted_by(attr, expn)) || forwarded(node, attr);
         // A caller may supply a macro invocation instead of a plain
         // expression. Keep the inner expansion and its receiving site.
         if !received
             && let Some(guard) = receiver(tcx, sites, attrs, template_span)
             && !skip(guard)
         {
-            hash_site(tcx, paths, guard, &mut hash);
+            // The same inner guard can receive its input from distinct calls.
+            for site in call_chain(guard).take_while(|s| s.from_expansion()) {
+                hash_site(tcx, paths, site, &mut hash);
+            }
             received = true;
         }
         if let Some(trace) = hir::find_attr!(attrs, CfgAttrTrace(t) => t) {
