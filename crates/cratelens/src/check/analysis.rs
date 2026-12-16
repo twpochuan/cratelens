@@ -87,9 +87,11 @@ pub(super) fn analyze(
         no_default_features: s.no_default_features,
     });
     let raw = &mut state.raw;
+    let mut unmatched_limits = Vec::new();
     if let Some(p) = policy.as_ref() {
         let observed =
             policy_checks::inspect(root, s, &tc.host, p.manifest.as_ref(), p.limits.as_ref());
+        unmatched_limits = observed.unmatched_limits;
         raw.extend(observed.findings);
         r.coverage
             .gaps
@@ -180,7 +182,7 @@ pub(super) fn analyze(
                 // of a reference for usage and rule health.
                 state.usage_ready = r.coverage.gaps.is_empty() && r.configuration_errors.is_empty();
                 if state.usage_ready {
-                    raw.extend(p.health(&scan.refs));
+                    raw.extend(p.health(&scan.refs, &unmatched_limits));
                 }
                 r.coverage
                     .gaps

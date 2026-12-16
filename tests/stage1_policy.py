@@ -9,6 +9,7 @@ import tempfile
 import tomllib
 
 import import_counts
+import limit_patterns
 import macro_controls
 import macro_occurrences
 from review_waivers import reviewed, verify as verify_waivers
@@ -194,6 +195,7 @@ def file_limits(top):
     (ws / "cratelens.toml").write_text((ws / "cratelens.toml").read_text() +
             '\n[[limits.files]]\npath="absent.rs"\nmax_lines=1\nseverity="error"\n')
     assert "absent.rs" in check(ws, 2)
+    limit_patterns.verify(ws, CLI, run)
 
 
 def waiver_counts(top):

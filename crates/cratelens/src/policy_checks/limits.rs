@@ -82,49 +82,43 @@ fn inventory(root: &Path, policy: &LimitsPolicy, out: &mut Observations) -> Resu
         let path = std::str::from_utf8(raw).map_err(|_| "tracked file path is not UTF-8")?;
         tracked.insert(path);
     }
-    let patterns: Vec<_> = policy
-        .include
-        .iter()
-        .map(|p| pattern(p))
-        .collect::<Result<_, _>>()?;
-    let overrides: Vec<_> = policy
-        .files
-        .iter()
-        .map(|f| Ok((pattern(&f.path)?, f)))
-        .collect::<Result<_, String>>()?;
-    let options = MatchOptions {
-        case_sensitive: true,
-        require_literal_separator: true,
-        require_literal_leading_dot: false,
-    };
+    let mut rules = Vec::new();
+    if let Some(max) = policy.warn_file_lines {
+        for path in &policy.include {
+            rules.push((pattern(path)?, (max, Severity::Warning)));
+        }
+    }
     for file in &policy.files {
         if !file.path.contains(['*', '?', '[']) && !tracked.contains(file.path.as_str()) {
             out.missing(format!(
                 "required tracked file {} is absent from Git",
                 file.path
             ));
+            continue;
         }
+        let severity = match file.severity {
+            Level::Warn => Severity::Warning,
+            Level::Error => Severity::Error,
+        };
+        rules.push((pattern(&file.path)?, (file.max_lines, severity)));
     }
+    let mut unmatched: BTreeSet<_> = rules.iter().map(|(p, _)| p.as_str()).collect();
+    let options = MatchOptions {
+        case_sensitive: true,
+        require_literal_separator: true,
+        require_literal_leading_dot: false,
+    };
     for file in tracked {
-        let matched = overrides
-            .iter()
-            .rev()
-            .find(|(p, _)| p.matches_with(file, options));
-        let (max, severity) = match matched {
-            Some((_, f)) => (
-                f.max_lines,
-                match f.severity {
-                    Level::Warn => Severity::Warning,
-                    Level::Error => Severity::Error,
-                },
-            ),
-            None if patterns.iter().any(|p| p.matches_with(file, options)) => {
-                let Some(n) = policy.warn_file_lines else {
-                    continue;
-                };
-                (n, Severity::Warning)
+        // Every match establishes coverage. Only the last one sets the limit.
+        let mut selected = None;
+        for (pattern, limit) in &rules {
+            if pattern.matches_with(file, options) {
+                unmatched.remove(pattern.as_str());
+                selected = Some(*limit);
             }
-            None => continue,
+        }
+        let Some((max, severity)) = selected else {
+            continue;
         };
         let path = repo.join(file);
         match crate::workspace_paths::canonical(&path).and_then(|p| {
@@ -159,6 +153,7 @@ fn inventory(root: &Path, policy: &LimitsPolicy, out: &mut Observations) -> Resu
             Err(e) => out.missing(format!("cannot read tracked file {file}: {e}")),
         }
     }
+    out.unmatched_limits = unmatched.into_iter().map(str::to_owned).collect();
     Ok(())
 }
 

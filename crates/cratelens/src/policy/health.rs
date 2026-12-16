@@ -86,7 +86,7 @@ impl Health {
 }
 
 impl Policy {
-    pub(crate) fn health(&self, refs: &[Reference]) -> Vec<Finding> {
+    pub(crate) fn health(&self, refs: &[Reference], unmatched_limits: &[String]) -> Vec<Finding> {
         let inventory = Inventory::new(self, refs);
         let mut health = Health::default();
         let universal = |patterns: &[String]| patterns.iter().any(|p| p == "**");
@@ -109,6 +109,14 @@ impl Policy {
             .is_some_and(|limits| !limits.has_thresholds())
         {
             health.vacuous("limits.file_lines");
+        }
+        for path in unmatched_limits {
+            health.warnings.insert(warning(
+                "limits.file_lines",
+                "rule_target_absent",
+                path,
+                "No tracked file matches this limit. Check the pattern from the Git root.",
+            ));
         }
         for r in &self.unreferenced {
             symbol(&mut health, &r.id, &r.from, true);

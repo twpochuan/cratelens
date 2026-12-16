@@ -275,12 +275,12 @@ max_lines = 150
 severity = "error"
 ```
 
-Use case-sensitive Git-root-relative globs with / separators. Only tracked
-files count. The default include is shown. General warnings need an explicit
-threshold. The last matching override wins even outside include. Each
-override needs a unique path, max_lines and severity ("warn" or "error").
-A missing literal file causes INCOMPLETE. Blank lines count. Exactly at
-the limit passes."#,
+Use case-sensitive / globs from the Git root. Only tracked files count.
+The default include above needs warn_file_lines. Overrides work independently.
+Each needs a unique path, max_lines and severity ("warn" or "error"). The last
+match wins. A missing literal override causes INCOMPLETE. Other active patterns
+with no match warn. This warning cannot be waived. Check paths with git ls-files.
+Blank lines count. A file at the limit passes."#,
     ),
     (
         "scenarios",
