@@ -111,7 +111,13 @@ pub(crate) struct Parent {
 type DefaultInstance = ((String, u32), Option<u128>);
 
 // A provided body needs an actual implementation that did not override it.
-type ProvidedMethod = ((String, u32), bool);
+#[derive(Serialize, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct ProvidedMethod {
+    method: (String, u32),
+    access: (String, u32),
+    receiver: Option<DefaultInstance>,
+    proven: bool,
+}
 
 fn implementations(
     tcx: TyCtxt<'_>,
@@ -124,27 +130,44 @@ fn implementations(
         if !member(child) || !tcx.visibility(child).is_public() {
             continue;
         }
-        let methods: Vec<_> = tcx
-            .provided_trait_methods(child)
-            .map(|m| m.def_id)
-            .collect();
         for &id in impls {
             if tcx.impl_polarity(id) != ty::ImplPolarity::Positive {
                 continue;
-            }
-            if !methods.is_empty() {
-                let overrides = tcx.impl_item_implementor_ids(id);
-                let public = tcx.effective_visibilities(()).is_exported(id);
-                for &method in &methods {
-                    if !overrides.contains_key(&method) {
-                        provided.push((symbol(tcx, method), public));
-                    }
-                }
             }
             let tr = tcx
                 .impl_trait_ref(id)
                 .instantiate_identity()
                 .skip_norm_wip();
+            // The same entry must expose the receiver and the trait used for access.
+            // A visible child can select a default on an unnamed parent trait.
+            let mut inherit = |implementation: DefId, proven| {
+                let owner = tcx.impl_trait_id(implementation);
+                let mut methods = tcx.provided_trait_methods(owner).peekable();
+                if methods.peek().is_none() {
+                    return;
+                }
+                let overrides = tcx.impl_item_implementor_ids(implementation);
+                let ty = tr.self_ty().peel_refs();
+                let receiver = match ty.ty_adt_def() {
+                    Some(adt) if member(adt.did()) => {
+                        Some((symbol(tcx, adt.did()), receivers::instance(tcx, ty)))
+                    }
+                    // Exported implementations on primitives have no local type node.
+                    _ => tcx
+                        .effective_visibilities(())
+                        .is_exported(id)
+                        .then(|| (symbol(tcx, child), None)),
+                };
+                for method in methods.filter(|m| !overrides.contains_key(&m.def_id)) {
+                    provided.push(ProvidedMethod {
+                        method: symbol(tcx, method.def_id),
+                        access: symbol(tcx, child),
+                        receiver: receiver.clone(),
+                        proven,
+                    });
+                }
+            };
+            inherit(id.to_def_id(), true);
             receivers::defaults(tcx, tr, |param, instance| {
                 defaults.push((symbol(tcx, param), instance))
             });
@@ -160,6 +183,7 @@ fn implementations(
                     if let Ok(Some(ImplSource::UserDefined(data))) =
                         SelectionContext::new(&cx).select(&goal)
                     {
+                        inherit(data.impl_def_id, true);
                         parents.insert((child, data.impl_def_id), true);
                         return;
                     }
@@ -173,6 +197,9 @@ fn implementations(
                         if DeepRejectCtxt::relate_infer_infer(tcx)
                             .args_may_unify(bound.args, tr.args)
                         {
+                            if tcx.impl_polarity(candidate) == ty::ImplPolarity::Positive {
+                                inherit(candidate, false);
+                            }
                             parents.entry((child, candidate)).or_insert(false);
                         }
                     }

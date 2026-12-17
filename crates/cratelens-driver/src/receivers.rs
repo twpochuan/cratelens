@@ -113,15 +113,22 @@ fn output<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, clause: ty::Clause<'tcx>) -> Op
 pub(crate) fn returned<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: Ty<'tcx>,
-    mut projections: HashMap<Ty<'tcx>, Option<Ty<'tcx>>>,
+    projections: HashMap<Ty<'tcx>, Option<Ty<'tcx>>>,
 ) -> HashMap<DefId, &'static str> {
     let mut receivers = HashMap::new();
-    let mut pending = vec![ty];
+    let mut pending = vec![(ty, true)];
     let mut outputs = HashSet::new();
-    while let Some(ty) = pending.pop() {
-        let mut parts = ty.walk();
+    while let Some((root, delivered)) = pending.pop() {
+        // Type arguments can suggest a route but do not prove the container
+        // delivers its contents. A direct return or field is stronger evidence.
+        let head = root.peel_refs();
+        if delivered && let Some(adt) = head.ty_adt_def() {
+            receivers.insert(adt.did(), "concrete");
+        }
+        let mut parts = root.walk();
         while let Some(arg) = parts.next() {
             let Some(ty) = arg.as_type() else { continue };
+            let direct = delivered && ty == head;
             let mut visit = |clause: ty::Clause<'tcx>| {
                 if let Some(bound) = clause.as_trait_clause()
                     && bound.polarity() == ty::ClausePolarity::Positive
@@ -133,10 +140,10 @@ pub(crate) fn returned<'tcx>(
                         receivers.insert(bound.def_id(), "opaque");
                     }
                 } else if let Some(value) = output(tcx, ty, clause)
-                    && outputs.insert(value)
+                    && outputs.insert((value, direct))
                 {
                     // A supertrait can return Self, for example Iterator<Item = Self>.
-                    pending.push(value);
+                    pending.push((value, direct));
                 }
             };
             match ty.kind() {
@@ -148,14 +155,16 @@ pub(crate) fn returned<'tcx>(
                         .filter_only_self()
                         .for_each(visit);
                 }
-                ty::FnPtr(sig, _) => pending.push(sig.output().skip_binder()),
+                ty::FnPtr(sig, _) => pending.push((sig.output().skip_binder(), direct)),
                 ty::Alias(.., alias) => match alias.kind {
                     ty::AliasTyKind::Projection { def_id }
                         if !tcx.is_impl_trait_in_trait(def_id) =>
                     {
                         let key = projection_key(tcx, ty);
-                        if let Some(Some(value)) = projections.remove(&key) {
-                            pending.push(value);
+                        if let Some(&Some(value)) = projections.get(&key)
+                            && outputs.insert((value, direct))
+                        {
+                            pending.push((value, direct));
                         }
                     }
                     ty::AliasTyKind::Opaque { def_id } | ty::AliasTyKind::Projection { def_id } => {
@@ -169,7 +178,10 @@ pub(crate) fn returned<'tcx>(
                     }
                     _ => {}
                 },
-                ty::Adt(adt, _) if !adt.is_phantom_data() => continue,
+                ty::Adt(adt, _) if !adt.is_phantom_data() => {
+                    receivers.entry(adt.did()).or_insert("contained");
+                    continue;
+                }
                 ty::Tuple(_) | ty::Ref(..) | ty::Array(..) | ty::Slice(..) => continue,
                 _ => {}
             }

@@ -1,5 +1,5 @@
 //! Public signatures and exports are reachable without following function bodies.
-use crate::judge::{Reference, ReturnedReceiver};
+use crate::judge::{ProvidedMethod, Reference, ReturnedReceiver};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -29,7 +29,8 @@ type Links<'a> = BTreeMap<Node<'a>, Vec<(Node<'a>, &'a Reference, Option<u128>)>
 struct Factories<'a> {
     methods: BTreeMap<Node<'a>, BTreeSet<(Node<'a>, bool)>>,
     // A default has a declaration in the trait unit and zero or more providers.
-    providers: BTreeMap<Node<'a>, Vec<(&'a str, bool)>>,
+    providers: BTreeMap<Node<'a>, BTreeSet<&'a str>>,
+    bodies: BTreeMap<Node<'a>, Vec<(&'a str, &'a ProvidedMethod)>>,
 }
 
 // A public receiver alone does not make a private path to a trait
@@ -90,9 +91,17 @@ fn traverse<'a>(
         if let Some(d) = &r.usage {
             let root = (r.target_unit.as_str(), r.target_index);
             linked.insert(root.0, &d.linked);
-            for ((unit, index), public) in &d.provided_methods {
-                if let Some(providers) = factories.providers.get_mut(&(unit, *index)) {
-                    providers.push((root.0, *public));
+            for body in &d.provided_methods {
+                let method = (body.method.0.as_str(), body.method.1);
+                if let Some(providers) = factories.providers.get_mut(&method) {
+                    providers.insert(root.0);
+                    if let Some(((unit, index), _)) = &body.receiver {
+                        factories
+                            .bodies
+                            .entry((unit, *index))
+                            .or_default()
+                            .push((root.0, body));
+                    }
                 }
             }
             for ((unit, index), ty) in &d.defaults {
@@ -173,17 +182,6 @@ fn traverse<'a>(
 
     let names = named(&links, &seeds);
     let mut exposed = BTreeMap::new();
-    for (&tr, methods) in &factories.methods {
-        for &(method, _) in methods {
-            if let Some(providers) = factories.providers.get(&method)
-                && providers
-                    .iter()
-                    .any(|&(unit, public)| public && names.contains(&(unit, tr)))
-            {
-                exposed.insert(method, Route::default());
-            }
-        }
-    }
     let mut seen = BTreeSet::new();
     let mut pending: VecDeque<_> = seeds
         .into_iter()
@@ -215,13 +213,14 @@ fn traverse<'a>(
             }
             // Only the constructor check needs these possible implementations.
             // They do not expose a receiver or its other members.
-            if let Some(receiver) = r.returned_receiver
+            if let Some(receiver @ (ReturnedReceiver::Opaque | ReturnedReceiver::Dyn)) =
+                r.returned_receiver
                 && let Some(methods) = factories.methods.get(&target)
             {
                 for &(method, requires_sized_self) in methods {
                     if (receiver == ReturnedReceiver::Opaque || !requires_sized_self)
                         && match factories.providers.get(&method) {
-                            Some(providers) => providers.iter().any(|&(unit, _)| loaded(unit)),
+                            Some(providers) => providers.iter().any(|unit| loaded(unit)),
                             None => loaded(method.0),
                         }
                     {
@@ -297,6 +296,33 @@ fn traverse<'a>(
             } else {
                 Access::Named
             };
+            // A single entry must supply both the receiver and the access trait.
+            // An argument in a signature alone supplies neither.
+            if let Some(bodies) = factories.bodies.get(&target) {
+                let named = names.contains(&(root, target));
+                let delivered = r.returned_receiver == Some(ReturnedReceiver::Concrete);
+                if named || delivered || r.returned_receiver == Some(ReturnedReceiver::Contained) {
+                    for &(provider, body) in bodies {
+                        let tr = (body.access.0.as_str(), body.access.1);
+                        let expected = body.receiver.as_ref().and_then(|r| r.1);
+                        if !loaded(provider)
+                            || !names.contains(&(root, tr))
+                            || expected
+                                .zip(r.api_instances.as_ref())
+                                .is_some_and(|(expected, actual)| !actual.contains(&expected))
+                        {
+                            continue;
+                        }
+                        let method = (body.method.0.as_str(), body.method.1);
+                        let entry = exposed.entry(method).or_insert(Route {
+                            entry: None,
+                            uncertain: true,
+                        });
+                        entry.uncertain &=
+                            !body.proven || next_route.uncertain || !(named || delivered);
+                    }
+                }
+            }
             if let Some(instances) = &r.api_instances {
                 pending.extend(
                     instances

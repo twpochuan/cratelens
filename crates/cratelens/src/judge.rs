@@ -26,7 +26,7 @@ pub(crate) struct Declaration {
     #[serde(default)]
     pub defaults: Vec<((String, u32), Option<u128>)>,
     #[serde(default)]
-    pub provided_methods: Vec<((String, u32), bool)>,
+    pub provided_methods: Vec<ProvidedMethod>,
     #[serde(default)]
     pub inferred_in: Option<u32>,
     #[serde(default)]
@@ -37,6 +37,14 @@ pub(crate) struct Declaration {
     pub owner_type: Option<(String, u32)>,
     pub roots: Vec<String>,
     pub trait_member: Option<(String, u32)>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct ProvidedMethod {
+    pub method: (String, u32),
+    pub access: (String, u32),
+    pub receiver: Option<((String, u32), Option<u128>)>,
+    pub proven: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
@@ -53,6 +61,8 @@ pub(crate) struct FactoryTrait {
 pub(crate) enum ReturnedReceiver {
     Dyn,
     Opaque,
+    Concrete,
+    Contained,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]

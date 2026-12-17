@@ -125,8 +125,8 @@ construction and macro or derive output count. Raw memory is out of scope.
 Omit allowed_traits for any trait, use [] for none or list paths such as
 ["core::convert::From"]. Check impl Trait, dyn Trait, fn pointer results and
 inherited or direct Fn, Future and Iterator outputs. Each default construction
-site counts once if an exposed impl inherits it. Uncertainty, even across generic
-arguments, means INCOMPLETE and no draft. An only_from violation still stands."#,
+site counts once if an exposed impl inherits it. If allowed_traits depends on an
+uncertain impl, expect INCOMPLETE and no draft. An only_from violation still stands."#,
     ),
     (
         "layers",
