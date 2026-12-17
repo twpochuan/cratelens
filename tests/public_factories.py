@@ -96,6 +96,17 @@ pub fn view() -> impl Factory { Maker }
         assert not report["findings"] and not report["coverage"]["gaps"], report
         config.write_text(original)
 
+    # Self is str in the first impl and &str in the second. Only the latter is Sized.
+    peer.write_text(provided + "impl Factory for str {}")
+    source.write_text("pub use dep::Factory;")
+    consume(caller, 'let _ = Factory::make("value");', b"E0277")
+    assert not check(ws, 0)["waiver_counts"]
+    draft = subprocess.check_output([cli, "init"], cwd=ws)
+    assert b"# [[waivers]]" not in draft, draft
+    peer.write_text(provided + "impl Factory for str {} impl Factory for &str {}")
+    inherited("pub use dep::Factory;", 'let _ = Factory::make(&"value");')
+    peer.write_text(provided)
+
     child = """pub struct Maker;
 impl dep::Factory for Maker {}
 pub trait Service: dep::Factory {}
@@ -116,6 +127,10 @@ pub trait Service: dep::Factory {}
     concrete = """pub use dep::Factory;
 mod hidden { pub struct Maker; impl dep::Factory for Maker {} }
 """
+    inherited(concrete + "pub type Alias = hidden::Maker;", "let _ = Alias {}.make();")
+    source.write_text(concrete + "type Alias = hidden::Maker; pub type Input = fn(hidden::Maker);")
+    consume(caller, "let _ = demo::Alias {}.make();", b"E0603")
+    check(ws, 0)
     inherited(concrete + "pub fn view()->hidden::Maker { hidden::Maker }", "let _ = view().make();")
     inherited(concrete + """pub struct Bundle { pub item: hidden::Maker }
 pub fn view()->Bundle { Bundle { item: hidden::Maker } }""", "let _ = view().item.make();")

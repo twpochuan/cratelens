@@ -159,6 +159,11 @@ fn implementations(
                         .then(|| (symbol(tcx, child), None)),
                 };
                 for method in methods.filter(|m| !overrides.contains_key(&m.def_id)) {
+                    if tcx.generics_require_sized_self(method.def_id)
+                        && tcx.impl_self_is_guaranteed_unsized(id.to_def_id())
+                    {
+                        continue;
+                    }
                     provided.push(ProvidedMethod {
                         method: symbol(tcx, method.def_id),
                         access: symbol(tcx, child),
