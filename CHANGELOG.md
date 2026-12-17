@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.0
+
+- ` fix: preserve macro and cycle counts across compilation units (#18) ` (`e75b764f4215`)
+- ` fix: make build scope and incomplete comparisons explicit (#19) ` (`c33e73c694df`)
+- ` fix: port the compiler driver to Rust 1.100.1 and preserve resolved imports (#21) ` (`1eb3cc1c3867`)
+- ` fix: reject contradictory scenario and waiver evidence in report comparisons (#22) ` (`0be980670f37`)
+- ` fix: show actionable analysis compiler diagnostics and preserve historical failures (#23) ` (`fd28d496812c`)
+- ` fix: keep proposed waivers inactive until reviewed (#24) ` (`92b405225e48`)
+- ` fix: show the policy and scope behind each verdict (#25) ` (`4b3dd57e5446`)
+- ` fix: reject incomplete reports and preserve failed delivery diagnostics (#26) ` (`fc3a214b3c95`)
+- ` fix: run each native self-check once and verify its controls (#27) ` (`92c22e911582`)
+- ` fix!: bind Rust waivers and reachability to the reviewed declarations (#28) ` (`f1671ee17d19`)
+- ` fix: preserve standard library deny matches across compiler upgrades (#29) ` (`143f0a9fca72`)
+- ` fix: qualify Rust 1.100.1 as the single analysis compiler (#30) ` (`7b378eb7557a`)
+- ` fix: prevent older Cargo from creating workspace lockfiles (#31) ` (`2fa7d9f5d4f7`)
+- ` fix: isolate conditional macro counts and reject unproven allowances (#32) ` (`376ad24d9e82`)
+- ` fix: diagnose compiler mismatches and isolate bootstrap-dependent cache entries (#34) ` (`20eeb11ceafd`)
+- ` fix: follow exposed workspace declarations and selected implementations (#35) ` (`4c56ec773c5f`)
+- ` fix: warn when active file limits match no tracked files (#36) ` (`83b411d5718a`)
+- ` fix: keep comparison keys copyable and document required review of 0.1.x Rust waivers (#37) ` (`8801d5ad888e`)
+- ` fix: check factories returned through opaque types and explain the 0.2 upgrade (#38) ` (`e9ea7874e4d9`)
+
 ## 0.1.3
 
 - ` fix: guide first-time CLI users through checks and recovery ` (`8764ec97939b`)
