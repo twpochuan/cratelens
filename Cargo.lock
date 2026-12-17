@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "cratelens"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "glob",
  "serde",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "cratelens-driver"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
