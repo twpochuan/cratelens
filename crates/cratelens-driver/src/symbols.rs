@@ -1,6 +1,7 @@
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::ty::TyCtxt;
+use serde::Serialize;
 
 pub(crate) fn definition_path(tcx: TyCtxt<'_>, id: DefId) -> String {
     format!(
@@ -95,6 +96,70 @@ pub(crate) fn api_kind(tcx: TyCtxt<'_>, definition: LocalDefId) -> Option<&'stat
                     || parent.is_some_and(|p| tcx.def_kind(p) == DefKind::Trait)))
     };
     exposed.then_some(if hidden { "api_hidden" } else { "api" })
+}
+
+pub(crate) fn symbol(tcx: TyCtxt<'_>, owner: DefId) -> (String, u32) {
+    (
+        format!("{:?}", tcx.stable_crate_id(owner.krate)),
+        owner.index.as_u32(),
+    )
+}
+
+#[derive(Serialize, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct FactoryTrait {
+    path: String,
+    // Only indirect access needs a method in this unit and its owning trait.
+    indirect_method: Option<u32>,
+    receiver_trait: Option<(String, u32)>,
+    requires_sized_self: bool,
+    default_body: bool,
+}
+
+// The implementation belongs to the parent trait. A visible subtrait
+// can make it callable, but does not change which trait must be allowed.
+pub(crate) fn construct_trait(tcx: TyCtxt<'_>, mut definition: DefId) -> Option<FactoryTrait> {
+    while tcx.def_kind(definition) != DefKind::Mod {
+        if let Some(implementation) = tcx.impl_of_assoc(definition)
+            && tcx.impl_is_of_trait(implementation)
+        {
+            let exposed = api_kind(tcx, definition.as_local()?).is_some();
+            let id = tcx.impl_trait_id(implementation);
+            if !exposed && !tcx.visibility(id).is_public() {
+                return None;
+            }
+            let indirect_method = (!exposed
+                || id
+                    .as_local()
+                    .is_some_and(|local| !tcx.effective_visibilities(()).is_exported(local)))
+            .then_some(definition.index.as_u32());
+            let requires_sized_self = indirect_method.is_some()
+                && tcx
+                    .opt_associated_item(definition)
+                    .and_then(|item| item.trait_item_def_id())
+                    .is_some_and(|item| tcx.generics_require_sized_self(item));
+            return Some(FactoryTrait {
+                path: definition_path(tcx, id),
+                indirect_method,
+                receiver_trait: indirect_method.map(|_| symbol(tcx, id)),
+                requires_sized_self,
+                default_body: false,
+            });
+        }
+        if tcx.def_kind(definition) == DefKind::AssocFn
+            && let Some(id) = tcx.trait_of_assoc(definition)
+            && tcx.visibility(id).is_public()
+        {
+            return Some(FactoryTrait {
+                path: definition_path(tcx, id),
+                indirect_method: Some(definition.index.as_u32()),
+                receiver_trait: Some(symbol(tcx, id)),
+                requires_sized_self: tcx.generics_require_sized_self(definition),
+                default_body: true,
+            });
+        }
+        definition = tcx.opt_parent(definition)?;
+    }
+    None
 }
 
 // Add the actual paths used by selectors. Keep a historical deny path

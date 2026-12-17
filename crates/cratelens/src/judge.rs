@@ -26,6 +26,8 @@ pub(crate) struct Declaration {
     #[serde(default)]
     pub defaults: Vec<((String, u32), Option<u128>)>,
     #[serde(default)]
+    pub provided_methods: Vec<((String, u32), bool)>,
+    #[serde(default)]
     pub inferred_in: Option<u32>,
     #[serde(default)]
     pub linked: Vec<String>,
@@ -43,6 +45,7 @@ pub(crate) struct FactoryTrait {
     pub indirect_method: Option<u32>,
     pub receiver_trait: Option<(String, u32)>,
     pub requires_sized_self: bool,
+    pub default_body: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]

@@ -24,7 +24,13 @@ pub(super) fn owner(r: &Reference) -> Node<'_> {
 
 // A receiver edge can require a specific generic instantiation.
 type Links<'a> = BTreeMap<Node<'a>, Vec<(Node<'a>, &'a Reference, Option<u128>)>>;
-type Factories<'a> = BTreeMap<Node<'a>, Vec<(Node<'a>, bool)>>;
+
+#[derive(Default)]
+struct Factories<'a> {
+    methods: BTreeMap<Node<'a>, BTreeSet<(Node<'a>, bool)>>,
+    // A default has a declaration in the trait unit and zero or more providers.
+    providers: BTreeMap<Node<'a>, Vec<(&'a str, bool)>>,
+}
 
 // A public receiver alone does not make a private path to a trait
 // usable. Include anonymous imports that enable method lookup.
@@ -63,14 +69,14 @@ pub(crate) fn exposed<'a>(
     seeds: impl Iterator<Item = Node<'a>>,
     include_hidden: bool,
 ) -> BTreeMap<Node<'a>, Route<'a>> {
-    traverse(refs, seeds, include_hidden, &BTreeMap::new())
+    traverse(refs, seeds, include_hidden, Factories::default())
 }
 
 fn traverse<'a>(
     refs: impl Iterator<Item = &'a Reference> + Clone,
     seeds: impl Iterator<Item = Node<'a>>,
     include_hidden: bool,
-    factories: &Factories<'a>,
+    mut factories: Factories<'a>,
 ) -> BTreeMap<Node<'a>, Route<'a>> {
     let mut links = Links::new();
     let seeds: Vec<_> = seeds.collect();
@@ -84,6 +90,11 @@ fn traverse<'a>(
         if let Some(d) = &r.usage {
             let root = (r.target_unit.as_str(), r.target_index);
             linked.insert(root.0, &d.linked);
+            for ((unit, index), public) in &d.provided_methods {
+                if let Some(providers) = factories.providers.get_mut(&(unit, *index)) {
+                    providers.push((root.0, *public));
+                }
+            }
             for ((unit, index), ty) in &d.defaults {
                 defaults
                     .entry((unit.as_str(), *index))
@@ -162,6 +173,17 @@ fn traverse<'a>(
 
     let names = named(&links, &seeds);
     let mut exposed = BTreeMap::new();
+    for (&tr, methods) in &factories.methods {
+        for &(method, _) in methods {
+            if let Some(providers) = factories.providers.get(&method)
+                && providers
+                    .iter()
+                    .any(|&(unit, public)| public && names.contains(&(unit, tr)))
+            {
+                exposed.insert(method, Route::default());
+            }
+        }
+    }
     let mut seen = BTreeSet::new();
     let mut pending: VecDeque<_> = seeds
         .into_iter()
@@ -171,9 +193,12 @@ fn traverse<'a>(
         if !seen.insert((node, instance, root, access, route.uncertain)) {
             continue;
         }
-        let best = exposed.entry(node).or_insert(route);
-        if best.uncertain {
-            *best = route;
+        // A public trait declaration alone does not select its default body.
+        if !factories.providers.contains_key(&node) {
+            let best = exposed.entry(node).or_insert(route);
+            if best.uncertain {
+                *best = route;
+            }
         }
         let Some(edges) = links.get(&node) else {
             continue;
@@ -191,11 +216,14 @@ fn traverse<'a>(
             // Only the constructor check needs these possible implementations.
             // They do not expose a receiver or its other members.
             if let Some(receiver) = r.returned_receiver
-                && let Some(methods) = factories.get(&target)
+                && let Some(methods) = factories.methods.get(&target)
             {
                 for &(method, requires_sized_self) in methods {
                     if (receiver == ReturnedReceiver::Opaque || !requires_sized_self)
-                        && loaded(method.0)
+                        && match factories.providers.get(&method) {
+                            Some(providers) => providers.iter().any(|&(unit, _)| loaded(unit)),
+                            None => loaded(method.0),
+                        }
                     {
                         exposed.entry(method).or_insert(Route {
                             entry: None,
@@ -290,16 +318,21 @@ pub(super) fn constructors(refs: &[Reference]) -> BTreeMap<Node<'_>, Route<'_>> 
         .iter()
         .filter(|r| r.kind == "module" && !r.target.contains("::"))
         .map(|r| (r.target_unit.as_str(), r.target_index));
-    let mut factories = BTreeMap::new();
+    let mut factories = Factories::default();
     for r in refs {
         if let Some(f) = &r.impl_trait
             && let (Some(method), Some((unit, tr))) = (f.indirect_method, &f.receiver_trait)
         {
+            let method = (r.unit.as_str(), method);
+            if f.default_body {
+                factories.providers.entry(method).or_default();
+            }
             factories
+                .methods
                 .entry((unit.as_str(), *tr))
-                .or_insert_with(Vec::new)
-                .push(((r.unit.as_str(), method), f.requires_sized_self));
+                .or_default()
+                .insert((method, f.requires_sized_self));
         }
     }
-    traverse(refs.iter(), seeds, true, &factories)
+    traverse(refs.iter(), seeds, true, factories)
 }

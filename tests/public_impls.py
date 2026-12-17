@@ -247,46 +247,6 @@ pub fn hidden() -> impl Sized { peer::Blocked }
         ("demo::" + name, "peer::Blocked") for name in ("callback", "early", "fixed", "late", "object")], hits
 
 
-def factories(ws, caller, peer, source, cli, check):
-    config = ws / "cratelens.toml"
-    policy = """version=1
-[[rules.construct]]
-id="record"
-type="dep::Ticket"
-only_from=["demo::inside"]
-allowed_traits=[]
-"""
-    config.write_text(policy)
-    peer.write_text("""pub struct Ticket { pub value:u8 }
-pub trait Factory { fn make(&self)->Ticket; }
-pub trait Service: Factory {}
-""")
-    # The bridge cannot load the private implementation in demo.
-    (ws / "bridge/src/lib.rs").write_text("pub fn get()->Box<dyn dep::Factory> { loop {} }")
-    code = """struct Maker;
-mod inside {
-    impl dep::Factory for crate::Maker {
-        fn make(&self) -> dep::Ticket { dep::Ticket { value:42 } }
-    }
-    impl dep::Service for crate::Maker {}
-}
-"""
-    view = "pub fn view() -> Box<dyn dep::Service> { Box::new(Maker) }"
-    source.write_text(code + view.replace("pub fn", "fn"))
-    consume(caller, "let _ = demo::view().make();", b"E0603")
-    check(ws, 0)
-    for name in ("Factory", "Service"):
-        source.write_text(code + view.replace("Service", name))
-        consume(caller, "let _ = view().make().value;")
-        report = check(ws, 2)
-        gap, = report["coverage"]["gaps"]
-        assert "record:" in gap["detail"] and "dep::Factory" in gap["detail"] and not report["findings"], report
-    draft = subprocess.run([cli, "init"], cwd=ws, capture_output=True)
-    assert draft.returncode == 2 and not draft.stdout, draft
-    config.write_text(policy.replace("[]", '["dep::Factory"]'))
-    check(ws, 0)
-
-
 def constructors(ws, cli, check):
     lib = library(ws, "demo")
     caller = library(ws, "client", '[dependencies]\ndemo={path="../demo"}\n')
@@ -337,11 +297,15 @@ mod inside {
     opaque_call = "use inside::Factory; let _: Record = view().make();"
     sized_method = "make(&self) -> crate::Record where Self:Sized;"
 
-    def uncertain(*, verify_init=False):
-        report = check(root, 2)
+    def check_gap(report):
         gap, = report["coverage"]["gaps"]
         assert gap["code"] == "driver_io_error" and "record:" in gap["detail"], gap
-        assert "demo::inside::Factory" in gap["detail"] and not report["findings"], report
+        assert "demo::inside::Factory" in gap["detail"], gap
+
+    def uncertain(*, verify_init=False):
+        report = check(root, 2)
+        check_gap(report)
+        assert not report["findings"], report
         if verify_init:
             draft = subprocess.run([cli, "init"], cwd=root, capture_output=True)
             assert draft.returncode == 2 and not draft.stdout, draft
@@ -366,7 +330,9 @@ mod inside {
     lib.write_text(opaque)
     config.write_text(policy + '[[rules.public_api_forbid]]\nid="api"\ncrate="demo"\n'
                       'forbid_types=["demo::inside::Factory"]\ninclude_doc_hidden=true\n')
-    hit, = check(root, 2)["findings"]
+    report = check(root, 2)
+    check_gap(report)
+    hit, = report["findings"]
     assert hit["rule"] == "api" and hit["paths"]["source"] == "demo::view", hit
     config.write_text(policy)
     bundle = maker + """
@@ -397,10 +363,44 @@ pub fn view() -> Bundle { Bundle { factory: Box::new(Maker) } }
         lib.write_text(maker + "pub fn view() -> " + result)
         consume(caller, f"let _: Record = {path}.make();")
         uncertain(verify_init=True)
-    lib.write_text(maker + projection +
-                   "pub fn callback() -> fn(<() as Holder>::Obj) { |_| {} }"
-                   "pub fn closure() -> impl Fn(Box<dyn inside::Factory>) { |_| {} }")
-    consume(caller, "let _ = (callback(), closure());")
+    # A supertrait can specify the output even when view does not spell it.
+    for source, path in [
+        ("""
+pub trait Provider: Fn(&str) -> &dyn inside::Factory {}
+impl<F: Fn(&str) -> &dyn inside::Factory> Provider for F {}
+fn get(_: &str) -> &dyn inside::Factory { &Maker }
+pub fn view() -> impl Provider { get }
+""", 'view()("key")'),
+        ("""
+pub trait Items: Iterator<Item=Box<dyn inside::Factory>> {}
+impl<T: Iterator<Item=Box<dyn inside::Factory>>> Items for T {}
+pub fn view() -> Box<dyn Items> {
+    Box::new(std::iter::once(Box::new(Maker) as Box<dyn inside::Factory>))
+}
+""", "view().next().unwrap()"),
+        ("""
+pub fn view() -> Box<dyn Fn() -> Box<dyn inside::Factory>> {
+    Box::new(|| Box::new(Maker))
+}
+""", "view()()"),
+    ]:
+        lib.write_text(maker + source)
+        consume(caller, f"let _: Record = {path}.make();")
+        uncertain(verify_init=True)
+
+    lib.write_text(maker + projection + """
+pub fn callback() -> fn(<() as Holder>::Obj) { |_| {} }
+pub fn closure() -> impl Fn(Box<dyn inside::Factory>) { |_| {} }
+pub trait Recursive: Sized + Iterator<Item=Self> {}
+struct End;
+impl Iterator for End {
+    type Item = End;
+    fn next(&mut self) -> Option<End> { None }
+}
+impl Recursive for End {}
+pub fn iter() -> impl Recursive { End }
+""")
+    consume(caller, "let _ = (callback(), closure(), iter().next());")
     check(root, 0)
     sized = dynamic.replace("make(&self) -> crate::Record;", sized_method)
     lib.write_text(sized)

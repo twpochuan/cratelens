@@ -2,7 +2,7 @@
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt};
 use rustc_privacy::DefIdVisitor;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 // A generic definition can be reached through a value without exposing
@@ -117,18 +117,36 @@ pub(crate) fn returned<'tcx>(
 ) -> HashMap<DefId, &'static str> {
     let mut receivers = HashMap::new();
     let mut pending = vec![ty];
+    let mut outputs = HashSet::new();
     while let Some(ty) = pending.pop() {
         let mut parts = ty.walk();
         while let Some(arg) = parts.next() {
             let Some(ty) = arg.as_type() else { continue };
+            let mut visit = |clause: ty::Clause<'tcx>| {
+                if let Some(bound) = clause.as_trait_clause()
+                    && bound.polarity() == ty::ClausePolarity::Positive
+                    && bound.self_ty().no_bound_vars() == Some(ty)
+                {
+                    if matches!(ty.kind(), ty::Dynamic(..)) {
+                        receivers.entry(bound.def_id()).or_insert("dyn");
+                    } else {
+                        receivers.insert(bound.def_id(), "opaque");
+                    }
+                } else if let Some(value) = output(tcx, ty, clause)
+                    && outputs.insert(value)
+                {
+                    // A supertrait can return Self, for example Iterator<Item = Self>.
+                    pending.push(value);
+                }
+            };
             match ty.kind() {
                 ty::Dynamic(bounds, _) => {
-                    if let Some(principal) = bounds.principal() {
-                        let root = principal.with_self_ty(tcx, ty);
-                        for tr in ty::elaborate::supertraits(tcx, root) {
-                            receivers.entry(tr.def_id()).or_insert("dyn");
-                        }
-                    }
+                    let clauses = bounds
+                        .without_auto_traits()
+                        .map(|p| p.with_self_ty(tcx, ty));
+                    ty::elaborate::elaborate(tcx, clauses)
+                        .filter_only_self()
+                        .for_each(visit);
                 }
                 ty::FnPtr(sig, _) => pending.push(sig.output().skip_binder()),
                 ty::Alias(.., alias) => match alias.kind {
@@ -141,23 +159,12 @@ pub(crate) fn returned<'tcx>(
                         }
                     }
                     ty::AliasTyKind::Opaque { def_id } | ty::AliasTyKind::Projection { def_id } => {
-                        // Only a bound on Self can deliver a value. Never open the opaque body.
+                        // rustc includes inherited outputs without opening the opaque body.
                         for bound in tcx
-                            .explicit_item_self_bounds(def_id)
-                            .iter_instantiated_copied(tcx, alias.args)
+                            .item_self_bounds(def_id)
+                            .iter_instantiated(tcx, alias.args)
                         {
-                            let clause = bound.skip_norm_wip().0;
-                            if let Some(bound) = clause.as_trait_clause()
-                                && bound.polarity() == ty::ClausePolarity::Positive
-                                && bound.self_ty().no_bound_vars() == Some(ty)
-                            {
-                                let root = bound.map_bound(|b| b.trait_ref);
-                                for tr in ty::elaborate::supertraits(tcx, root) {
-                                    receivers.insert(tr.def_id(), "opaque");
-                                }
-                            } else {
-                                pending.extend(output(tcx, ty, clause));
-                            }
+                            visit(bound.skip_norm_wip());
                         }
                     }
                     _ => {}

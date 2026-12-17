@@ -157,7 +157,9 @@ A domain rule may forbid `std::**`. Include root and nested modules, aliases, ex
 
 Check the trait that owns the construction, even when a client obtains access through a public subtrait. A blanket implementation can have additional requirements. A public result or field can expose a factory without identifying the implementation. Follow trait objects and positive bounds on a returned `impl Trait`, including their supertraits. An opaque result can expose a method requiring `Self: Sized` even though a trait object cannot. A trait in a private module can still be usable through a public subtrait, so the check may report uncertainty even when a direct call fails. Never inspect the hidden representation.
 
-Follow returned function pointer outputs and explicit `FnOnce::Output` (including `Fn` and `FnMut`), `Future::Output` and `Iterator::Item` bindings on opaque results. A callback input alone does not deliver a factory. A type argument alone does not prove that a container gives access to its contents. If the trait restriction depends on an uncertain implementation, report a coverage gap and withhold the draft. Keep a definite violation of `only_from` even when the trait route is uncertain.
+Check a default method body once when a checked implementation uses it. An override does not use the default. A trait declaration alone is insufficient. A returned factory can also leave an implementation uncertain when the trait has different generic arguments. The check matches the trait declaration without proving that every implementation can satisfy those arguments.
+
+Follow returned function pointer outputs and explicit `FnOnce::Output` (including `Fn` and `FnMut`), `Future::Output` and `Iterator::Item` bindings on opaque results and trait objects, including bindings inherited from supertraits. A callback input alone does not deliver a factory. A type argument alone does not prove that a container gives access to its contents. If the trait restriction depends on an uncertain implementation, report a coverage gap and withhold the draft. Keep a definite violation of `only_from` even when the trait route is uncertain.
 
 ### Public API and usage
 
