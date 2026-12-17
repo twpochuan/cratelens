@@ -1,5 +1,5 @@
 //! Public signatures and exports are reachable without following function bodies.
-use crate::judge::Reference;
+use crate::judge::{ProvidedMethod, Reference, ReturnedReceiver};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -24,6 +24,14 @@ pub(super) fn owner(r: &Reference) -> Node<'_> {
 
 // A receiver edge can require a specific generic instantiation.
 type Links<'a> = BTreeMap<Node<'a>, Vec<(Node<'a>, &'a Reference, Option<u128>)>>;
+
+#[derive(Default)]
+struct Factories<'a> {
+    methods: BTreeMap<Node<'a>, BTreeSet<(Node<'a>, bool)>>,
+    // A default has a declaration in the trait unit and zero or more providers.
+    providers: BTreeMap<Node<'a>, BTreeSet<&'a str>>,
+    bodies: BTreeMap<Node<'a>, Vec<(&'a str, &'a ProvidedMethod)>>,
+}
 
 // A public receiver alone does not make a private path to a trait
 // usable. Include anonymous imports that enable method lookup.
@@ -62,14 +70,14 @@ pub(crate) fn exposed<'a>(
     seeds: impl Iterator<Item = Node<'a>>,
     include_hidden: bool,
 ) -> BTreeMap<Node<'a>, Route<'a>> {
-    traverse(refs, seeds, include_hidden, &BTreeMap::new())
+    traverse(refs, seeds, include_hidden, Factories::default())
 }
 
 fn traverse<'a>(
     refs: impl Iterator<Item = &'a Reference> + Clone,
     seeds: impl Iterator<Item = Node<'a>>,
     include_hidden: bool,
-    factories: &BTreeMap<Node<'a>, Vec<Node<'a>>>,
+    mut factories: Factories<'a>,
 ) -> BTreeMap<Node<'a>, Route<'a>> {
     let mut links = Links::new();
     let seeds: Vec<_> = seeds.collect();
@@ -83,6 +91,19 @@ fn traverse<'a>(
         if let Some(d) = &r.usage {
             let root = (r.target_unit.as_str(), r.target_index);
             linked.insert(root.0, &d.linked);
+            for body in &d.provided_methods {
+                let method = (body.method.0.as_str(), body.method.1);
+                if let Some(providers) = factories.providers.get_mut(&method) {
+                    providers.insert(root.0);
+                    if let Some(((unit, index), _)) = &body.receiver {
+                        factories
+                            .bodies
+                            .entry((unit, *index))
+                            .or_default()
+                            .push((root.0, body));
+                    }
+                }
+            }
             for ((unit, index), ty) in &d.defaults {
                 defaults
                     .entry((unit.as_str(), *index))
@@ -170,9 +191,12 @@ fn traverse<'a>(
         if !seen.insert((node, instance, root, access, route.uncertain)) {
             continue;
         }
-        let best = exposed.entry(node).or_insert(route);
-        if best.uncertain {
-            *best = route;
+        // A public trait declaration alone does not select its default body.
+        if !factories.providers.contains_key(&node) {
+            let best = exposed.entry(node).or_insert(route);
+            if best.uncertain {
+                *best = route;
+            }
         }
         let Some(edges) = links.get(&node) else {
             continue;
@@ -189,11 +213,17 @@ fn traverse<'a>(
             }
             // Only the constructor check needs these possible implementations.
             // They do not expose a receiver or its other members.
-            if r.returned_object
-                && let Some(methods) = factories.get(&target)
+            if let Some(receiver @ (ReturnedReceiver::Opaque | ReturnedReceiver::Dyn)) =
+                r.returned_receiver
+                && let Some(methods) = factories.methods.get(&target)
             {
-                for &method in methods {
-                    if loaded(method.0) {
+                for &(method, requires_sized_self) in methods {
+                    if (receiver == ReturnedReceiver::Opaque || !requires_sized_self)
+                        && match factories.providers.get(&method) {
+                            Some(providers) => providers.iter().any(|unit| loaded(unit)),
+                            None => loaded(method.0),
+                        }
+                    {
                         exposed.entry(method).or_insert(Route {
                             entry: None,
                             uncertain: true,
@@ -266,6 +296,33 @@ fn traverse<'a>(
             } else {
                 Access::Named
             };
+            // A single entry must supply both the receiver and the access trait.
+            // An argument in a signature alone supplies neither.
+            if let Some(bodies) = factories.bodies.get(&target) {
+                let named = names.contains(&(root, target));
+                let delivered = r.returned_receiver == Some(ReturnedReceiver::Concrete);
+                if named || delivered || r.returned_receiver == Some(ReturnedReceiver::Contained) {
+                    for &(provider, body) in bodies {
+                        let tr = (body.access.0.as_str(), body.access.1);
+                        let expected = body.receiver.as_ref().and_then(|r| r.1);
+                        if !loaded(provider)
+                            || !names.contains(&(root, tr))
+                            || expected
+                                .zip(r.api_instances.as_ref())
+                                .is_some_and(|(expected, actual)| !actual.contains(&expected))
+                        {
+                            continue;
+                        }
+                        let method = (body.method.0.as_str(), body.method.1);
+                        let entry = exposed.entry(method).or_insert(Route {
+                            entry: None,
+                            uncertain: true,
+                        });
+                        entry.uncertain &=
+                            !body.proven || next_route.uncertain || !(named || delivered);
+                    }
+                }
+            }
             if let Some(instances) = &r.api_instances {
                 pending.extend(
                     instances
@@ -280,23 +337,28 @@ fn traverse<'a>(
     exposed
 }
 
-// A hidden trait can be reached through a checked subtrait or a returned
-// object. The latter does not establish the concrete receiver.
+// A returned trait object or opaque bound can provide a possible route
+// without identifying the concrete implementation.
 pub(super) fn constructors(refs: &[Reference]) -> BTreeMap<Node<'_>, Route<'_>> {
     let seeds = refs
         .iter()
         .filter(|r| r.kind == "module" && !r.target.contains("::"))
         .map(|r| (r.target_unit.as_str(), r.target_index));
-    let mut factories = BTreeMap::new();
+    let mut factories = Factories::default();
     for r in refs {
         if let Some(f) = &r.impl_trait
-            && let (Some(method), Some((unit, tr))) = (f.indirect_method, &f.object_trait)
+            && let (Some(method), Some((unit, tr))) = (f.indirect_method, &f.receiver_trait)
         {
+            let method = (r.unit.as_str(), method);
+            if f.default_body {
+                factories.providers.entry(method).or_default();
+            }
             factories
+                .methods
                 .entry((unit.as_str(), *tr))
-                .or_insert_with(Vec::new)
-                .push((r.unit.as_str(), method));
+                .or_default()
+                .insert((method, f.requires_sized_self));
         }
     }
-    traverse(refs.iter(), seeds, true, &factories)
+    traverse(refs.iter(), seeds, true, factories)
 }

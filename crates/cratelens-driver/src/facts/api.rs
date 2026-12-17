@@ -80,7 +80,7 @@ impl<'tcx> Collector<'_, 'tcx> {
                 continue;
             };
             hit.restricted_trait |= types.restricted;
-            hit.returned_object = types.returned_objects.contains(&target);
+            hit.returned_receiver = types.receivers.get(&target).copied();
             hit.unresolved_projection = types.unresolved.contains(&target);
             if parts.is_empty() {
                 continue;
@@ -160,7 +160,15 @@ impl<'tcx> Collector<'_, 'tcx> {
             ) {
                 result_types(self.tcx, definition.to_def_id(), ty)
             } else {
-                signature_types(self.tcx, definition.to_def_id(), ty)
+                let mut types = signature_types(self.tcx, definition.to_def_id(), ty);
+                // Only the outer type of an alias supplies a receiver name.
+                if self.tcx.def_kind(definition) == DefKind::TyAlias
+                    && let Some(adt) = ty.ty_adt_def()
+                    && !crate::receivers::restricted(self.tcx, ty)
+                {
+                    types.receivers.insert(adt.did(), "concrete");
+                }
+                types
             },
         );
     }

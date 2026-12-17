@@ -46,8 +46,8 @@ pub(crate) struct Reference {
     unit: String,
     target_unit: String,
     impl_trait: Option<crate::usage::FactoryTrait>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    returned_object: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    returned_receiver: Option<&'static str>,
     origin: String,
     origin_unit: Option<String>,
     #[serde(skip_serializing_if = "Identity::plain")]
@@ -397,7 +397,7 @@ impl<'a, 'tcx> Collector<'a, 'tcx> {
             origin,
             import_leaf: None,
             restricted_trait: false,
-            returned_object: false,
+            returned_receiver: None,
             uncertain_parameter: false,
             unresolved_projection: false,
             route: Vec::new(),

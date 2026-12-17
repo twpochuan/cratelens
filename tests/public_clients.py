@@ -2,7 +2,8 @@
 
 import subprocess
 
-from public_impls import consume, factories
+from public_factories import factories
+from public_impls import consume
 from public_macros import macro_producers
 from public_routes import library
 from public_surface import package

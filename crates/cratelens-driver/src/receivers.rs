@@ -81,65 +81,114 @@ pub(crate) fn projection_key<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> 
     ty::fold_regions(tcx, ty, |_, _| tcx.lifetimes.re_erased)
 }
 
-// Values can carry objects in containers. Do not treat callback inputs,
-// hidden representations or the arguments of a trait as delivered objects.
-pub(crate) fn objects<'tcx>(
+// A callable may lend its output for the lifetime of an input. Erase
+// only this projection's bound regions, preserving nested binders.
+fn output<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, clause: ty::Clause<'tcx>) -> Option<Ty<'tcx>> {
+    let projection = clause.as_projection_clause()?;
+    if projection.skip_binder().self_ty() != ty
+        || !projection
+            .bound_vars()
+            .iter()
+            .all(|v| matches!(v, ty::BoundVariableKind::Region(_)))
+    {
+        return None;
+    }
+    let lang = tcx.lang_items();
+    let item = projection.item_def_id();
+    if Some(item) == lang.future_output()
+        || Some(item) == lang.fn_once_output()
+        || (Some(projection.trait_def_id(tcx)) == lang.iterator_trait()
+            && tcx.item_name(item) == rustc_span::sym::Item)
+    {
+        return tcx
+            .instantiate_bound_regions_with_erased(projection.term())
+            .as_type();
+    }
+    None
+}
+
+// Follow delivered values, skipping callback inputs and trait arguments.
+// An opaque receiver can also expose methods requiring Self: Sized.
+// Keep that route if the same result contains a trait object too.
+pub(crate) fn returned<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: Ty<'tcx>,
-    mut projections: HashMap<Ty<'tcx>, Option<Ty<'tcx>>>,
-) -> HashSet<DefId> {
-    let mut objects = HashSet::new();
-    let mut pending = vec![ty];
-    while let Some(ty) = pending.pop() {
-        let mut parts = ty.walk();
+    projections: HashMap<Ty<'tcx>, Option<Ty<'tcx>>>,
+) -> HashMap<DefId, &'static str> {
+    let mut receivers = HashMap::new();
+    let mut pending = vec![(ty, true)];
+    let mut outputs = HashSet::new();
+    while let Some((root, delivered)) = pending.pop() {
+        // Type arguments can suggest a route but do not prove the container
+        // delivers its contents. A direct return or field is stronger evidence.
+        let head = root.peel_refs();
+        if delivered && let Some(adt) = head.ty_adt_def() {
+            receivers.insert(adt.did(), "concrete");
+        }
+        let mut parts = root.walk();
         while let Some(arg) = parts.next() {
             let Some(ty) = arg.as_type() else { continue };
+            let direct = delivered && ty == head;
+            let mut visit = |clause: ty::Clause<'tcx>| {
+                if let Some(bound) = clause.as_trait_clause()
+                    && bound.polarity() == ty::ClausePolarity::Positive
+                    && bound.self_ty().no_bound_vars() == Some(ty)
+                {
+                    if matches!(ty.kind(), ty::Dynamic(..)) {
+                        receivers.entry(bound.def_id()).or_insert("dyn");
+                    } else {
+                        receivers.insert(bound.def_id(), "opaque");
+                    }
+                } else if let Some(value) = output(tcx, ty, clause)
+                    && outputs.insert((value, direct))
+                {
+                    // A supertrait can return Self, for example Iterator<Item = Self>.
+                    pending.push((value, direct));
+                }
+            };
             match ty.kind() {
                 ty::Dynamic(bounds, _) => {
-                    if let Some(principal) = bounds.principal() {
-                        let root = principal.with_self_ty(tcx, ty);
-                        objects.extend(ty::elaborate::supertraits(tcx, root).map(|tr| tr.def_id()));
-                    }
+                    let clauses = bounds
+                        .without_auto_traits()
+                        .map(|p| p.with_self_ty(tcx, ty));
+                    ty::elaborate::elaborate(tcx, clauses)
+                        .filter_only_self()
+                        .for_each(visit);
                 }
-                ty::FnPtr(sig, _) => pending.push(sig.output().skip_binder()),
+                ty::FnPtr(sig, _) => pending.push((sig.output().skip_binder(), direct)),
                 ty::Alias(.., alias) => match alias.kind {
                     ty::AliasTyKind::Projection { def_id }
                         if !tcx.is_impl_trait_in_trait(def_id) =>
                     {
                         let key = projection_key(tcx, ty);
-                        if let Some(Some(value)) = projections.remove(&key) {
-                            pending.push(value);
+                        if let Some(&Some(value)) = projections.get(&key)
+                            && outputs.insert((value, direct))
+                        {
+                            pending.push((value, direct));
                         }
                     }
                     ty::AliasTyKind::Opaque { def_id } | ty::AliasTyKind::Projection { def_id } => {
-                        // Only a bound on Self can deliver a value. Never open the opaque body.
-                        let lang = tcx.lang_items();
+                        // rustc includes inherited outputs without opening the opaque body.
                         for bound in tcx
-                            .explicit_item_self_bounds(def_id)
-                            .iter_instantiated_copied(tcx, alias.args)
+                            .item_self_bounds(def_id)
+                            .iter_instantiated(tcx, alias.args)
                         {
-                            let clause = bound.skip_norm_wip().0;
-                            if let Some(ty::ClauseKind::Projection(p)) =
-                                clause.kind().no_bound_vars()
-                                && p.self_ty() == ty
-                                && (Some(p.def_id()) == lang.future_output()
-                                    || (Some(p.trait_def_id(tcx)) == lang.iterator_trait()
-                                        && tcx.item_name(p.def_id()) == rustc_span::sym::Item))
-                            {
-                                pending.extend(p.term.as_type());
-                            }
+                            visit(bound.skip_norm_wip());
                         }
                     }
                     _ => {}
                 },
-                ty::Adt(adt, _) if !adt.is_phantom_data() => continue,
+                ty::Adt(adt, _) if !adt.is_phantom_data() => {
+                    receivers.entry(adt.did()).or_insert("contained");
+                    continue;
+                }
                 ty::Tuple(_) | ty::Ref(..) | ty::Array(..) | ty::Slice(..) => continue,
                 _ => {}
             }
             parts.skip_current_subtree();
         }
     }
-    objects
+    receivers
 }
 
 // Privacy depends on the result seen by rustc, not on every type a

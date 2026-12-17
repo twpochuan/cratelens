@@ -76,7 +76,24 @@ def changelog_section(tag):
 def release_notes(tag, repo):
     with Path("rust-toolchain.toml").open("rb") as manifest:
         rust = tomllib.load(manifest)["toolchain"]["channel"]
-    return changelog_section(tag) + f"""
+    notes = changelog_section(tag)
+    if tag == "v0.2.0":
+        notes = f"""## Breaking change for 0.1.x Rust waivers
+
+Rust declaration keys have changed. Save your last trusted report, then install the CLI and driver from this release together. Rerun the same scenarios, profiles, features and targets. Use a fresh report directory.
+
+```sh
+rustup run {rust} cratelens check --config cratelens.toml --strict-waivers --report-dir target/cratelens-upgrade
+```
+
+Old Rust waivers can appear unused and violations can reopen. Review each declaration and count before copying a new key from `waiver_counts`. Keys with an `unproven:rust1[` endpoint cannot be granted. Manifest and file keys are unchanged. See the [Rust waiver upgrade guide](https://github.com/{repo}/blob/{tag}/docs/CHECKING.md#upgrading-rust-waivers).
+
+**Conditional macro calls can still be undercounted, even with `--strict-waivers`.** A guard on a nested macro invocation can disappear during expansion. Review edits to waived calls even when the comparison shows no change. If the count is unclear, separate the call sites or withhold the waiver.
+
+## Changes
+
+""" + notes
+    return notes + f"""
 ## Run locally
 
 Verify the archive against `SHA256SUMS` from this release. Keep both executables together on `PATH`.
@@ -84,7 +101,7 @@ Verify the archive against `SHA256SUMS` from this release. Keep both executables
 ```sh
 rustup toolchain install {rust} --profile minimal --component rustc-dev,llvm-tools-preview
 rustup run {rust} cratelens doctor
-rustup run {rust} cratelens check --config cratelens.toml
+rustup run {rust} cratelens check --config cratelens.toml --strict-waivers
 ```
 
 ## Optional GitHub Actions workflow

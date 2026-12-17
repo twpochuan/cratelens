@@ -118,15 +118,15 @@ only_from = ["app::domain::**"]
 allowed_traits = []
 ```
 
-Use one exact type. only_from lists authorized modules or items. An empty
+Use one exact type. only_from lists allowed modules or items. An empty
 list permits none. Receiving a Ticket is allowed. Struct updates, enum
 construction and macro or derive output count. Raw memory is out of scope.
 
-Within only_from, omit allowed_traits for any trait, use [] for none or
-list paths such as ["core::convert::From"]. If allowed_traits depends on
-an uncertain impl, expect INCOMPLETE and no draft. Check for factories in
-returned fn pointer outputs and explicit impl Iterator<Item=...> bindings.
-An only_from violation still stands."#,
+Omit allowed_traits for any trait, use [] for none or list paths such as
+["core::convert::From"]. Check impl Trait, dyn Trait, fn pointer results and
+inherited or direct Fn, Future and Iterator outputs. Each default construction
+site counts once if an exposed impl inherits it. If allowed_traits depends on an
+uncertain impl, expect INCOMPLETE and no draft. An only_from violation still stands."#,
     ),
     (
         "layers",

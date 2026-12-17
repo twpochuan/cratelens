@@ -1,5 +1,6 @@
 use crate::receivers;
-use crate::symbols::{api_kind, definition_path};
+pub(crate) use crate::symbols::{FactoryTrait, construct_trait};
+use crate::symbols::{api_kind, symbol};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LOCAL_CRATE};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
@@ -26,6 +27,8 @@ pub(crate) struct Declaration {
     pub parents: Vec<Parent>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub defaults: Vec<DefaultInstance>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub provided_methods: Vec<ProvidedMethod>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inferred_in: Option<u32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -107,9 +110,19 @@ pub(crate) struct Parent {
 
 type DefaultInstance = ((String, u32), Option<u128>);
 
+// A provided body needs an actual implementation that did not override it.
+#[derive(Serialize, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct ProvidedMethod {
+    method: (String, u32),
+    access: (String, u32),
+    receiver: Option<DefaultInstance>,
+    proven: bool,
+}
+
 fn implementations(
     tcx: TyCtxt<'_>,
     member: &impl Fn(DefId) -> bool,
+    provided: &mut Vec<ProvidedMethod>,
 ) -> (Vec<Parent>, Vec<DefaultInstance>) {
     let mut defaults = Vec::new();
     let mut parents = HashMap::new();
@@ -125,6 +138,41 @@ fn implementations(
                 .impl_trait_ref(id)
                 .instantiate_identity()
                 .skip_norm_wip();
+            // The same entry must expose the receiver and the trait used for access.
+            // A visible child can select a default on an unnamed parent trait.
+            let mut inherit = |implementation: DefId, proven| {
+                let owner = tcx.impl_trait_id(implementation);
+                let mut methods = tcx.provided_trait_methods(owner).peekable();
+                if methods.peek().is_none() {
+                    return;
+                }
+                let overrides = tcx.impl_item_implementor_ids(implementation);
+                let ty = tr.self_ty().peel_refs();
+                let receiver = match ty.ty_adt_def() {
+                    Some(adt) if member(adt.did()) => {
+                        Some((symbol(tcx, adt.did()), receivers::instance(tcx, ty)))
+                    }
+                    // Exported implementations on primitives have no local type node.
+                    _ => tcx
+                        .effective_visibilities(())
+                        .is_exported(id)
+                        .then(|| (symbol(tcx, child), None)),
+                };
+                for method in methods.filter(|m| !overrides.contains_key(&m.def_id)) {
+                    if tcx.generics_require_sized_self(method.def_id)
+                        && tcx.impl_self_is_guaranteed_unsized(id.to_def_id())
+                    {
+                        continue;
+                    }
+                    provided.push(ProvidedMethod {
+                        method: symbol(tcx, method.def_id),
+                        access: symbol(tcx, child),
+                        receiver: receiver.clone(),
+                        proven,
+                    });
+                }
+            };
+            inherit(id.to_def_id(), true);
             receivers::defaults(tcx, tr, |param, instance| {
                 defaults.push((symbol(tcx, param), instance))
             });
@@ -140,6 +188,7 @@ fn implementations(
                     if let Ok(Some(ImplSource::UserDefined(data))) =
                         SelectionContext::new(&cx).select(&goal)
                     {
+                        inherit(data.impl_def_id, true);
                         parents.insert((child, data.impl_def_id), true);
                         return;
                     }
@@ -153,6 +202,9 @@ fn implementations(
                         if DeepRejectCtxt::relate_infer_infer(tcx)
                             .args_may_unify(bound.args, tr.args)
                         {
+                            if tcx.impl_polarity(candidate) == ty::ImplPolarity::Positive {
+                                inherit(candidate, false);
+                            }
                             parents.entry((child, candidate)).or_insert(false);
                         }
                     }
@@ -171,61 +223,12 @@ fn implementations(
             });
         }
     }
+    provided.sort_unstable();
+    provided.dedup();
     edges.sort_unstable();
     defaults.sort_unstable();
     defaults.dedup();
     (edges, defaults)
-}
-
-fn symbol(tcx: TyCtxt<'_>, owner: DefId) -> (String, u32) {
-    (
-        format!("{:?}", tcx.stable_crate_id(owner.krate)),
-        owner.index.as_u32(),
-    )
-}
-
-#[derive(Serialize, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct FactoryTrait {
-    path: String,
-    // Only indirect access needs a method in this unit. An object can
-    // supply a possible route unless the trait item requires Self: Sized.
-    indirect_method: Option<u32>,
-    object_trait: Option<(String, u32)>,
-}
-
-// The implementation belongs to the parent trait. A visible subtrait
-// can make it callable, but does not change which trait must be allowed.
-pub(crate) fn construct_trait(tcx: TyCtxt<'_>, mut definition: DefId) -> Option<FactoryTrait> {
-    while tcx.def_kind(definition) != DefKind::Mod {
-        if let Some(implementation) = tcx.impl_of_assoc(definition)
-            && tcx.impl_is_of_trait(implementation)
-        {
-            let exposed = api_kind(tcx, definition.as_local()?).is_some();
-            let id = tcx.impl_trait_id(implementation);
-            if !exposed && !tcx.visibility(id).is_public() {
-                return None;
-            }
-            let indirect_method = (!exposed
-                || id
-                    .as_local()
-                    .is_some_and(|local| !tcx.effective_visibilities(()).is_exported(local)))
-            .then_some(definition.index.as_u32());
-            let object_trait = indirect_method.and_then(|_| {
-                let sized = tcx
-                    .opt_associated_item(definition)
-                    .and_then(|item| item.trait_item_def_id())
-                    .is_some_and(|item| tcx.generics_require_sized_self(item));
-                (!sized).then(|| symbol(tcx, id))
-            });
-            return Some(FactoryTrait {
-                path: definition_path(tcx, id),
-                indirect_method,
-                object_trait,
-            });
-        }
-        definition = tcx.opt_parent(definition)?;
-    }
-    None
 }
 
 pub(crate) fn declaration<'tcx>(
@@ -417,8 +420,9 @@ pub(crate) fn declaration<'tcx>(
         }
         id = expansion.parent;
     }
+    let mut provided_methods = Vec::new();
     let (parents, defaults) = if local.to_def_id().is_crate_root() {
-        implementations(tcx, member_unit)
+        implementations(tcx, member_unit, &mut provided_methods)
     } else {
         Default::default()
     };
@@ -434,6 +438,7 @@ pub(crate) fn declaration<'tcx>(
         exposed_by,
         parents,
         defaults,
+        provided_methods,
         inferred_in,
         linked,
         hidden: api == Some("api_hidden"),

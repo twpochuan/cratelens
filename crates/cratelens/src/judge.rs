@@ -26,6 +26,8 @@ pub(crate) struct Declaration {
     #[serde(default)]
     pub defaults: Vec<((String, u32), Option<u128>)>,
     #[serde(default)]
+    pub provided_methods: Vec<ProvidedMethod>,
+    #[serde(default)]
     pub inferred_in: Option<u32>,
     #[serde(default)]
     pub linked: Vec<String>,
@@ -38,10 +40,29 @@ pub(crate) struct Declaration {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct ProvidedMethod {
+    pub method: (String, u32),
+    pub access: (String, u32),
+    pub receiver: Option<((String, u32), Option<u128>)>,
+    pub proven: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct FactoryTrait {
     pub path: String,
     pub indirect_method: Option<u32>,
-    pub object_trait: Option<(String, u32)>,
+    pub receiver_trait: Option<(String, u32)>,
+    pub requires_sized_self: bool,
+    pub default_body: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ReturnedReceiver {
+    Dyn,
+    Opaque,
+    Concrete,
+    Contained,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
@@ -121,8 +142,7 @@ pub(crate) struct Reference {
     pub target_unit: String,
     #[serde(default)]
     pub impl_trait: Option<FactoryTrait>,
-    #[serde(default)]
-    pub returned_object: bool,
+    pub returned_receiver: Option<ReturnedReceiver>,
     #[serde(default)]
     pub import_leaf: Option<String>,
     #[serde(default)]
