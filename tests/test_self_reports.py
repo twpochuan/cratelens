@@ -114,7 +114,6 @@ class SelfReports(unittest.TestCase):
                 lambda run: run["configuration"].update(target="foreign"),
                 lambda run: run["compiler"].update(host="other"),
                 lambda run: run["compiler"].update(commit="other"),
-                lambda run: run.update(checked_sha="b" * 40),
             ]
             if not negative:
                 changes.extend((lambda run: run["units"].pop(), lambda run: run["inputs"].pop(0)))
@@ -122,6 +121,17 @@ class SelfReports(unittest.TestCase):
                 self.dest = self.root / f"context-{negative}-{index}"
                 with self.subTest(negative=negative, index=index), self.assertRaises(AssertionError):
                     self.run_check(lambda d: None, negative, mutate)
+
+    def test_product_rejects_wrong_checked_sha(self):
+        wrong_sha = "b" * 40
+        with self.assertRaisesRegex(AssertionError, f"^{wrong_sha}$"):
+            self.run_check(lambda d: None, context=lambda run: run.update(checked_sha=wrong_sha))
+
+    def test_isolated_control_rejects_non_null_checked_sha(self):
+        for sha in (self.sha, "b" * 40):
+            self.dest = self.root / f"control-{sha}"
+            with self.subTest(checked_sha=sha), self.assertRaisesRegex(AssertionError, f"^{sha}$"):
+                self.run_check(lambda d: None, negative=True, context=lambda run: run.update(checked_sha=sha))
 
     def test_warning_does_not_prove_the_rule_blocked(self):
         def drop_error(data):

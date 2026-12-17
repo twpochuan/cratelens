@@ -6,6 +6,15 @@ from public_impls import consume
 from review_waivers import reviewed
 
 
+def assert_factory_gap(report):
+    assert report["verdict"] == "INCOMPLETE" and report["exit_code"] == 2, report
+    assert not report["findings"], report
+    gap, = report["coverage"]["gaps"]
+    assert gap["code"] == "driver_io_error", gap
+    detail = gap["detail"]
+    assert detail.startswith("record: ") and "dep::Factory" in detail.split(), gap
+
+
 def factories(ws, caller, peer, source, cli, check):
     config = ws / "cratelens.toml"
     policy = """version=1
@@ -37,9 +46,7 @@ mod inside {
     for name in ("Factory", "Service"):
         source.write_text(code + view.replace("Service", name))
         consume(caller, "let _ = view().make().value;")
-        report = check(ws, 2)
-        gap, = report["coverage"]["gaps"]
-        assert "record:" in gap["detail"] and "dep::Factory" in gap["detail"] and not report["findings"], report
+        assert_factory_gap(check(ws, 2))
     draft = subprocess.run([cli, "init"], cwd=ws, capture_output=True)
     assert draft.returncode == 2 and not draft.stdout, draft
     config.write_text(policy.replace("[]", '["dep::Factory"]'))
@@ -67,10 +74,7 @@ pub fn view() -> impl Factory { Maker }
     peer.write_text(provided)
     source.write_text(factory)
     consume(caller, "let _ = view().make().value;")
-    report = check(ws, 2, "--strict-waivers")
-    gap, = report["coverage"]["gaps"]
-    assert gap["code"] == "driver_io_error" and "record:" in gap["detail"], gap
-    assert "dep::Factory" in gap["detail"] and not report["findings"], report
+    assert_factory_gap(check(ws, 2, "--strict-waivers"))
     draft = subprocess.run([cli, "init"], cwd=ws, capture_output=True)
     assert draft.returncode == 2 and not draft.stdout, draft
     source.write_text(factory.replace("Maker {}", "Maker { fn make(&self)->dep::Ticket { dep::alternate() } }"))
@@ -79,8 +83,22 @@ pub fn view() -> impl Factory { Maker }
     source.write_text(factory.replace("struct Maker", "pub struct Maker")
                       + "pub struct Peer; impl Factory for Peer {}")
     consume(caller, "let _ = (Maker.make(), Peer.make());")
-    hit, = check(ws, 1)["findings"]
+    report = check(ws, 1)
+    assert report["verdict"] == "VIOLATION" and report["exit_code"] == 1, report
+    assert not report["coverage"]["gaps"], report
+    opened, = report["waiver_counts"]
+    assert (opened["observed"], opened["allowed"], opened["open"]) == (1, 0, 1), opened
+    assert opened["status"] == "open", opened
+    hit, = report["findings"]
+    assert (hit["rule"], hit["kind"], hit["severity"]) == ("record", "construct", "error"), hit
+    assert hit["target"] == hit["paths"]["target"] == "dep::Ticket", hit
     assert hit["paths"]["source"] == "dep::Factory::make" and hit["via"] == ["dep::Factory"], hit
+    assert hit["origin"] == "source", hit
+    assert opened["rule"] == hit["rule"], opened
+    assert opened["key"] == {k: hit[k] for k in ("source", "target", "kind", "origin")}, (opened, hit)
+    target = report["execution"]["configuration"]["target"]
+    scenario = f"dev;target={target};features=;all=false;no-default=false"
+    assert opened["scenario"] == report["execution"]["scenario"] == scenario, opened
 
     # The same grant must survive a change in the public route to this body.
     original = config.read_text()
@@ -91,8 +109,12 @@ pub fn view() -> impl Factory { Maker }
         consume(caller, call)
         config.write_text(approved)
         report = check(ws, 0, "--strict-waivers")
+        assert report["verdict"] == "PASS" and report["exit_code"] == 0, report
         count, = report["waiver_counts"]
         assert (count["observed"], count["allowed"], count["open"]) == (1, 1, 0), count
+        assert count["status"] == "active", count
+        assert report["execution"]["scenario"] == scenario, report
+        assert all(count[k] == opened[k] for k in ("rule", "scenario", "key")), (opened, count)
         assert not report["findings"] and not report["coverage"]["gaps"], report
         config.write_text(original)
 
@@ -143,6 +165,4 @@ pub fn marker()->std::marker::PhantomData<hidden::Maker> { std::marker::PhantomD
     source.write_text(concrete + """pub struct Wrapper<T>(T);
 pub fn view()->Wrapper<fn()->hidden::Maker> { Wrapper(||hidden::Maker) }
 """)
-    report = check(ws, 2)
-    gap, = report["coverage"]["gaps"]
-    assert "record:" in gap["detail"] and "dep::Factory" in gap["detail"] and not report["findings"], report
+    assert_factory_gap(check(ws, 2))
