@@ -397,6 +397,8 @@ def forwarded_glob(ws):
 
 
 def main():
+    if not __debug__:
+        raise RuntimeError("Usage checks require Python assertions")
     os.environ.setdefault("RUSTUP_TOOLCHAIN", subprocess.check_output(
         ["rustup", "show", "active-toolchain"], cwd=ROOT, encoding="utf-8").split()[0])
     usage_owners.verify(CLI, check)
@@ -414,12 +416,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cratelens reexports ") as tmp:
         forwarded_glob(Path(tmp))
     with tempfile.TemporaryDirectory(prefix="cratelens usage ") as tmp:
-        ws = Path(tmp) / "workspace"
-        shutil.copytree(ROOT / "tests/corpus/usage", ws, ignore=shutil.ignore_patterns("target"))
+        ws = shutil.copytree(ROOT / "tests/corpus/usage", Path(tmp) / "workspace", ignore=shutil.ignore_patterns("target"))
         qualify(ws)
     with tempfile.TemporaryDirectory(prefix="cratelens derive usage ") as tmp:
-        ws = Path(tmp) / "consumer"
-        shutil.copytree(ROOT / "tests/corpus/derive-usage", ws)
+        ws = shutil.copytree(ROOT / "tests/corpus/derive-usage", Path(tmp) / "consumer")
         # Reuse the exact derive toolchain already fetched for the product build.
         shutil.copyfile(ROOT / "Cargo.lock", ws / "Cargo.lock")
         subprocess.run(["cargo", "metadata", "--offline", "--format-version=1"], cwd=ws,
