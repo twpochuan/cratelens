@@ -333,26 +333,41 @@ mod inside {
     dynamic = (maker.replace("struct Maker;", "pub struct Maker;") +
                "pub fn view() -> &'static dyn inside::Factory { &Maker }")
     boxed = maker + "pub fn view() -> Box<dyn inside::Factory> { Box::new(Maker) }"
+    opaque = maker.replace("mod inside", "pub mod inside") + "pub fn view() -> impl inside::Factory { Maker }"
+    opaque_call = "use inside::Factory; let _: Record = view().make();"
+    sized_method = "make(&self) -> crate::Record where Self:Sized;"
+
+    def uncertain(*, verify_init=False):
+        report = check(root, 2)
+        gap, = report["coverage"]["gaps"]
+        assert gap["code"] == "driver_io_error" and "record:" in gap["detail"], gap
+        assert "demo::inside::Factory" in gap["detail"] and not report["findings"], report
+        if verify_init:
+            draft = subprocess.run([cli, "init"], cwd=root, capture_output=True)
+            assert draft.returncode == 2 and not draft.stdout, draft
+
     for source, call in [
         (code + child + "impl<T:inside::Factory> Service for T {}", indirect),
         (dynamic, "let _: Record = view().make();"),
         (boxed, "let _: Record = view().make();"),
+        (opaque, opaque_call),
+        (opaque.replace("make(&self) -> crate::Record;", sized_method), opaque_call),
         (boxed.replace("pub fn view", "pub async fn view"), "let _ = async { let _: Record = view().await.make(); };"),
     ]:
         lib.write_text(source)
         consume(caller, call)
         config.write_text(policy)
-        report = check(root, 2)
-        gap, = report["coverage"]["gaps"]
-        assert gap["code"] == "driver_io_error" and "record:" in gap["detail"], gap
-        assert "demo::inside::Factory" in gap["detail"] and not report["findings"], report
-        draft = subprocess.run([cli, "init"], cwd=root, capture_output=True)
-        assert draft.returncode == 2 and not draft.stdout, draft
+        uncertain(verify_init=True)
         config.write_text(policy.replace("[]", '["demo::inside::Factory"]'))
         check(root, 0)
         config.write_text(policy.replace('["demo::inside"]', "[]"))
         hit, = check(root, 1)["findings"]
         assert hit["rule"] == "record" and hit["paths"]["target"] == "demo::Record"
+    lib.write_text(opaque)
+    config.write_text(policy + '[[rules.public_api_forbid]]\nid="api"\ncrate="demo"\n'
+                      'forbid_types=["demo::inside::Factory"]\ninclude_doc_hidden=true\n')
+    hit, = check(root, 2)["findings"]
+    assert hit["rule"] == "api" and hit["paths"]["source"] == "demo::view", hit
     config.write_text(policy)
     bundle = maker + """
 pub struct Bundle { pub factory: Box<dyn inside::Factory> }
@@ -361,34 +376,33 @@ pub fn view() -> Bundle { Bundle { factory: Box::new(Maker) } }
     for visible in (True, False):
         lib.write_text(bundle if visible else bundle.replace("pub factory:", "pub(crate) factory:"))
         consume(caller, "let _: Record = view().factory.make();", None if visible else b"E0616")
-        report = check(root, 2 if visible else 0)
-        assert len(report["coverage"]["gaps"]) == int(visible) and not report["findings"], report
         if visible:
-            detail = report["coverage"]["gaps"][0]["detail"]
-            assert "record:" in detail and "demo::inside::Factory" in detail, detail
+            uncertain()
+        else:
+            report = check(root, 0)
+            assert not report["coverage"]["gaps"] and not report["findings"], report
 
     projection = "pub trait Holder { type Obj; } impl Holder for () { type Obj=Box<dyn inside::Factory>; }"
     for source, path in [(boxed, "view()"), (bundle, "view().factory")]:
         lib.write_text(source.replace("Box<dyn inside::Factory>", "<() as Holder>::Obj") + projection)
         consume(caller, f"let _: Record = {path}.make();")
-        report = check(root, 2)
-        gap, = report["coverage"]["gaps"]
-        assert "record:" in gap["detail"] and "demo::inside::Factory" in gap["detail"], report
+        uncertain()
     for result, path in [
         ("fn() -> Box<dyn inside::Factory> { || Box::new(Maker) }", "view()()"),
+        ("impl Fn() -> Box<dyn inside::Factory> { || Box::new(Maker) }", "view()()"),
+        ("impl Fn(&str) -> &dyn inside::Factory { |_| &Maker }", 'view()("key")'),
         ("impl Iterator<Item=Box<dyn inside::Factory>> { std::iter::once(Box::new(Maker) as _) }",
          "view().next().unwrap()"),
     ]:
         lib.write_text(maker + "pub fn view() -> " + result)
         consume(caller, f"let _: Record = {path}.make();")
-        report = check(root, 2)
-        gap, = report["coverage"]["gaps"]
-        assert "record:" in gap["detail"] and "demo::inside::Factory" in gap["detail"], report
+        uncertain(verify_init=True)
     lib.write_text(maker + projection +
-                   "pub fn callback() -> fn(<() as Holder>::Obj) { |_| {} }")
-    consume(caller, "let _ = callback();")
+                   "pub fn callback() -> fn(<() as Holder>::Obj) { |_| {} }"
+                   "pub fn closure() -> impl Fn(Box<dyn inside::Factory>) { |_| {} }")
+    consume(caller, "let _ = (callback(), closure());")
     check(root, 0)
-    sized = dynamic.replace("make(&self) -> crate::Record;", "make(&self) -> crate::Record where Self:Sized;")
+    sized = dynamic.replace("make(&self) -> crate::Record;", sized_method)
     lib.write_text(sized)
     consume(caller, "let _ = view().make();", b"Sized")
     check(root, 0)

@@ -80,7 +80,7 @@ impl<'tcx> Collector<'_, 'tcx> {
                 continue;
             };
             hit.restricted_trait |= types.restricted;
-            hit.returned_object = types.returned_objects.contains(&target);
+            hit.returned_receiver = types.receivers.get(&target).copied();
             hit.unresolved_projection = types.unresolved.contains(&target);
             if parts.is_empty() {
                 continue;

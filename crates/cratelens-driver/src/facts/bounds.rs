@@ -14,7 +14,7 @@ pub(super) struct Exposures<'tcx> {
     pub unresolved: HashSet<DefId>,
     // A direct leak remains reportable even without a callable path through it.
     pub restricted: bool,
-    pub returned_objects: HashSet<DefId>,
+    pub receivers: HashMap<DefId, &'static str>,
 }
 
 impl Exposures<'_> {
@@ -24,7 +24,7 @@ impl Exposures<'_> {
             definitions: HashMap::new(),
             unresolved: HashSet::new(),
             restricted: false,
-            returned_objects: HashSet::new(),
+            receivers: HashMap::new(),
         }
     }
 }
@@ -154,7 +154,7 @@ pub(super) fn signature_types<'tcx>(
 pub(super) fn result_types<'tcx>(tcx: TyCtxt<'tcx>, owner: DefId, ty: Ty<'tcx>) -> Exposures<'tcx> {
     let mut symbols = Exposures::new(owner);
     let projections = gather(tcx, ty, &mut symbols);
-    symbols.returned_objects = crate::receivers::objects(tcx, ty, projections);
+    symbols.receivers = crate::receivers::returned(tcx, ty, projections);
     symbols.restricted = symbols
         .definitions
         .keys()

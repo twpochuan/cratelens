@@ -41,7 +41,15 @@ pub(crate) struct Declaration {
 pub(crate) struct FactoryTrait {
     pub path: String,
     pub indirect_method: Option<u32>,
-    pub object_trait: Option<(String, u32)>,
+    pub receiver_trait: Option<(String, u32)>,
+    pub requires_sized_self: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ReturnedReceiver {
+    Dyn,
+    Opaque,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
@@ -121,8 +129,7 @@ pub(crate) struct Reference {
     pub target_unit: String,
     #[serde(default)]
     pub impl_trait: Option<FactoryTrait>,
-    #[serde(default)]
-    pub returned_object: bool,
+    pub returned_receiver: Option<ReturnedReceiver>,
     #[serde(default)]
     pub import_leaf: Option<String>,
     #[serde(default)]

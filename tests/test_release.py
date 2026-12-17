@@ -76,7 +76,7 @@ class ReleaseTests(unittest.TestCase):
             self.assertNotIn("Previous", notes)
             self.assertIn("uses: owner/repo@v0.1.0\n", notes)
             self.assertIn("toolchain: '1.89.0'", notes)
-            self.assertIn("rustup run 1.89.0 cratelens check --config cratelens.toml", notes)
+            self.assertIn("rustup run 1.89.0 cratelens check --config cratelens.toml --strict-waivers\n", notes)
             self.assertIn("strict-waivers: 'true'", notes)
             create.reset_mock()
             sums.write_bytes(b"different checksums\n")
@@ -90,6 +90,18 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "contents"):
                 release.publish(self.tag, base, sums)
             create.assert_not_called()
+
+    def test_waiver_migration_precedes_the_020_changelog_only(self):
+        Path("CHANGELOG.md").write_text("# Changelog\n\n## 0.2.1\n\n- Patch.\n\n## 0.2.0\n\n- Changes.\n")
+        notes = release.release_notes("v0.2.0", "owner/repo")
+        self.assertTrue(notes.startswith("## Breaking change for 0.1.x Rust waivers"))
+        notice, changes = notes.split("## Changes\n\n")
+        self.assertIn("rustup run 1.89.0 cratelens check --config cratelens.toml --strict-waivers --report-dir ", notice)
+        self.assertIn("https://github.com/owner/repo/blob/v0.2.0/docs/CHECKING.md#upgrading-rust-waivers", notice)
+        self.assertIn("unproven:rust1[", notice)
+        self.assertIn("Conditional macro calls can still be undercounted, even with `--strict-waivers`", notice)
+        self.assertTrue(changes.startswith("- Changes.\n\n## Run locally"))
+        self.assertNotIn("0.1.x", release.release_notes("v0.2.1", "owner/repo"))
 
     def test_existing_release_and_draft_are_preserved(self):
         base = self.archives()

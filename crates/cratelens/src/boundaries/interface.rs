@@ -1,5 +1,5 @@
 //! Public signatures and exports are reachable without following function bodies.
-use crate::judge::Reference;
+use crate::judge::{Reference, ReturnedReceiver};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -24,6 +24,7 @@ pub(super) fn owner(r: &Reference) -> Node<'_> {
 
 // A receiver edge can require a specific generic instantiation.
 type Links<'a> = BTreeMap<Node<'a>, Vec<(Node<'a>, &'a Reference, Option<u128>)>>;
+type Factories<'a> = BTreeMap<Node<'a>, Vec<(Node<'a>, bool)>>;
 
 // A public receiver alone does not make a private path to a trait
 // usable. Include anonymous imports that enable method lookup.
@@ -69,7 +70,7 @@ fn traverse<'a>(
     refs: impl Iterator<Item = &'a Reference> + Clone,
     seeds: impl Iterator<Item = Node<'a>>,
     include_hidden: bool,
-    factories: &BTreeMap<Node<'a>, Vec<Node<'a>>>,
+    factories: &Factories<'a>,
 ) -> BTreeMap<Node<'a>, Route<'a>> {
     let mut links = Links::new();
     let seeds: Vec<_> = seeds.collect();
@@ -189,11 +190,13 @@ fn traverse<'a>(
             }
             // Only the constructor check needs these possible implementations.
             // They do not expose a receiver or its other members.
-            if r.returned_object
+            if let Some(receiver) = r.returned_receiver
                 && let Some(methods) = factories.get(&target)
             {
-                for &method in methods {
-                    if loaded(method.0) {
+                for &(method, requires_sized_self) in methods {
+                    if (receiver == ReturnedReceiver::Opaque || !requires_sized_self)
+                        && loaded(method.0)
+                    {
                         exposed.entry(method).or_insert(Route {
                             entry: None,
                             uncertain: true,
@@ -280,8 +283,8 @@ fn traverse<'a>(
     exposed
 }
 
-// A hidden trait can be reached through a checked subtrait or a returned
-// object. The latter does not establish the concrete receiver.
+// A returned trait object or opaque bound can provide a possible route
+// without identifying the concrete implementation.
 pub(super) fn constructors(refs: &[Reference]) -> BTreeMap<Node<'_>, Route<'_>> {
     let seeds = refs
         .iter()
@@ -290,12 +293,12 @@ pub(super) fn constructors(refs: &[Reference]) -> BTreeMap<Node<'_>, Route<'_>> 
     let mut factories = BTreeMap::new();
     for r in refs {
         if let Some(f) = &r.impl_trait
-            && let (Some(method), Some((unit, tr))) = (f.indirect_method, &f.object_trait)
+            && let (Some(method), Some((unit, tr))) = (f.indirect_method, &f.receiver_trait)
         {
             factories
                 .entry((unit.as_str(), *tr))
                 .or_insert_with(Vec::new)
-                .push((r.unit.as_str(), method));
+                .push(((r.unit.as_str(), method), f.requires_sized_self));
         }
     }
     traverse(refs.iter(), seeds, true, &factories)

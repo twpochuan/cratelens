@@ -2,7 +2,7 @@
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt};
 use rustc_privacy::DefIdVisitor;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 // A generic definition can be reached through a value without exposing
@@ -81,14 +81,41 @@ pub(crate) fn projection_key<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> 
     ty::fold_regions(tcx, ty, |_, _| tcx.lifetimes.re_erased)
 }
 
-// Values can carry objects in containers. Do not treat callback inputs,
-// hidden representations or the arguments of a trait as delivered objects.
-pub(crate) fn objects<'tcx>(
+// A callable may lend its output for the lifetime of an input. Erase
+// only this projection's bound regions, preserving nested binders.
+fn output<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, clause: ty::Clause<'tcx>) -> Option<Ty<'tcx>> {
+    let projection = clause.as_projection_clause()?;
+    if projection.skip_binder().self_ty() != ty
+        || !projection
+            .bound_vars()
+            .iter()
+            .all(|v| matches!(v, ty::BoundVariableKind::Region(_)))
+    {
+        return None;
+    }
+    let lang = tcx.lang_items();
+    let item = projection.item_def_id();
+    if Some(item) == lang.future_output()
+        || Some(item) == lang.fn_once_output()
+        || (Some(projection.trait_def_id(tcx)) == lang.iterator_trait()
+            && tcx.item_name(item) == rustc_span::sym::Item)
+    {
+        return tcx
+            .instantiate_bound_regions_with_erased(projection.term())
+            .as_type();
+    }
+    None
+}
+
+// Follow delivered values, skipping callback inputs and trait arguments.
+// An opaque receiver can also expose methods requiring Self: Sized.
+// Keep that route if the same result contains a trait object too.
+pub(crate) fn returned<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: Ty<'tcx>,
     mut projections: HashMap<Ty<'tcx>, Option<Ty<'tcx>>>,
-) -> HashSet<DefId> {
-    let mut objects = HashSet::new();
+) -> HashMap<DefId, &'static str> {
+    let mut receivers = HashMap::new();
     let mut pending = vec![ty];
     while let Some(ty) = pending.pop() {
         let mut parts = ty.walk();
@@ -98,7 +125,9 @@ pub(crate) fn objects<'tcx>(
                 ty::Dynamic(bounds, _) => {
                     if let Some(principal) = bounds.principal() {
                         let root = principal.with_self_ty(tcx, ty);
-                        objects.extend(ty::elaborate::supertraits(tcx, root).map(|tr| tr.def_id()));
+                        for tr in ty::elaborate::supertraits(tcx, root) {
+                            receivers.entry(tr.def_id()).or_insert("dyn");
+                        }
                     }
                 }
                 ty::FnPtr(sig, _) => pending.push(sig.output().skip_binder()),
@@ -113,20 +142,21 @@ pub(crate) fn objects<'tcx>(
                     }
                     ty::AliasTyKind::Opaque { def_id } | ty::AliasTyKind::Projection { def_id } => {
                         // Only a bound on Self can deliver a value. Never open the opaque body.
-                        let lang = tcx.lang_items();
                         for bound in tcx
                             .explicit_item_self_bounds(def_id)
                             .iter_instantiated_copied(tcx, alias.args)
                         {
                             let clause = bound.skip_norm_wip().0;
-                            if let Some(ty::ClauseKind::Projection(p)) =
-                                clause.kind().no_bound_vars()
-                                && p.self_ty() == ty
-                                && (Some(p.def_id()) == lang.future_output()
-                                    || (Some(p.trait_def_id(tcx)) == lang.iterator_trait()
-                                        && tcx.item_name(p.def_id()) == rustc_span::sym::Item))
+                            if let Some(bound) = clause.as_trait_clause()
+                                && bound.polarity() == ty::ClausePolarity::Positive
+                                && bound.self_ty().no_bound_vars() == Some(ty)
                             {
-                                pending.extend(p.term.as_type());
+                                let root = bound.map_bound(|b| b.trait_ref);
+                                for tr in ty::elaborate::supertraits(tcx, root) {
+                                    receivers.insert(tr.def_id(), "opaque");
+                                }
+                            } else {
+                                pending.extend(output(tcx, ty, clause));
                             }
                         }
                     }
@@ -139,7 +169,7 @@ pub(crate) fn objects<'tcx>(
             parts.skip_current_subtree();
         }
     }
-    objects
+    receivers
 }
 
 // Privacy depends on the result seen by rustc, not on every type a
